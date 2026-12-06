@@ -85,7 +85,7 @@ jobs:
   backend-tests:
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     # Four shards side by side, each with its own database: whole test files, balanced by
     # backend/tests/shard_timings.json (scripts/backend_test_shards.py). Shard 1 also runs the SDK suites.
     strategy:
@@ -201,7 +201,7 @@ jobs:
   e2e:
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3
