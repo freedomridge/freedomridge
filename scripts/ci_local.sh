@@ -49,7 +49,7 @@
 #
 # The steps follow ci.yml. When ci.yml changes, update them to match and set CI_YML_SHA256 to its
 # `sha256sum`; a run stops while the two disagree.
-CI_YML_SHA256=110516306c27c29077ab9b1fcd0bdf5f0de5a2adf84a712279bcbc4bb71a39d8
+CI_YML_SHA256=b1f61e5f0703a459a71eb70d900ecaf970cd3b740584ddcceac29ff41b30c988
 set -u
 
 JOBS=${2:-lint,example-tests,backend-tests,db-recovery,frontend,quality,e2e}
