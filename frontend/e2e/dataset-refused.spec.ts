@@ -71,6 +71,13 @@ const ASKED_AT_ONCE = [
     'POST /map_points',  // the map
 ];
 
+/** ASKED_AT_ONCE as this page asks: without the map's points when the page shows that it has no Mapbox token (its map
+ * panel names the setting, as the map specs read it), for then the map asks for nothing. With a token, all of them. */
+async function askedAtOnce(page: Page): Promise<string[]> {
+    const noToken = await page.getByTestId('panel-map').getByText(/NEXT_PUBLIC_MAPBOX_TOKEN/).isVisible();
+    return noToken ? ASKED_AT_ONCE.filter(kind => kind !== 'POST /map_points') : ASKED_AT_ONCE;
+}
+
 const MESSAGE = { 403: /You don't have access to this dataset\./, 404: /This dataset doesn't exist\./ } as const;
 type Refusal = keyof typeof MESSAGE;
 
@@ -198,6 +205,16 @@ function watchPanels(page: Page, id: number): Asked[] {
     return asked;
 }
 
+/** Whether the app is served by its production build (`next start`), as the local CI's browser job serves it. Under
+ * `next dev` (the public CI's) React's Strict Mode mounts twice, and a request sent as a panel mounts may be sent twice. */
+const PRODUCTION_BUILD = process.env.FRIDGE_E2E_PRODUCTION_BUILD === '1';
+
+/** Under `next dev` only: a request the page gave up itself before any answer came (Strict Mode's first mount), which
+ * has no answer to look at. */
+function givenUpUnderNextDev(one: Asked): boolean {
+    return !PRODUCTION_BUILD && one.status === undefined && one.request.failure()?.errorText === 'net::ERR_ABORTED';
+}
+
 /** What is still open: the kinds in `expected` not answered yet, and every request still on its way. */
 function stillOpen(asked: Asked[], expected: string[]) {
     return {
@@ -319,15 +336,20 @@ test.describe('a dataset you cannot open', () => {
                 await page.goto(`/datasets/${id}`);
                 // Let through first: every request asked at once has been answered, and none is on its way, while the
                 // dataset's own answer is still held (rule 3: each was sent before it).
-                await expect.poll(() => stillOpen(asked, ASKED_AT_ONCE), {
+                await expect.poll(async () => stillOpen(asked, await askedAtOnce(page)), {
                     timeout: 45_000,
                     message: "the panels' requests answered while the dataset's own answer is held",
                 }).toEqual({ notAnswered: [], onItsWay: [] });
                 expect(record.state.held, "the page's GET of the dataset's own record is held").toBeGreaterThan(0);
                 expect(record.state.active, "and is still held").toBe(record.state.held);
-                for (const each of asked.filter(one => ASKED_AT_ONCE.includes(one.kind))) {
+                // Each refused as the dataset is; one the page gave up under `next dev` has no answer, and its kind must
+                // still have one refused.
+                const atOnce = asked.filter(one => ASKED_AT_ONCE.includes(one.kind) && !givenUpUnderNextDev(one));
+                for (const each of atOnce) {
                     expect(each.status, `${each.kind} is refused as the dataset is`).toBe(status);
                 }
+                expect((await askedAtOnce(page)).filter(kind => !atOnce.some(one => one.kind === kind)), 'each kind asked at once, refused')
+                    .toEqual([]);
 
                 // Nothing of rule 1 (with 4.2's failure texts), and the count still in its loading state (4.2). Soft, so
                 // that a failure here still lets the look after the dataset's refusal say what it sees.
@@ -351,7 +373,7 @@ test.describe('a dataset you cannot open', () => {
                 holds.push(panels);
                 await page.goto(`/datasets/${id}`);
                 // Every request asked at once is sent (and held) while the dataset's own answer is held (rule 3).
-                await expect.poll(() => ASKED_AT_ONCE.filter(kind => !asked.some(each => each.kind === kind)), {
+                await expect.poll(async () => (await askedAtOnce(page)).filter(kind => !asked.some(each => each.kind === kind)), {
                     timeout: 45_000,
                     message: "the panels' requests sent while the dataset's own answer is held",
                 }).toEqual([]);

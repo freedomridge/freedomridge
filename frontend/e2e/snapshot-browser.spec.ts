@@ -256,6 +256,23 @@ test('a sample that is not on its page says so', async ({ page }) => {
     await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
+/** Whether the app is served by its production build (`next start`), as the local CI's browser job serves it. */
+const PRODUCTION_BUILD = process.env.FRIDGE_E2E_PRODUCTION_BUILD === '1';
+
+/**
+ * A Back or Forward. Under the development server the app router may start, and at once cancel, a navigation of its
+ * own right after a traversal with the live address off; the traversal still completes, but Playwright reports the step
+ * as net::ERR_ABORTED. There that abort is accepted, and the checks after the step decide whether the traversal
+ * happened. Under the production build an abort fails the test, as does any other error anywhere.
+ */
+async function traverse(step: Promise<unknown>) {
+    try {
+        await step;
+    } catch (error) {
+        if (PRODUCTION_BUILD || !(error instanceof Error) || !error.message.includes('net::ERR_ABORTED')) throw error;
+    }
+}
+
 test('with the live address off, the address stays the page\'s path; Back, Forward and a reload still restore each entry', async ({ page }) => {
     // FRIDGE_LIVE_ADDRESS=off: the frontend server's real answer, with liveAddress false.
     await page.route('**/runtime-config', async route => {
@@ -287,16 +304,16 @@ test('with the live address off, the address stays the page\'s path; Back, Forwa
     expect([last.get('change_type'), last.get('q'), last.get('offset')]).toEqual(['removed', 'train', '60']);
 
     // Back closes the sample, then steps through the page and the search; Forward returns.
-    await page.goBack();
+    await traverse(page.goBack());
     await expect(dialog).toHaveCount(0);
     await expect(page.getByText('Page 2')).toBeVisible();
-    await page.goBack();
+    await traverse(page.goBack());
     await expect(page.getByText('Page 1')).toBeVisible();
     await expect(search).toHaveValue('train');
-    await page.goBack();
+    await traverse(page.goBack());
     await expect(search).toHaveValue('');
     await expect(page.getByText('Showing removed samples as they were in this saved version.')).toBeVisible();
-    await page.goForward();
+    await traverse(page.goForward());
     await expect(search).toHaveValue('train');
     expect(new URL(page.url()).search).toBe('');
 });

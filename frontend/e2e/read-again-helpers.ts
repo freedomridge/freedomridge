@@ -250,30 +250,80 @@ export interface CutWatch {
     /** The requests cut since the watch began. */
     cut(): Request[];
     outcome(request: Request): { answered: boolean; failure?: string } | undefined;
+    /** Settles once the cut request has failed as the browser saw it (a cut request never ends whole). */
+    ended(request: Request): Promise<void>;
 }
 
 export function watchCuts(page: Page, cutter: BodyCutter): CutWatch {
     const from = cutter.cut.length;
+    // Every request's, not only those cut so far: a request the page gives up at once can fail before its route has
+    // sent it to be cut.
     const outcomes = new Map<Request, { answered: boolean; failure?: string }>();
+    const ends = new Map<Request, { done: Promise<void>; end: () => void }>();
+    const endOf = (request: Request) => {
+        let entry = ends.get(request);
+        if (!entry) {
+            let end = () => {};
+            const done = new Promise<void>(resolve => { end = resolve; });
+            entry = { done, end };
+            ends.set(request, entry);
+        }
+        return entry;
+    };
     page.on('response', response => {
-        if (cutter.cut.includes(response.request())) outcomes.set(response.request(), { ...outcomes.get(response.request()), answered: true });
+        outcomes.set(response.request(), { ...outcomes.get(response.request()), answered: true });
     });
     page.on('requestfailed', request => {
-        if (cutter.cut.includes(request)) {
-            outcomes.set(request, { answered: outcomes.get(request)?.answered ?? false, failure: request.failure()?.errorText });
-        }
+        outcomes.set(request, { answered: outcomes.get(request)?.answered ?? false, failure: request.failure()?.errorText });
+        endOf(request).end();
     });
-    return { cut: () => cutter.cut.slice(from), outcome: request => outcomes.get(request) };
+    return { cut: () => cutter.cut.slice(from), outcome: request => outcomes.get(request), ended: request => endOf(request).done };
+}
+
+/** How a cut request ended, as the tests read it: whether its answer came, and its failure. */
+function cutOutcome(cuts: CutWatch, request: Request): string {
+    const outcome = cuts.outcome(request);
+    return `${outcome?.answered ? 'answered' : 'not answered'}, ${outcome?.failure ? `then failed (${outcome.failure})` : 'not failed'}`;
+}
+
+/** A cut that reached a read the page kept: its answer (status and headers) came, then its body failed in mid-read. */
+const CUT_IN_MID_READ = 'answered, then failed (net::ERR_CONTENT_LENGTH_MISMATCH)';
+/** A cut the page gave up itself before its answer came (Strict Mode's first mount under `next dev`): no read kept it. */
+const GIVEN_UP_BY_THE_PAGE = 'not answered, then failed (net::ERR_ABORTED)';
+
+/**
+ * Under `next dev`: whether to cut the body of a read's next ask, so that a cut reaches a read the page keeps. Every ask
+ * is cut until one cut has reached such a read (`CUT_IN_MID_READ`); a cut the page gave up itself does not count. Each
+ * earlier cut has ended first, as the browser saw it (or the test has: `openGates`), so the answer is read from how they
+ * ended.
+ */
+export async function cutUntilAKeptRead(cuts: CutWatch): Promise<boolean> {
+    const open = cuts.cut().filter(request => !cuts.outcome(request)?.failure);
+    if (open.length) await Promise.race([Promise.all(open.map(request => cuts.ended(request))), new Gate().wait()]);
+    return !cuts.cut().some(request => cutOutcome(cuts, request) === CUT_IN_MID_READ);
+}
+
+/**
+ * Under `next dev`, where a read made as a component mounts may be given up by the page's own second mount: waits until
+ * a cut request reached a read the page kept (its answer came, then its body failed in mid-read), and checks that every
+ * cut before it was given up by the page before its answer came. Answers that request. Both failures list what each cut
+ * request became.
+ */
+export async function expectCutReachedAKeptRead(cuts: CutWatch): Promise<Request> {
+    const outcomes = () => cuts.cut().map(request => cutOutcome(cuts, request));
+    await expect.poll(outcomes, { timeout: 10_000, message: 'each cut request: one reached a read the page kept, its headers came, then its body failed' })
+        .toContain(CUT_IN_MID_READ);
+    const each = outcomes();
+    expect(each, 'each cut request: those before the read the page kept were given up by the page before their answer came')
+        .toEqual([...Array.from({ length: each.length - 1 }, () => GIVEN_UP_BY_THE_PAGE), CUT_IN_MID_READ]);
+    return cuts.cut()[each.length - 1];
 }
 
 /** Waits until `count` requests have been cut, each reaching the page as a body failed in mid-read: its answer (status
  * and headers) came, then the request failed. */
 export async function expectBodiesCut(cuts: CutWatch, count: number) {
-    await expect.poll(() => cuts.cut().map(request => {
-        const outcome = cuts.outcome(request);
-        return `${outcome?.answered ? 'answered' : 'not answered'}, ${outcome?.failure ? `then failed (${outcome.failure})` : 'not failed'}`;
-    }), { timeout: 10_000, message: 'each cut request: its headers came, then its body failed' })
-        .toEqual(Array.from({ length: count }, () => 'answered, then failed (net::ERR_CONTENT_LENGTH_MISMATCH)'));
+    await expect.poll(() => cuts.cut().map(request => cutOutcome(cuts, request)), { timeout: 10_000, message: 'each cut request: its headers came, then its body failed' })
+        .toEqual(Array.from({ length: count }, () => CUT_IN_MID_READ));
 }
 
 // --- Pictures ---

@@ -12,7 +12,7 @@
 // built): an annotated tile keeps RetryImg's retries there (so here it is a pin: asked exactly as often as a plain
 // tile), and the read of a mask file's body is inside its request's guard there (so test 9 is a pin with it). On a base
 // without it both fail, for that reason and not this piece's.
-import { test, expect, type Locator, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page, type Request } from '@playwright/test';
 import { AUTH_STATE, expectTotal, gotoDataset } from './helpers';
 import { adminLogin, apiFetch, deleteDatasetAndWait, readState } from './api';
 import {
@@ -20,9 +20,9 @@ import {
     type Rect, type Size,
 } from './masks-list-helpers';
 import {
-    Asks, BodyCutter, FOURTH_ASK_TIMEOUT, NO_FURTHER_ASK_MS, PRODUCTION_BUILD, SECOND_ASK_TIMEOUT, changeTileSize, endRoutes,
-    expectBodiesCut, expectConsoleSilent, expectEachAsked, expectNothingShown, firstShownAt, ignore, pictureLoaded,
-    routePictures, untilEachAsked, watchCuts, watchPage, type PageWatch, type PictureRoute,
+    Asks, BodyCutter, FOURTH_ASK_TIMEOUT, NO_FURTHER_ASK_MS, PRODUCTION_BUILD, SECOND_ASK_TIMEOUT, changeTileSize, cutUntilAKeptRead,
+    endRoutes, expectBodiesCut, expectConsoleSilent, expectCutReachedAKeptRead, expectEachAsked, expectNothingShown, firstShownAt,
+    ignore, pictureLoaded, routePictures, untilEachAsked, watchCuts, watchPage, type PageWatch, type PictureRoute,
 } from './read-again-helpers';
 
 test.use({ storageState: AUTH_STATE });
@@ -253,6 +253,8 @@ test('a mask file whose body is cut in mid-read once is asked again and drawn', 
     // Test 9, rule 6: a body that fails in mid-read counts as the mask's network error, asked again once. A pin once
     // the masks' grid is in; on a base without it the body's read is outside the request's guard and the mask is marked
     // failed. Exactly twice under the production build; under `next dev` a mount may ask twice over (masks-list specs).
+    // Under `next dev` the page's first mount may give up its read before the answer comes, which proves nothing: the
+    // body is cut until a cut reaches a read the page keeps, and the file must be asked again after that one.
     test.setTimeout(90_000);
     const size: Size = { width: 120, height: 80 };
     const rect: Rect = { x: 20, y: 20, w: 40, h: 30 };
@@ -260,20 +262,33 @@ test('a mask file whose body is cut in mid-read once is asked again and drawn', 
     await withDataset('read-again-cut', [{ filepath: '/e2e-masks/read-again-cut.png', metadata }], async ({ datasetId, ids }) => {
         const cuts = watchCuts(page, cutter);
         const asks = new Asks();
+        const turnOf = new Map<Request, number>();
         await page.route('**/api/samples/*/media**', async route => {
             const url = new URL(route.request().url());
             const field = url.searchParams.get('field');
             if (!field || field === 'filepath') return route.fulfill({ contentType: 'image/png', body: image(size) }).catch(ignore);
             const turn = asks.note(`${field} ${url.searchParams.get('element')}`);
-            if (turn === 1) return cutter.send(route, { contentType: 'image/png', body: maskFile(size, rect) });
+            if (PRODUCTION_BUILD ? turn === 1 : await cutUntilAKeptRead(cuts)) {
+                turnOf.set(route.request(), turn);
+                return cutter.send(route, { contentType: 'image/png', body: maskFile(size, rect) });
+            }
             return route.fulfill({ contentType: 'image/png', body: maskFile(size, rect) }).catch(ignore);
         });
         const dialog = await openSampleView(page, datasetId, ids[0]);
         const since = Date.now();
         await showField(dialog, 'masks');
-        await expectBodiesCut(cuts, 1);  // the first answer reached the page with its headers, then its body failed
-        await expect.poll(() => asks.count('masks.maskPath m1'), { timeout: SECOND_ASK_TIMEOUT, message: 'the mask file is asked again' })
-            .toBeGreaterThanOrEqual(2);
+        if (PRODUCTION_BUILD) {
+            await expectBodiesCut(cuts, 1);  // the first answer reached the page with its headers, then its body failed
+            await expect.poll(() => asks.count('masks.maskPath m1'), { timeout: SECOND_ASK_TIMEOUT, message: 'the mask file is asked again' })
+                .toBeGreaterThanOrEqual(2);
+        } else {
+            // A cut answer reached a read the page kept, its headers then its body failed; then the file is asked again.
+            const kept = turnOf.get(await expectCutReachedAKeptRead(cuts)) ?? Infinity;
+            await expect.poll(() => asks.count('masks.maskPath m1'), {
+                timeout: SECOND_ASK_TIMEOUT,
+                message: `the mask file is asked again after its ask ${kept}, the cut one the page kept`,
+            }).toBeGreaterThan(kept);
+        }
         await expectColors(masksCanvas(dialog, 'masks'), size, [[...centre(rect), '#ff0000']], 20_000);
         await expect(markOf(elementRow(dialog, 'masks', 0)), 'no mark of a failed file').toHaveCount(0);
         const asked = asks.count('masks.maskPath m1');
