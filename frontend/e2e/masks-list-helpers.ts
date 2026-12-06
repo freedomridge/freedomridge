@@ -154,6 +154,10 @@ export async function plantDataset(
             : JSON.stringify({ samples });
         const added = await apiFetch(cookie, `/datasets/${dataset.id}/samples`, { method: 'POST', body });
         planted.ids = added.ids as number[];
+        // A list is named as boxes or masks only once the statistics have read it: until then the schema calls it a
+        // plain list and the sidebar shows no eye for it. The statistics job a write starts can still be waiting its
+        // turn when the page opens (the page asks for the schema once), so wait for them here.
+        await apiFetch(cookie, `/datasets/${dataset.id}/refresh-stats`, { method: 'POST' });
         if (options.colors) {
             const fields = Object.fromEntries(Object.entries(options.colors)
                 .map(([field, valueColors]) => [field, { valueColors }]));

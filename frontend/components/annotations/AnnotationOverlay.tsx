@@ -14,6 +14,7 @@ import { ClassProbabilityRenderer } from './ClassProbabilityRenderer';
 import { MasksRenderer } from './MasksRenderer';
 import { MasksCell, cellMissingText, type CellMissing } from './MasksCell';
 import { RetryImg } from '../retry-img';
+import { usePictureTries } from '../use-picture-tries';
 import { defaultRule, type ClassProbabilities, type ProbabilityView } from '@/lib/class-rules';
 import type { SegmentationConfig, FieldColorConfig } from '@/lib/api';
 
@@ -237,6 +238,12 @@ export function AnnotationOverlay({
     // rendering" form.
     const [failedSrc, setFailedSrc] = useState<string | null>(null);
     const failed = failedSrc === imageSrc;
+    // The sample view's picture is asked for again as a grid tile is (contract g18, rule 5): only after its last try
+    // does the view say it failed, and ask for a session check, as a tile does. (A cell's picture is RetryImg's.)
+    const picture = usePictureTries(imageSrc, () => {
+        setFailedSrc(imageSrc);
+        window.dispatchEvent(new Event('fridge:check-session'));
+    });
 
     // An open sample goes first (rule 11.9): from the moment the sample view shows a sample with masks of fields whose
     // eye is on, the grid starts no further mask request until each of them is drawn or has failed; then, or when the
@@ -284,12 +291,16 @@ export function AnnotationOverlay({
             ) : (
                 // eslint-disable-next-line @next/next/no-img-element -- authenticated media proxy, next/image not applicable
                 <img
-                    ref={imageRef}
-                    src={imageSrc}
+                    ref={element => {
+                        imageRef.current = element;
+                        picture.setElement(element);
+                    }}
+                    src={picture.src}
                     alt="Sample"
                     className="w-full h-full object-contain"
+                    data-retry-attempt={picture.attempt || undefined}
                     onLoad={handleImageLoad}
-                    onError={() => setFailedSrc(imageSrc)}
+                    onError={picture.onError}
                 />
             )}
             {failed && (

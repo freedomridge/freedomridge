@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/reac
 import { useState, useEffect } from 'react';
 import { UserProvider } from '@/contexts/UserContext';
 import { ToastProvider, useToast } from '@/contexts/ToastContext';
-import { ApiError, LEVEL_REFUSED_EVENT, isLevelRefusal, isRescoringRefusal, rescoringRetryPeriod } from '@/lib/api';
+import { ApiError, LEVEL_REFUSED_EVENT, askAgainDelay, asksAgain, isLevelRefusal, isRescoringRefusal, rescoringRetryPeriod } from '@/lib/api';
 import { coalesceQueryNotifications } from '@/lib/query-notify';
 import { loginPath } from '@/lib/links';
 import { runtimeConfigQuery } from '@/lib/runtime-config';
@@ -83,16 +83,14 @@ export function Providers({ children }: { children: React.ReactNode }) {
                     // A concept being rescored refuses filters until its job ends: keep retrying,
                     // so the view recovers by itself (and never sits on a spinner for good).
                     if (isRescoringRefusal(error)) return true;
+                    // Network failures, 5xx and rate limits are transient; other 4xx are deterministic client
+                    // errors. The test and its waits are lib/api.ts's (asksAgain, askAgainDelay), shared with the
+                    // reads made outside the library.
                     const s = (error as { status?: number } | null | undefined)?.status;
-                    // Rate limits are transient, like 5xx/network failures.
-                    if (s === 429) return failureCount < 3;
-                    // Other 4xx are deterministic client errors — retrying just delays the
-                    // inevitable failure and burns up to ~13s on exponential backoff.
-                    if (s && s >= 400 && s < 500) return false;
-                    return failureCount < 3;
+                    return asksAgain(failureCount, s || undefined);
                 },
                 retryDelay: (attempt, error: unknown) =>
-                    isRescoringRefusal(error) ? rescoringRetryPeriod(attempt) : Math.min(1000 * 2 ** attempt, 10000),
+                    isRescoringRefusal(error) ? rescoringRetryPeriod(attempt) : askAgainDelay(attempt),
             },
             mutations: {
                 retry: false,

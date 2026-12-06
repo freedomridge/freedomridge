@@ -177,7 +177,8 @@ export function FilterStageEditor({ stage, onSave, onCancel, onDelete, datasetId
         setBusy(true);
         setProblem(null);
         try {
-            return (await parseFilterQuery(datasetId, text, [])).filters;
+            // Asked again after a network error (readAgain, lib/api.ts).
+            return (await parseFilterQuery(datasetId, text, [], {})).filters;
         } catch (error) {
             if (error instanceof FilterQueryProblem) {
                 const hint = error.suggestions.length ? ` (did you mean ${error.suggestions.map(n => `'${n}'`).join(' or ')}?)` : '';

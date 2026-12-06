@@ -1,9 +1,11 @@
 'use client';
 
-import { useEffect, useRef, useState, type ImgHTMLAttributes } from 'react';
+import type { ImgHTMLAttributes } from 'react';
+import { PICTURE_TRY_DELAYS_MS } from '@/lib/picture-tries';
+import { usePictureTries } from './use-picture-tries';
 
 /** Backoff before each retry. After the last one the tile gives up and reports the failure. */
-export const RETRY_DELAYS_MS = [800, 2000, 5000];
+export const RETRY_DELAYS_MS = PICTURE_TRY_DELAYS_MS;
 
 /**
  * An <img> that retries a failed load instead of staying blank.
@@ -18,20 +20,7 @@ export const RETRY_DELAYS_MS = [800, 2000, 5000];
  * keeps the /api/auth/me storm away.
  */
 export function RetryImg({ src, alt = '', onError, ...rest }: Omit<ImgHTMLAttributes<HTMLImageElement>, 'src'> & { src: string }) {
-    const [attempt, setAttempt] = useState(0);
-    const [attemptSrc, setAttemptSrc] = useState(src);
-    const [failed, setFailed] = useState(false);
-    const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-    // A new source is a new image: start the attempt count over (state adjusted during render,
-    // the React-recommended form of "reset state when a prop changes").
-    if (src !== attemptSrc) {
-        setAttemptSrc(src);
-        setAttempt(0);
-        setFailed(false);
-    }
-    // Cancel a pending retry when the source changes or the tile unmounts.
-    useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, [src]);
-    const effectiveSrc = attempt === 0 ? src : `${src}${src.includes('?') ? '&' : '?'}retry=${attempt}`;
+    const { src: trySrc, attempt, failed, setElement, onError: onTryError } = usePictureTries(src, onError);
     if (failed) {
         // Retries exhausted: say so. It was a blank square with the browser's 16 px broken-image
         // glyph, indistinguishable from a tile still loading.
@@ -50,18 +39,11 @@ export function RetryImg({ src, alt = '', onError, ...rest }: Omit<ImgHTMLAttrib
         // eslint-disable-next-line @next/next/no-img-element -- authenticated media proxy, next/image not applicable
         <img
             {...rest}
+            ref={setElement}
             alt={alt}
-            src={effectiveSrc}
+            src={trySrc}
             data-retry-attempt={attempt || undefined}
-            onError={(e) => {
-                if (attempt < RETRY_DELAYS_MS.length) {
-                    if (timer.current) clearTimeout(timer.current);
-                    timer.current = setTimeout(() => setAttempt(a => a + 1), RETRY_DELAYS_MS[attempt]);
-                    return;
-                }
-                setFailed(true);
-                onError?.(e);
-            }}
+            onError={onTryError}
         />
     );
 }

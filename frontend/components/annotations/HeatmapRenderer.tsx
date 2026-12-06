@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { COLORMAPS, DEFAULT_COLORMAP, type ColormapName } from '@/lib/colormaps';
 import { getSampleMediaUrl } from '@/lib/media-utils';
+import { loadScriptPicture } from '@/lib/picture-tries';
 
 interface Props {
     /** Freedom Ridge sample ID; used to build the media-proxy URL that fetches the heatmap PNG. */
@@ -61,23 +62,18 @@ export function HeatmapRenderer({
     // React runs the cleanup before re-running the effect, so flipping the flag
     // there beats any in-flight handler.
     useEffect(() => {
-        let cancelled = false;
         // Blank the previous sample's heatmap (see the paint effect's clear-on-empty)
         // until this sample's PNG downloads, so the old overlay doesn't linger over
         // the new image during navigation.
         // eslint-disable-next-line react-hooks/set-state-in-effect
         setHeatmapImage(null);
         const src = getSampleMediaUrl(sampleId, `${fieldName}.map_path`, undefined, undefined, undefined, versionId);
-        const img = new Image();
-        img.crossOrigin = 'Anonymous';
-        img.src = src;
-        img.onload = () => {
-            if (!cancelled) setHeatmapImage(img);
-        };
-        img.onerror = (e) => {
-            if (!cancelled) console.error('HeatmapRenderer: failed to load', src, e);
-        };
-        return () => { cancelled = true; };
+        // Asked for again as a grid tile is (contract g18, rule 5); the console hears of it after the last try only.
+        return loadScriptPicture(src, {
+            crossOrigin: 'Anonymous',
+            onLoad: img => setHeatmapImage(img),
+            onGiveUp: e => console.error('HeatmapRenderer: failed to load', src, e),
+        });
     }, [sampleId, fieldName, versionId]);
 
     // Cache decoded grayscale pixel data for hover value lookups.

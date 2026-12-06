@@ -6,6 +6,7 @@ import { useSearchParams } from 'next/navigation';
 import Image from 'next/image';
 import { Wordmark } from '@/components/wordmark';
 import { safeNext } from '@/lib/links';
+import { readAgain } from '@/lib/api';
 
 function LoginContent() {
     const [username, setUsername] = useState('');
@@ -22,7 +23,7 @@ function LoginContent() {
 
     // Check if demo mode is enabled
     useEffect(() => {
-        fetch('/api/config', { credentials: 'include' })
+        readAgain('config', '/api/config', { credentials: 'include' })  // asked again after a network error
             .then(res => res.json())
             .then(data => setDemoMode(data.demo_mode))
             .catch(() => setDemoMode(false));
