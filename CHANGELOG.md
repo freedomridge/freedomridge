@@ -58,6 +58,27 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   list among texts) is left as it is and named. The runner prints a line a field. It reads every sample, and rewrites
   only the rows that hold a value to convert; a read-only query in the upgrade notes lists beforehand what it will do,
   and another finds a field's stray values. Followers fetch a primary's repair at their next sync.
+- **A primary's proxy configuration is rendered and loaded again** for a mirror's images to get the media limits
+  (below): after the upgrade, `docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate nginx` on the
+  primary ([Upgrading](docs/UPGRADING.md#primaries-and-followers)). The primary's release brings it; a follower that
+  upgrades alone gains nothing from it. A primary behind a proxy of its own gives that path
+  (`/api/follower/datasets/{id}/samples/{sid}/media`) its media limits there.
+
+### Fixed
+
+- **A mirror's images count as media at its primary** ([FOLLOWERS.md](docs/FOLLOWERS.md#reaching-the-primary)). A
+  mirror asks its primary for an image it can't read itself, and the primary's proxy counted those requests under the
+  general API limit (50 a second, 150 at once, the rest refused at once). A dense grid on a mirror asks for hundreds of
+  thumbnails within seconds: the primary refused about two thirds of them, tiles stayed blank for seconds or ended
+  "Unavailable", and the mirror's own sync was refused meanwhile. The proxy now gives those requests the
+  primary's own media limits (`ops/nginx/media.conf`: 200 a second, up to 3,000 waiting their turn, 512 connections),
+  and every other request a follower makes keeps the general limit. All of one mirror's viewers, and any other client
+  at its address, share one budget at the primary. A mirror sends at most 100 image requests at once a backend worker,
+  so with up to 5 workers it stays under the 512 connections.
+- **A mirror passes a busy primary's refusal on as a refusal.** When the primary answers an image request with 429 or
+  503, the mirror answers with the same status, `Cache-Control: no-store` and a `Retry-After`: the primary's when it
+  is a whole number of seconds from 1 to 300, otherwise 10. Before, it answered 502. It keeps nothing of the refusal,
+  as before. The SDK waits out a 429 and asks again by itself, but not a 503.
 
 ## 3.0.0 (2026-11-27)
 
