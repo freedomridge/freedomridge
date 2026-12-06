@@ -61,11 +61,28 @@ it is asked for. A number field's listed values hold numbers only.
 
 An explicit correction uses `PATCH /datasets/{id}/fields/{name}/type` with
 `{"field_type": "number"}` (or another canonical type), SDK
-`dataset.set_field_type("score", "number")`, or Dataset Settings → Fields. This changes
-interpretation, not stored sample values. It clears incompatible display/overlay settings
-and cached measurements and requests a full refresh. Native/system types cannot change;
-an indexed metadata field must be unindexed first, and no bulk job on the dataset may be unfinished. Statistics and quality jobs never
-silently change a concrete declaration.
+`dataset.set_field_type("score", "number")`, or Dataset Settings → Fields. It keeps the rule for what is
+stored (`backend/field_types.py`): a stored value that converts to the new type is converted, one that neither fits
+nor converts refuses the change (422 `type_change_refused`), and to `unknown` it is refused while a value is stored.
+It clears incompatible display/overlay settings and cached measurements and requests a full refresh. Native/system
+types cannot change; an indexed metadata field must be unindexed first, and no bulk job on the dataset may be
+unfinished. A change with values to convert on a dataset larger than `list_fields.INLINE_SAMPLES` is a job
+(`field_type_change`), made in the
+judging's transaction under the gate held exclusive: it converts in batches of ids, each holding the gate shared, and
+changes the record last, holding it exclusive, as a list column is made (`backend/list_fields.py`). Meanwhile it is
+the field's only writer: `declared_types`, which every write reads its fields' types with, refuses a write naming the
+field (409 `field_type_changing`, with the job's expected end), rename, clone and clear refuse it, and
+`bulk_jobs.require_no_pending_bulk` counts the job, so no other type change, index build or restore. Statistics and
+quality jobs never silently change a concrete declaration.
+
+Stored values fit their types (migration 0046): the write's own answers (`value_type`, `fits`, `converted`,
+`validate_metadata`'s range, `parse_instant`) are written in SQL as `stored_value_kind`, `stored_value_fits`,
+`stored_value_converts` and `stored_value_converted` (with `stored_value_shortest`, Python's shortest digits of a
+float, found exactly), and proved equal on one corpus (`backend/tests/test_stored_values_fit_proof.py`).
+`repair_stored_values(dataset)` decides each registered field on its stored values and converts what converts, gives a
+field the type its values call for, or leaves one no type takes; migration 0046 runs it for every dataset, and every
+version restore runs it for the restored dataset (quiet, and refusing with SQLSTATE `FR046` where it would have to drop
+a promoted field's index). The type change converts with the same function, so the stored form is one.
 
 PATCH locks its sample while merging, preventing concurrent edits from losing each
 other's keys. Bulk metadata edits, quality outputs, rename, clone, clear, and version

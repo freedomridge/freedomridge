@@ -304,7 +304,10 @@ def test_writes_between_measurement_and_publication_are_not_certified_or_resurre
     operation,
 ):
     async def scenario(database):
-        sample_id = (await ingest([{'color': 'red', 'untouched': 'stable'}]))['ids'][0]
+        # A text that converts for the type change (rule 1.12 of "a write keeps a field's type" refuses one that
+        # doesn't), which then rewrites the value as well as the record.
+        color = '7' if operation == 'type' else 'red'
+        sample_id = (await ingest([{'color': color, 'untouched': 'stable'}]))['ids'][0]
         await refresh(database)
         original = statistics_measure.measure_part
         mutated = False

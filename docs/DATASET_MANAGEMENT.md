@@ -170,8 +170,26 @@ its request gives a new field its type at once.
 
 A rename or clone with `overwrite` onto a field that has values answers **422** `overwrite_does_not_fit`
 (`field`, the target, `type`, the type it takes, `count`, `sample` `{id, filepath}`) when a value the target keeps
-doesn't fit; clear the target first, or don't overwrite. `PATCH .../fields/{name}/type` answers **409** while a bulk
-job on the dataset is unfinished, as a version restore does.
+doesn't fit; clear the target first, change its type first, or don't overwrite. `PATCH .../fields/{name}/type` answers
+**409** while a bulk job on the dataset is unfinished, as a version restore does.
+
+`PATCH /api/datasets/{id}/fields/{name}/type` with `{"field_type": "number"}` changes a metadata field's type and keeps
+the same rule for what is stored: a value that fits the new type stays, one that converts to it is converted, and
+where one does neither the answer is **422** `type_change_refused` with `field`, `from`, `to`, `count` and `sample`
+`{id, filepath}`, nothing changed. To `unknown` it is refused while the field holds a value. It answers
+`{"status": "ok", "field_name", "field_type", "converted"}`. With values to convert on a dataset of more than 1,000
+samples it runs as a job
+(kind `field_type_change`), answered as the app's other jobs are: that answer within five seconds, else **202**
+`{job_id, state}` (`?wait=false` asks for the 202 at once), the answer then in the job's `result`. Until the job ends
+a write that names the field answers **409** `field_type_changing` with `Retry-After` and `X-Job-End-Seconds`, a bulk
+job that names it is refused when asked for, and the dataset's other type changes, index builds and restores wait; a
+job stopped or failed is over, never resumed, and leaves a text field holding the numbers it made.
+
+A version restore (`POST /api/datasets/{id}/versions/{version_id}/revert`) ends with the stored values fitting their
+types ([Upgrading](UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)); its answer adds `repaired`
+(`[{"field", "type_before", "type_after", "converted"}]`) and `left` (`[{"field", "type", "kinds"}]`). One that would
+change an indexed field's type, or write a value its index refuses, answers **409** `restore_needs_index_removed`
+(`field`, `count`) before anything changes.
 
 ### Labels
 

@@ -285,13 +285,16 @@ async def plant(w: World, dataset_id: int = A) -> None:
     registered = await w.call(ADMIN, 'POST', f'/api/datasets/{dataset_id}/array-fields', json={'field_name': 'pests'})
     assert registered.is_success, registered.text
     await add(dataset_id, json.loads(json.dumps(ROWS)))
-    typed = await w.call(
-        ADMIN,
-        'PATCH',
-        f'/api/datasets/{dataset_id}/fields/gain/type',
-        json={'field_type': 'number'},
+    # A declared type its stored values don't all have, as the type route set one before rule 1.12 of "a write keeps a
+    # field's type" (which now converts what converts and refuses the rest): the record, its display type and statistics
+    # forgotten, and a full refresh asked, as that route did.
+    await w.database.execute(
+        "UPDATE dataset_fields SET field_type = 'number', display_type = NULL, overlay_config = NULL "
+        f"WHERE dataset_id = {dataset_id} AND field_name = 'gain'; "
+        f"DELETE FROM dataset_field_stats WHERE dataset_id = {dataset_id} AND field_name = 'gain'; "
+        f'UPDATE datasets SET stats_need_refresh = TRUE, stats_full_refreshed_at = NULL, '
+        f'stats_full_requests = stats_full_requests + 1 WHERE id = {dataset_id}',
     )
-    assert typed.status_code == 200, typed.text
     await run_refresh(w.database, dataset_id)
 
 
@@ -940,8 +943,16 @@ async def plant_hexes(w: World) -> dict[str, int]:
     of their texts."""
     await w.dataset(C)
     await add(C, json.loads(json.dumps(HEX_ROWS)))
-    typed = await w.call(ADMIN, 'PATCH', f'/api/datasets/{C}/fields/reading/type', json={'field_type': 'number'})
-    assert typed.status_code == 200, typed.text
+    # A declared type its stored values don't all have, as the type route set one before rule 1.12 of "a write keeps a
+    # field's type" (which now converts what converts and refuses the rest): the record, its display type and statistics
+    # forgotten, and a full refresh asked, as that route did.
+    await w.database.execute(
+        "UPDATE dataset_fields SET field_type = 'number', display_type = NULL, overlay_config = NULL "
+        f"WHERE dataset_id = {C} AND field_name = 'reading'; "
+        f"DELETE FROM dataset_field_stats WHERE dataset_id = {C} AND field_name = 'reading'; "
+        f'UPDATE datasets SET stats_need_refresh = TRUE, stats_full_refreshed_at = NULL, '
+        f'stats_full_requests = stats_full_requests + 1 WHERE id = {C}',
+    )
     texts = sorted({text for row in HEX_ROWS for field in HEX_FIELDS for text in texts_of(row, field)})
     ordered = await w.database.fetch('SELECT v FROM unnest($1::text[]) AS v ORDER BY v', texts)
     return {row['v']: place for place, row in enumerate(ordered)}

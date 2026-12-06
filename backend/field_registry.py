@@ -385,11 +385,16 @@ def refuse(judged: Judged, key: str, *, each: int | None = 1) -> None:
 async def declared_types(connection: Any, dataset_id: int, names: Iterable[str]) -> dict[str, str]:
     """The types these fields have, by name, as register_fields reads them. A write judges its values by them under
     the lifecycle gate, where a concrete type no longer changes: set_field_type, rename and clone hold it
-    exclusively."""
+    exclusively. A field whose type change by hand is still converting its values takes no write until it ends
+    (field_types.refuse_while_converting: a 409 the SDK waits on)."""
+    from .field_types import refuse_while_converting
+
+    wanted = sorted(set(names))
+    await refuse_while_converting(connection, dataset_id, wanted)
     rows = await connection.fetch(
         'SELECT field_name, field_type FROM dataset_fields WHERE dataset_id = $1 AND field_name = ANY($2::text[])',
         dataset_id,
-        sorted(set(names)),
+        wanted,
     )
     return {row['field_name']: row['field_type'] for row in rows}
 

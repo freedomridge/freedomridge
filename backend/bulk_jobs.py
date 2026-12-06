@@ -6,7 +6,7 @@ from datetime import datetime
 
 from fastapi import HTTPException
 
-from . import field_kinds, job_queue, local_writes, stale_lassos
+from . import field_kinds, field_types, job_queue, local_writes, stale_lassos
 from .api_errors import CodedHTTPException
 from .diskspace import INGEST_ROW_BYTES, require_free_space
 from .field_registry import (
@@ -89,6 +89,18 @@ async def require_no_pending_bulk(connection, dataset_id, *, fields_only=False):
         dataset_id,
         fields_only,
     )
+    if not blocking:
+        # A field's type changed by hand still converting its values (backend/field_types.py): the field's record says
+        # its old type until the last step, so neither another type change, an index build nor a restore comes first.
+        from . import field_types
+
+        changing = await field_types.pending(connection, dataset_id)
+        if changing is not None:
+            raise HTTPException(
+                409,
+                f"Unfinished jobs block this operation: '{changing['args']['field_name']}' is changing type to "
+                f"{changing['args']['to']} (job {changing['id']}, {changing['state']}). Let it finish, or cancel it.",
+            )
     if not blocking and not fields_only:
         # A list field being made this dataset's (backend/list_fields.py): its empty lists from before are being set to
         # never set, and a restore would write them back from its version.
@@ -229,6 +241,8 @@ async def submit(pool, dataset_id, user_id, operation, payload):
                 await connection.execute('SET LOCAL enable_seqscan=off')
                 field = payload['field_name']
                 datasets._validate_field_name(field)
+                # Neither the field nor the target may be changing type (backend/field_types.py).
+                await field_types.refuse_while_converting(connection, dataset_id, [field, payload.get('new_name')])
                 source = await datasets._definition(connection, dataset_id, field)
                 if source is not None and source['origin'] != 'metadata':
                     raise HTTPException(400, 'Field operations require a metadata field')
@@ -522,17 +536,18 @@ async def _require_target_type(connection, dataset_id, request):
     """A rename's or a clone's unit writes the source's values into the target, which took the source's type when the
     job was asked for (submit keeps it as `target_type`) and holds no value until the units write. Cleared, or pruned
     after a key's removal, and typed again, the target may have lost that type: the unit then fails the job. One row
-    read in the unit's transaction, under the gate it holds, where a concrete type can't change. A job asked for
-    before this check has no `target_type` and isn't checked."""
+    read in the unit's transaction, under the gate it holds, where a concrete type can't change. Returns the target's
+    type, which the unit judges what it copies by where the source's record says another type. A job asked for before
+    this check has no `target_type`: its target's record isn't compared, but where its source's type is no longer the
+    target's, what it copies is judged all the same (rule 2.2, a job asked for before this release: the upgrade's
+    repair may have given its source another type than its target's)."""
     given = request.get('target_type')
-    if given is None:
-        return
     found = await connection.fetchval(
         "SELECT field_type FROM dataset_fields WHERE dataset_id = $1 AND field_name = $2 AND origin <> 'system'",
         dataset_id,
         request['new_name'],
     )
-    if found != given:
+    if given is not None and found != given:
         target = request['new_name']
         now = f'is {found} now' if found is not None else 'has no type now'
         raise TypeChangedMidJob(
@@ -540,6 +555,7 @@ async def _require_target_type(connection, dataset_id, request):
             f'job was asked for, and {now}. Discard the job.',
             {'code': 'target_type_changed', 'field': target, 'given': given, 'found': found},
         )
+    return found or 'unknown'
 
 
 async def _mutate_local(connection, job, ids):
@@ -716,17 +732,39 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None):
             )
         )
         values = [dataset_id, ids, field]
-        if operation != 'clear':
-            refuse_column_keys([request['new_name']])  # a rename queued before the refusal
+        if operation == 'clear':
+            status = await connection.execute(
+                f'UPDATE samples SET metadata={expression} WHERE dataset_id=$1 AND id=ANY($2::int[]) AND metadata ? $3',
+                *values,
+            )
+            count = int(status.split()[-1])
+        else:
+            target = request['new_name']
+            refuse_column_keys([target])  # a rename queued before the refusal
             # After it: a target that names a sample's column has no record to check.
-            await _require_target_type(connection, dataset_id, request)
-            values.append(request['new_name'])
-            names.add(request['new_name'])
-        status = await connection.execute(
-            f'UPDATE samples SET metadata={expression} WHERE dataset_id=$1 AND id=ANY($2::int[]) AND metadata ? $3',
-            *values,
-        )
-        count = int(status.split()[-1])
+            target_type = await _require_target_type(connection, dataset_id, request)
+            # The source's record, one row under the gate the unit holds, as the target's: while it says the type the
+            # target took, the values are carried as they are, as the rename or clone in the request carries them
+            # (rule 1.6), a field the upgrade left (a list among texts) included. Where it says another (a job asked
+            # for before this release whose source the upgrade's repair retyped; a source cleared and written again as
+            # another type while the job waits), what the unit copies is judged by the target's type, as a set unit
+            # judges what it writes: a value that doesn't fit fails the job, and the unit rolls back.
+            source_type = await connection.fetchval(
+                'SELECT field_type FROM dataset_fields WHERE dataset_id = $1 AND field_name = $2 '
+                "AND origin <> 'system'",
+                dataset_id,
+                field,
+            )
+            names.add(target)
+            copied = await connection.fetch(
+                f'UPDATE samples SET metadata={expression} WHERE dataset_id=$1 AND id=ANY($2::int[]) AND metadata ? $3 '
+                'RETURNING id, metadata -> $4 AS value',
+                *values,
+                target,
+            )
+            count = len(copied)
+            if (source_type or 'unknown') != target_type:
+                _judge_as_written({target: target_type}, [(row['id'], {target: row['value']}) for row in copied], 1)
     if operation in ('rename', 'clone', 'clear'):
         await connection.execute(
             'SELECT record_stats_work($1,block,$3::text[]) FROM '

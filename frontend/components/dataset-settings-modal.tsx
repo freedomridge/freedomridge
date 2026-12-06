@@ -878,6 +878,9 @@ function FieldTypeRow({ datasetId, field, readOnly, mirrored, onSaved }: {
     const [fieldType, setType] = useState<DeclaredFieldType>(field.declared_type || 'unknown');
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    // A change with many values to convert runs as a job: the type it goes to while it runs. When it ends the schema
+    // is read again, and the row shows the new type.
+    const [converting, setConverting] = useState<DeclaredFieldType | null>(null);
     const disabled = readOnly || saving || field.is_promoted;
     const typed = field.origin === 'metadata' && !!field.declared_type;
 
@@ -885,12 +888,14 @@ function FieldTypeRow({ datasetId, field, readOnly, mirrored, onSaved }: {
         setSaving(true);
         setError(null);
         try {
-            await setFieldType(datasetId, field.name, fieldType);
+            await setFieldType(datasetId, field.name, fieldType, () => setConverting(fieldType));
             await onSaved();
         } catch (failure) {
+            // A refusal says how many stored values neither fit the new type nor convert to it, and one sample.
             setError(failure instanceof Error ? failure.message : 'Could not change the field type');
         } finally {
             setSaving(false);
+            setConverting(null);
         }
     };
 
@@ -909,11 +914,15 @@ function FieldTypeRow({ datasetId, field, readOnly, mirrored, onSaved }: {
                         disabled={disabled || fieldType === field.declared_type}
                         title={readOnly ? needsLevel('edit') : undefined}
                         className="px-3 py-1 text-sm bg-cyan-700 hover:bg-cyan-600 rounded text-white disabled:opacity-40">
-                        {saving ? 'Saving…' : 'Save'}
+                        {converting ? 'Converting…' : saving ? 'Saving…' : 'Save'}
                     </button>
                 </>}
             </div>
             {typed && field.is_promoted && <p className="text-xs text-zinc-500">Remove this field&apos;s index in the Indexes tab before changing its type.</p>}
+            {converting && <p role="status" className="text-xs text-cyan-300">
+                Changing to {converting}: its values are being converted (a job, in Jobs). The field takes no other write
+                until it ends, and shows its new type then.
+            </p>}
             {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
             <FieldDescriptionEditor key={`${field.description}:${field.unit}:${field.description_source}`}
                 datasetId={datasetId} field={field} readOnly={readOnly} mirrored={mirrored} onSaved={onSaved} />
@@ -1114,7 +1123,9 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
                         {activeTab === 'fields' && (
                             <div className="space-y-3">
                                 <p className="text-sm text-zinc-400">
-                                    Correct how metadata fields are interpreted. This does not convert or rewrite sample values.
+                                    Change a metadata field&apos;s type: stored values that convert to it are converted (a text
+                                    written as a plain number to a number, &quot;true&quot; and &quot;false&quot; to yes/no), and
+                                    one that neither fits nor converts refuses the change.
                                     Display overrides and cached statistics are reset; statistics refresh separately.
                                     Native and system fields have fixed types.
                                 </p>

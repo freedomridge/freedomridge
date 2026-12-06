@@ -1088,15 +1088,21 @@ class Dataset:
         """
         return self.client.get_schema(self._id, filters=filters)
 
-    def set_field_type(self, field_name: str, field_type: str) -> dict:
-        """Correct a metadata declaration without rewriting sample values.
+    def set_field_type(self, field_name: str, field_type: str, *, wait: bool = True, timeout: float = 3600) -> dict:
+        """Change a metadata field's type, converting what converts (docs/SDK.md, "A value must fit its field's
+        type"): a stored text written as a plain decimal number becomes a number, "true" and "false" become yes/no.
+        A stored value that neither fits the new type nor converts to it refuses the change (422,
+        ``type_change_refused``, with how many and one sample) and nothing changes; to unknown, any stored value does.
 
         Choose unknown, boolean, number, string, datetime, list, or object.
         Demote indexed fields first. Existing statistics are invalidated and refresh separately.
         Refused (409) while a bulk job on the dataset is unfinished, a stopped one too: its values
-        were judged by the type the field had when it was asked for.
+        were judged by the type the field had when it was asked for. A change with many values to convert runs in a
+        server job, which this waits for (``wait=False`` returns the Job): until it ends, a write of the field is
+        held back (a 409 the SDK retries) and writes of other fields go on.
         """
-        result = self.client.set_field_type(self._id, field_name, field_type)
+        options = {} if wait and timeout == 3600 else {'wait': wait, 'timeout': timeout}
+        result = self.client.set_field_type(self._id, field_name, field_type, **options)
         self._dirty = True
         return result
 

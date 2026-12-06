@@ -21,7 +21,7 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
 
-from .. import job_queue, job_wait
+from .. import field_types, job_queue, job_wait
 from ..access import require_dataset_access, require_level
 from ..api_errors import CodedHTTPException
 from ..database import db
@@ -501,6 +501,8 @@ async def duplicates_finalize(
         async with conn.transaction():
             # Clear any prior grouping for this field, then write the new ids.
             await lock_field_lifecycle(conn, id, exclusive=True, wait=False)
+            # A field whose type change by hand is still converting takes no other write (rule 1.12).
+            await field_types.refuse_while_converting(conn, id, [request.group_field])
             previous = await conn.fetchrow(
                 "SELECT is_promoted FROM dataset_fields WHERE dataset_id = $1 AND field_name = $2 "
                 "AND origin = 'metadata' AND field_type NOT IN ('number', 'unknown')",

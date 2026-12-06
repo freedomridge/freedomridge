@@ -87,6 +87,7 @@ from .. import (
     class_rules,
     dataset_deletion,
     field_kinds,
+    field_types,
     field_usage,
     grain_reading,
     job_queue,
@@ -3364,10 +3365,18 @@ async def set_field_type(
     field_name: str,
     request: SetFieldTypeRequest,
     user: dict = Depends(require_level('edit')),
+    wait: bool = True,
 ):
-    """Explicitly change a metadata declaration without rewriting stored values or indexes."""
+    """Change a metadata field's type (rule 1.12, backend/field_types.py): a stored value that fits the new type stays,
+    one that converts to it is converted, and the change is refused (422 type_change_refused) while one does neither.
+    Done in the request when it converts nothing or its dataset is small (field_types.small); a larger one is a job,
+    answered as the app's other jobs are: its result within five seconds, or 202 {job_id, state}."""
+    from .. import bulk_jobs
+
     _validate_field_name(field_name)
+    started = _time.monotonic()
     assert db.pool is not None
+    job = None
     async with db.pool.acquire() as conn:
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
@@ -3377,31 +3386,30 @@ async def set_field_type(
             if current['origin'] != 'metadata':
                 raise HTTPException(status_code=400, detail='Only metadata field types can be changed')
             if current['field_type'] == request.field_type:
-                return {'status': 'ok', 'field_name': field_name, 'field_type': request.field_type}
+                return field_types.answered(field_name, request.field_type, 0)
             if current['is_promoted']:
                 raise HTTPException(status_code=409, detail='Remove the field index before changing its type')
             # As a version restore: a bulk job's values were judged by the type the field had when it was asked
-            # for, a stopped one's too, so the type stays until it is done or discarded.
-            from .. import bulk_jobs
-
+            # for, a stopped one's too, so the type stays until it is done or discarded; a type change of another
+            # field still converting counts too.
             await bulk_jobs.require_no_pending_bulk(conn, id)
-            await conn.execute(
-                'UPDATE dataset_fields SET field_type = $3, display_type = NULL, overlay_config = NULL '
-                'WHERE dataset_id = $1 AND field_name = $2',
-                id,
-                field_name,
-                request.field_type,
-            )
-            await conn.execute(
-                'DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2',
-                id,
-                field_name,
-            )
-            await conn.execute(
-                REQUEST_FULL_REFRESH,
-                id,
-            )
-    return {'status': 'ok', 'field_name': field_name, 'field_type': request.field_type}
+            converting = await field_types.judge(conn, id, field_name, current['field_type'], request.field_type)
+            if not converting or await field_types.small(conn, id):
+                converted = await field_types.convert(conn, id, field_name, request.field_type) if converting else 0
+                await field_types.change_record(conn, id, field_name, request.field_type)
+            else:
+                job = await field_types.submit(
+                    conn,
+                    id,
+                    user['id'],
+                    field_name,
+                    current['field_type'],
+                    request.field_type,
+                    converting,
+                )
+    if job is None:
+        return field_types.answered(field_name, request.field_type, converted)
+    return await job_wait.answer(db.pool, job, started, user=user, wait=wait)
 
 
 class SetDisplayTypeRequest(BaseModel):
@@ -10319,6 +10327,7 @@ async def rename_field(
     async with db.pool.acquire() as conn, _field_index_operation(conn, id, index_ddl=promoted or rebuilding):
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
+            await field_types.refuse_while_converting(conn, id, [field_name, request.new_name])  # rule 1.12
             target_had_values, placeholder = await _check_field_target(
                 id,
                 field_name,
@@ -10415,6 +10424,7 @@ async def clone_field(
     async with db.pool.acquire() as conn:
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True, wait=False)
+            await field_types.refuse_while_converting(conn, id, [field_name, request.new_name])  # rule 1.12
             target_had_values, placeholder = await _check_field_target(
                 id,
                 field_name,
@@ -10501,6 +10511,7 @@ async def clear_field(
     async with db.pool.acquire() as conn, _field_index_operation(conn, id, index_ddl=promoted or rebuilding):
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
+            await field_types.refuse_while_converting(conn, id, [field_name])  # rule 1.12
             registration = await _definition(conn, id, field_name, 'origin, is_promoted')
             if registration is not None and registration['is_promoted'] and not promoted:
                 raise HTTPException(status_code=409, detail='The field was just indexed; retry')
