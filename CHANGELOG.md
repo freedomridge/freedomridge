@@ -30,7 +30,8 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   yet takes the one named, whatever the batch holds, so an importer's fields are typed alike in every batch, and
   naming `number` stores a CSV column's `"4"` as 4. `add_samples_from` and
   `python -m fridge.sync_between_instances` name the source's types with each batch, so a copy's fields have the
-  source's types in whatever order its samples are written.
+  source's types in whatever order its samples are written. The iNaturalist and OSV-5M demo importers name theirs
+  with each batch, in place of retyping their fields after the import.
 - **A type change by hand converts what converts, or is refused**
   ([SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). `set_field_type` and Dataset Settings > Fields now keep the
   rule for what is stored: a value that converts to the new type is converted (texts like `"4"` to numbers), and a
