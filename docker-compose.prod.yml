@@ -28,7 +28,7 @@ services:
   db:
     logging: *default-logging
     cpu_shares: 1024
-    image: ghcr.io/freedomridge/db:3.0.0
+    image: ghcr.io/freedomridge/db:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.db
@@ -67,7 +67,7 @@ services:
   backend:
     logging: *default-logging
     cpu_shares: 1024
-    image: ghcr.io/freedomridge/backend:3.0.0
+    image: ghcr.io/freedomridge/backend:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.backend
@@ -145,7 +145,7 @@ services:
   worker:
     logging: *default-logging
     cpu_shares: 1024
-    image: ghcr.io/freedomridge/worker:3.0.0
+    image: ghcr.io/freedomridge/worker:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.worker
@@ -166,7 +166,7 @@ services:
 
   job-runner:
     logging: *default-logging
-    image: ghcr.io/freedomridge/worker:3.0.0
+    image: ghcr.io/freedomridge/worker:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.worker
@@ -214,7 +214,7 @@ services:
   backup:
     logging: *default-logging
     cpu_shares: 1024
-    image: ghcr.io/freedomridge/backup:3.0.0
+    image: ghcr.io/freedomridge/backup:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.backup
@@ -239,7 +239,7 @@ services:
   frontend:
     logging: *default-logging
     cpu_shares: 1024
-    image: ghcr.io/freedomridge/frontend:3.0.0
+    image: ghcr.io/freedomridge/frontend:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.frontend
