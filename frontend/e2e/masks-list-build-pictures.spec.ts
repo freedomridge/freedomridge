@@ -1,6 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { generateColor } from '../lib/annotation-utils';
-import { asked, gray, inRect, png } from './masks-list-build-png';
+import { asked, gray, gridMasksRead, inRect, png } from './masks-list-build-png';
 
 // How the page reads a mask picture's numbers (contract g13, rules 1.3, 4.3 and 9.10), the builder's own tests: each
 // kind of picture, for a mask that is a file of its own and for packed masks (pixel_value), on the snapshot browser
@@ -54,8 +54,12 @@ async function mock(page: Page, samples: Saved[], files: Record<string, Buffer>)
     return requests;
 }
 
-async function open(page: Page, id: number) {
+/** The sample view of a saved sample, opened once the grid's cells holding masks (`cells`) have read theirs; the
+ * requests they made are left out of `requests`. */
+async function open(page: Page, id: number, requests?: string[], cells = 1) {
     await page.goto('/datasets/1/versions/41');
+    await gridMasksRead(page, cells);
+    requests?.splice(0);
     await page.getByRole('button', { name: `Open saved sample ${id}` }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
@@ -143,7 +147,7 @@ test('a mask that is a file of its own is every pixel not transparent with any c
         { 'rgb.png': rgbFile, 'bit.png': oneBit, 'packed.png': packed },
     );
     for (const [id, inside] of [[20, [0, 2, 3]], [21, [0, 2]], [22, [0, 1, 3]]] as const) {
-        const dialog = await open(page, id);
+        const dialog = await open(page, id, undefined, 3);
         const want = picture(x => ((inside as readonly number[]).includes(band(x)) ? 'own' : null));
         await expect.poll(() => pixels(dialog.getByTestId('masks-canvas-instances'))).toEqual(want);
     }
@@ -155,7 +159,7 @@ test('two elements naming one file and one number: the later on top, the other s
         { maskPath: 'p.png', label: 'second', id: 's', pixel_value: 1 },
     ];
     const requests = await mock(page, [{ id: 30, metadata: { instances: twins } }], { 'p.png': gray(W, H, x => (x < 20 ? 1 : 0)) });
-    const dialog = await open(page, 30);
+    const dialog = await open(page, 30, requests);
     const canvas = dialog.getByTestId('masks-canvas-instances');
     await expect.poll(() => pixels(canvas)).toEqual(picture(x => (x < 20 ? 'second' : null)));
     expect(asked(requests.filter(r => r.includes('maskPath')))).toEqual(['/api/samples/30/media?version_id=41&field=instances.maskPath&element=f']);

@@ -19,6 +19,14 @@ export interface PixelBox {
 
 type TopArray = Uint8Array | Uint16Array | Uint32Array;
 
+/** The source pixel each pixel takes when a picture of `from` pixels is stretched to `to` (the one whose span holds the
+ * pixel's centre, a tie going to the lower: as an unsmoothed drawImage does), one axis at a time. */
+export function nearestPixels(from: number, to: number): Int32Array {
+    const map = new Int32Array(to);
+    for (let x = 0; x < to; x++) map[x] = Math.min(from - 1, Math.max(0, Math.ceil(((x + 0.5) * from) / to) - 1));
+    return map;
+}
+
 export class MaskTops {
     readonly width: number;
     readonly height: number;
@@ -62,6 +70,17 @@ export class MaskTops {
     /** Whether any pixel waits for a share. */
     get waits(): boolean {
         return this.waiting.size > 0;
+    }
+
+    /** The masks a waiting pixel waits on: those of its claimants and its top whose share is not known yet. */
+    unknownShares(): number[] {
+        const found = new Set<number>();
+        for (const [pixel, claims] of this.waiting) {
+            for (const index of [this.top[pixel] - 1, ...claims]) {
+                if (index >= 0 && Number.isNaN(this.shares[index])) found.add(index);
+            }
+        }
+        return [...found].sort((a, b) => a - b);
     }
 
     /** The box of an arrived mask on the pixel grid, or null. */
