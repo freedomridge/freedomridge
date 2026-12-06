@@ -465,7 +465,7 @@ test('the default view holding stages for a deleted concept opens without them a
         await open(page, '', 9);
         await expect(chips(page)).toHaveText([/★idx >= 3/]);
         await page.waitForLoadState('networkidle');
-        await expect.soft(page.getByText(notice, { exact: true }), 'the next visit: the notice is not shown again').toHaveCount(0);
+        await expect.soft(page.getByText(notice, { exact: true }), 'the next visit: the notice is not shown again').toHaveCount(0, { timeout: 5_000 });
 
         // The view changed (a new version of its filters, still naming the deleted concept): the next visit says so again.
         await apiFetch(cookie, `/datasets/${datasetId}/views/${view.id}/content`, {
