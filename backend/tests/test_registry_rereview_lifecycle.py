@@ -505,7 +505,12 @@ def test_field_presentation_changes_preserve_unchanged_derived_caches(registry_d
             names,
         )
         if operation == 'type':
-            await datasets.set_field_type(1, 'detections', datasets.SetFieldTypeRequest(field_type='string'), USER)
+            # A list field changes type only where its values fit the new one (rule 1.12 of "a write keeps a field's
+            # type"): its record planted as text, as a type change by hand left one before, and changed back to list.
+            await database.execute(
+                "UPDATE dataset_fields SET field_type = 'string' WHERE dataset_id = 1 AND field_name = 'detections'",
+            )
+            await datasets.set_field_type(1, 'detections', datasets.SetFieldTypeRequest(field_type='list'), USER)
         else:
             await datasets.set_field_display_type(
                 1,

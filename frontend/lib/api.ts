@@ -1977,7 +1977,14 @@ export async function setClassRule(datasetId: number, fieldName: string, rule: C
     await ensureOk(res, 'Saving the rule failed');
 }
 
-export async function setFieldType(datasetId: number, fieldName: string, fieldType: DeclaredFieldType): Promise<void> {
+export type FieldTypeChange = { status: string; field_name: string; field_type: DeclaredFieldType; converted: number };
+
+/** A metadata field's type changed (needs edit). What converts to the new type is converted, and a stored value that
+ * neither fits nor converts refuses the change (422; its detail says how many, and one sample). A change with many
+ * values to convert is a job: `onRunning` hears its id once there is one, and the promise resolves when it ends. */
+export async function setFieldType(
+    datasetId: number, fieldName: string, fieldType: DeclaredFieldType, onRunning?: (jobId: string) => void,
+): Promise<FieldTypeChange> {
     const res = await fetch(`${API_BASE}/datasets/${datasetId}/fields/${encodeURIComponent(fieldName)}/type`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -1985,6 +1992,11 @@ export async function setFieldType(datasetId: number, fieldName: string, fieldTy
         body: JSON.stringify({ field_type: fieldType }),
     });
     await ensureOk(res, 'Failed to change field type');
+    if (res.status !== 202) return res.json();
+    const { job_id: jobId } = await res.json();
+    notifyJobSubmitted(datasetId, jobId);
+    onRunning?.(jobId);
+    return waitForJob<FieldTypeChange>(jobId, 'Failed to change field type');
 }
 
 /** A field's description and unit (needs edit): only the keys given change, and "" clears one. Answers the field's

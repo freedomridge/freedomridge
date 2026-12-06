@@ -1902,3 +1902,383 @@ BEGIN
     RETURN TRUE;
 END;
 $$ LANGUAGE plpgsql STABLE PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION stored_value_skipped_keys() RETURNS TEXT[]
+LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
+    SELECT ARRAY['__classification_fields__', '__cuboid_fields__', '__detection_fields__', '__heatmap_fields__',
+                 '__keypoint_fields__', '__mask_overlay_fields__', '__polyline_fields__', '__probability_fields__',
+                 'created_at', 'dataset_id', 'detections.label', 'filepath', 'ground_truth.label', 'id',
+                 'last_modified_at', 'media_type', 'polygons.label', 'predictions.label', 'segmentation.labels',
+                 'tags']::TEXT[]
+$$;
+
+CREATE OR REPLACE FUNCTION stored_value_kind(value JSONB) RETURNS TEXT
+LANGUAGE SQL STABLE PARALLEL SAFE AS $$
+    SELECT CASE jsonb_typeof(value)
+        WHEN 'number' THEN
+            CASE WHEN abs(value::NUMERIC) < 1e308 OR pg_input_is_valid(value::NUMERIC::TEXT, 'float8')
+                 THEN 'number' ELSE 'number_out_of_range' END
+        WHEN 'boolean' THEN 'boolean'
+        WHEN 'string' THEN
+            CASE WHEN metadata_instant_v1(value #>> '{}')
+                      BETWEEN '0001-01-01 00:00:00+00'::TIMESTAMPTZ AND '9999-12-31 23:59:59.999999+00'::TIMESTAMPTZ
+                 THEN 'datetime' ELSE 'string' END
+        WHEN 'array' THEN 'list'
+        WHEN 'object' THEN 'object'
+    END
+$$;
+
+CREATE OR REPLACE FUNCTION stored_value_fits(field_type TEXT, value JSONB) RETURNS BOOLEAN
+LANGUAGE SQL STABLE PARALLEL SAFE AS $$
+    SELECT COALESCE(CASE jsonb_typeof(value)
+        WHEN 'null' THEN TRUE
+        WHEN 'number' THEN field_type IN ('number', 'string', 'unknown')
+                           AND (abs(value::NUMERIC) < 1e308 OR pg_input_is_valid(value::NUMERIC::TEXT, 'float8'))
+        WHEN 'string' THEN field_type IN ('string', 'unknown')
+                           OR (field_type = 'datetime'
+                               AND COALESCE(metadata_instant_v1(value #>> '{}')
+                                   BETWEEN '0001-01-01 00:00:00+00'::TIMESTAMPTZ
+                                       AND '9999-12-31 23:59:59.999999+00'::TIMESTAMPTZ, FALSE))
+        WHEN 'boolean' THEN field_type IN ('boolean', 'string', 'unknown')
+        WHEN 'array' THEN field_type IN ('list', 'unknown')
+        WHEN 'object' THEN field_type IN ('object', 'unknown')
+    END, TRUE)
+$$;
+
+CREATE OR REPLACE FUNCTION stored_value_converts(field_type TEXT, value JSONB) RETURNS BOOLEAN
+LANGUAGE SQL STABLE PARALLEL SAFE AS $$
+    SELECT CASE
+        WHEN jsonb_typeof(value) IS DISTINCT FROM 'string' THEN FALSE
+        WHEN field_type = 'boolean' THEN (value #>> '{}') IN ('true', 'false')
+        WHEN field_type = 'number' THEN
+            CASE
+                WHEN (value #>> '{}') !~ '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$' THEN FALSE
+                WHEN pg_input_is_valid(value #>> '{}', 'float8') THEN TRUE
+                ELSE strpos(value #>> '{}', '.') > 0 AND abs((value #>> '{}')::NUMERIC) < 1
+            END
+        ELSE FALSE
+    END
+$$;
+
+CREATE OR REPLACE FUNCTION stored_value_power(base NUMERIC, exponent INTEGER) RETURNS NUMERIC
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+DECLARE
+    result NUMERIC := 1;
+    factor NUMERIC := base;
+    remaining INTEGER := exponent;
+BEGIN
+    WHILE remaining > 0 LOOP
+        IF remaining % 2 = 1 THEN
+            result := result * factor;
+        END IF;
+        remaining := remaining / 2;
+        IF remaining > 0 THEN
+            factor := factor * factor;
+        END IF;
+    END LOOP;
+    RETURN result;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION stored_value_shortest(nearest FLOAT8) RETURNS NUMERIC
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+DECLARE
+    bits BYTEA := float8send(nearest);
+    biased INTEGER;
+    mantissa NUMERIC;
+    binary_exponent INTEGER;
+    scale INTEGER;
+    fives NUMERIC;
+    exact NUMERIC;
+    low NUMERIC;
+    high NUMERIC;
+    even BOOLEAN;
+    first_digit INTEGER;
+    last_place INTEGER;
+    step NUMERIC;
+    below NUMERIC;
+    above NUMERIC;
+    below_in BOOLEAN;
+    above_in BOOLEAN;
+    chosen NUMERIC;
+BEGIN
+    biased := ((get_byte(bits, 0) & 127) << 4) | (get_byte(bits, 1) >> 4);
+    mantissa := ((get_byte(bits, 1) & 15)::BIGINT << 48) | (get_byte(bits, 2)::BIGINT << 40)
+                | (get_byte(bits, 3)::BIGINT << 32) | (get_byte(bits, 4)::BIGINT << 24)
+                | (get_byte(bits, 5)::BIGINT << 16) | (get_byte(bits, 6)::BIGINT << 8) | get_byte(bits, 7)::BIGINT;
+    IF biased = 0 AND mantissa = 0 THEN
+        RETURN 0;
+    END IF;
+    IF biased = 0 THEN
+        binary_exponent := -1074;
+    ELSE
+        binary_exponent := biased - 1075;
+        mantissa := mantissa + 4503599627370496;
+    END IF;
+    even := mantissa % 2 = 0;
+    -- The float is mantissa * 2^binary_exponent; times 10^scale, it and its halfway points are whole numbers.
+    scale := greatest(0, 2 - binary_exponent);
+    fives := stored_value_power(5, scale);
+    exact := mantissa * stored_value_power(2, binary_exponent + scale) * fives;
+    high := (2 * mantissa + 1) * stored_value_power(2, binary_exponent + scale - 1) * fives;
+    IF mantissa = 4503599627370496 AND biased > 1 THEN
+        -- A power of two: the float below it is half as far.
+        low := (4 * mantissa - 1) * stored_value_power(2, binary_exponent + scale - 2) * fives;
+    ELSE
+        low := (2 * mantissa - 1) * stored_value_power(2, binary_exponent + scale - 1) * fives;
+    END IF;
+    first_digit := length(exact::TEXT) - 1 - scale;
+    FOR digits IN 1..17 LOOP
+        last_place := first_digit - digits + 1;
+        step := stored_value_power(10, last_place + scale);
+        below := div(exact, step) * step;
+        above := below + step;
+        below_in := (below > low AND below < high) OR (even AND (below = low OR below = high));
+        above_in := (above > low AND above < high) OR (even AND (above = low OR above = high));
+        IF below_in OR above_in THEN
+            chosen := CASE
+                WHEN NOT above_in THEN below
+                WHEN NOT below_in THEN above
+                WHEN exact - below < above - exact THEN below
+                WHEN above - exact < exact - below THEN above
+                WHEN div(below, step) % 2 = 0 THEN below
+                ELSE above
+            END;
+            RETURN trim_scale((div(chosen, step)::TEXT || 'e' || last_place)::NUMERIC);
+        END IF;
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION stored_value_converted(field_type TEXT, value JSONB) RETURNS JSONB
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    text_value TEXT;
+    nearest FLOAT8;
+    stored NUMERIC;
+BEGIN
+    IF NOT stored_value_converts(field_type, value) THEN
+        RETURN NULL;
+    END IF;
+    text_value := value #>> '{}';
+    IF field_type = 'boolean' THEN
+        RETURN to_jsonb(text_value = 'true');
+    END IF;
+    IF strpos(text_value, '.') = 0 THEN
+        RETURN to_jsonb(text_value::NUMERIC);
+    END IF;
+    -- A text that float8 does not take here rounds to zero (stored_value_converts).
+    nearest := CASE WHEN pg_input_is_valid(text_value, 'float8') THEN text_value::FLOAT8 ELSE 0 END;
+    stored := stored_value_shortest(nearest);
+    IF stored = trunc(stored) AND stored < 1e16 THEN
+        stored := round(stored, 1);
+    END IF;
+    IF nearest < 0 THEN
+        stored := -stored;
+    END IF;
+    RETURN to_jsonb(stored);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION repair_stored_values(target_dataset INTEGER, quiet BOOLEAN DEFAULT FALSE,
+                                                drop_indexes BOOLEAN DEFAULT TRUE)
+RETURNS JSONB LANGUAGE plpgsql AS $$
+DECLARE
+    dataset_name TEXT;
+    mirror BOOLEAN;
+    stored_in TEXT;
+    names TEXT[];
+    field_keys TEXT[];
+    field_types TEXT[];
+    promoted BOOLEAN[];
+    field RECORD;
+    unfit JSONB := '{}';
+    undecided TEXT[] := '{}';
+    held TEXT[];
+    decided TEXT;
+    converting_keys TEXT[] := '{}';
+    converting_types TEXT[] := '{}';
+    retyped JSONB := '[]';
+    repaired JSONB := '[]';
+    left_fields JSONB := '[]';
+    rewritten BIGINT := 0;
+    changed BOOLEAN := FALSE;
+    index_name TEXT;
+    local_before TEXT;
+BEGIN
+    SELECT d.name, EXISTS (SELECT 1 FROM mirrors m WHERE m.dataset_id = d.id)
+    INTO dataset_name, mirror
+    FROM datasets d WHERE d.id = target_dataset AND NOT d.deleting;
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object('repaired', '[]'::JSONB, 'left', '[]'::JSONB, 'rows', 0);
+    END IF;
+    stored_in := CASE WHEN mirror THEN 'local_metadata' ELSE 'metadata' END;
+    SELECT array_agg(f.field_name ORDER BY f.field_name),
+           array_agg(CASE WHEN mirror THEN substr(f.field_name, 8) ELSE f.field_name END ORDER BY f.field_name),
+           array_agg(f.field_type ORDER BY f.field_name),
+           array_agg(f.is_promoted ORDER BY f.field_name)
+    INTO names, field_keys, field_types, promoted
+    FROM dataset_fields f
+    WHERE f.dataset_id = target_dataset
+      AND CASE WHEN mirror THEN f.origin = 'local' AND starts_with(f.field_name, '@local.')
+               ELSE f.origin = 'metadata' AND NOT starts_with(f.field_name, '@local.')
+                    AND f.field_name <> ALL (stored_value_skipped_keys()) END;
+    IF names IS NULL THEN
+        RETURN jsonb_build_object('repaired', '[]'::JSONB, 'left', '[]'::JSONB, 'rows', 0);
+    END IF;
+    IF NOT quiet THEN
+        RAISE NOTICE '0046: dataset % (%): reading the values of % fields', target_dataset, dataset_name,
+            cardinality(names);
+    END IF;
+
+    -- What fits each field's type, and what converts to it, in one pass over the dataset's samples: each value
+    -- judged once (0 fits, 1 converts, 2 neither; OFFSET 0 keeps the judging from being written out twice).
+    FOR field IN EXECUTE format(
+        $find$SELECT name, field_key, field_type, count(*) AS valued, count(*) FILTER (WHERE judged > 0) AS unfit,
+                     count(*) FILTER (WHERE judged = 1) AS converts
+              FROM (SELECT r.name, r.field_key, r.field_type,
+                           CASE WHEN stored_value_fits(r.field_type, e.value) THEN 0
+                                WHEN stored_value_converts(r.field_type, e.value) THEN 1 ELSE 2 END AS judged
+                    FROM samples s CROSS JOIN LATERAL jsonb_each(s.%I) AS e(field_key, value)
+                    JOIN unnest($2::TEXT[], $3::TEXT[], $4::TEXT[]) AS r(name, field_key, field_type)
+                      ON r.field_key = e.field_key
+                    WHERE s.dataset_id = $1 AND jsonb_typeof(e.value) <> 'null'
+                    OFFSET 0) values_judged
+              GROUP BY name, field_key, field_type
+              ORDER BY name$find$, stored_in)
+        USING target_dataset, names, field_keys, field_types
+    LOOP
+        IF field.field_type <> 'unknown' AND field.unfit = field.converts THEN
+            IF field.converts > 0 THEN
+                converting_keys := converting_keys || field.field_key;
+                converting_types := converting_types || field.field_type;
+                repaired := repaired || jsonb_build_object('field', field.name, 'type_before', field.field_type,
+                                                           'type_after', field.field_type,
+                                                           'converted', field.converts);
+                IF NOT quiet THEN
+                    RAISE NOTICE '0046: dataset % (%), field %: stays %; values converted: %', target_dataset,
+                        dataset_name, field.name, field.field_type, field.converts;
+                END IF;
+            END IF;
+        ELSE
+            undecided := undecided || field.field_key;
+            unfit := unfit || jsonb_build_object(field.name, CASE WHEN field.field_type = 'unknown'
+                                                                  THEN field.valued ELSE field.unfit END);
+        END IF;
+    END LOOP;
+
+    -- The others: which kinds of value each holds, and the one type that takes them all, if any.
+    IF cardinality(undecided) > 0 THEN
+        FOR field IN EXECUTE format(
+            $kinds$SELECT r.name, r.field_type, r.promoted, jsonb_object_agg(k.kind, k.counted ORDER BY k.kind) AS kinds
+                   FROM (SELECT e.field_key, stored_value_kind(e.value) AS kind, count(*) AS counted
+                         FROM samples s CROSS JOIN LATERAL jsonb_each(s.%I) AS e(field_key, value)
+                         WHERE s.dataset_id = $1 AND e.field_key = ANY ($6::TEXT[])
+                           AND jsonb_typeof(e.value) <> 'null'
+                         GROUP BY 1, 2) k
+                   JOIN unnest($2::TEXT[], $3::TEXT[], $4::TEXT[], $5::BOOLEAN[])
+                        AS r(name, field_key, field_type, promoted) ON r.field_key = k.field_key
+                   GROUP BY r.name, r.field_type, r.promoted
+                   ORDER BY r.name$kinds$, stored_in)
+            USING target_dataset, names, field_keys, field_types, promoted, undecided
+        LOOP
+            held := ARRAY(SELECT jsonb_object_keys(field.kinds) ORDER BY 1);
+            decided := CASE
+                WHEN held <@ ARRAY['list'] THEN 'list'
+                WHEN held <@ ARRAY['object'] THEN 'object'
+                WHEN held <@ ARRAY['boolean', 'datetime', 'number', 'string'] THEN
+                    CASE WHEN cardinality(held) = 1 THEN held[1] ELSE 'string' END
+            END;
+            IF decided IS NULL THEN
+                left_fields := left_fields || jsonb_build_object(
+                    'field', field.name, 'type', field.field_type,
+                    'kinds', to_jsonb(ARRAY(SELECT DISTINCT CASE WHEN kind = 'number_out_of_range' THEN 'number'
+                                                                 ELSE kind END
+                                            FROM unnest(held) AS kind ORDER BY 1)));
+                IF NOT quiet THEN
+                    RAISE NOTICE '0046: dataset % (%), field %: left as % (no one type takes its values), holds %',
+                        target_dataset, dataset_name, field.name, field.field_type,
+                        (SELECT string_agg(format('%s %s', key, value), ', ' ORDER BY key)
+                         FROM jsonb_each_text(field.kinds));
+                END IF;
+            ELSE
+                IF field.promoted AND NOT drop_indexes THEN
+                    RAISE EXCEPTION USING ERRCODE = 'FR046', MESSAGE = field.name,
+                        DETAIL = (unfit ->> field.name);
+                END IF;
+                retyped := retyped || jsonb_build_object('name', field.name, 'type_before', field.field_type,
+                                                         'type_after', decided, 'promoted', field.promoted);
+                repaired := repaired || jsonb_build_object('field', field.name, 'type_before', field.field_type,
+                                                           'type_after', decided, 'converted', 0);
+                IF NOT quiet THEN
+                    RAISE NOTICE '0046: dataset % (%), field %: % becomes %, no value converted%', target_dataset,
+                        dataset_name, field.name, field.field_type, decided,
+                        CASE WHEN field.promoted THEN ', its index removed' ELSE '' END;
+                END IF;
+            END IF;
+        END LOOP;
+    END IF;
+
+    -- Decided; now changed: the types, as a type change by hand changes one (a promoted field's index first).
+    FOR field IN SELECT * FROM jsonb_to_recordset(retyped)
+                     AS t(name TEXT, type_before TEXT, type_after TEXT, promoted BOOLEAN) LOOP
+        IF field.promoted THEN
+            -- The name promote gives it (routers/datasets.py, _promoted_index_name).
+            index_name := 'idx_samples_meta_' || target_dataset || '_' || field.name;
+            IF char_length(index_name) > 63 THEN
+                index_name := 'idx_samples_meta_' || target_dataset || '_h'
+                              || left(md5(target_dataset || ':' || field.name), 16);
+            END IF;
+            EXECUTE format('DROP INDEX IF EXISTS %I', index_name);
+            UPDATE dataset_fields SET is_promoted = FALSE
+            WHERE dataset_id = target_dataset AND field_name = field.name;
+            DELETE FROM ann_index_rebuilds
+            WHERE kind = 'field' AND dataset_id = target_dataset AND field_name = field.name;
+        END IF;
+        UPDATE dataset_fields SET field_type = field.type_after, display_type = NULL, overlay_config = NULL
+        WHERE dataset_id = target_dataset AND field_name = field.name;
+        DELETE FROM dataset_field_stats WHERE dataset_id = target_dataset AND field_name = field.name;
+        changed := TRUE;
+    END LOOP;
+
+    -- And the values that convert, every field of a row in one rewrite of it.
+    IF cardinality(converting_keys) > 0 THEN
+        local_before := current_setting('fridge.mirror_local', TRUE);
+        IF mirror THEN
+            PERFORM set_config('fridge.mirror_local', target_dataset::TEXT, TRUE);
+        END IF;
+        EXECUTE format(
+            $convert$UPDATE samples s SET %1$I = s.%1$I || c.changes
+                     FROM (SELECT s2.id,
+                                  jsonb_object_agg(r.field_key,
+                                                   stored_value_converted(r.field_type, s2.%1$I -> r.field_key))
+                                      AS changes
+                           FROM samples s2
+                           JOIN unnest($2::TEXT[], $3::TEXT[]) AS r(field_key, field_type)
+                             ON s2.%1$I ? r.field_key
+                           WHERE s2.dataset_id = $1
+                             AND NOT stored_value_fits(r.field_type, s2.%1$I -> r.field_key)
+                             AND stored_value_converts(r.field_type, s2.%1$I -> r.field_key)
+                           GROUP BY s2.id) c
+                     WHERE s.id = c.id AND s.dataset_id = $1$convert$, stored_in)
+            USING target_dataset, converting_keys, converting_types;
+        GET DIAGNOSTICS rewritten = ROW_COUNT;
+        IF mirror THEN
+            PERFORM set_config('fridge.mirror_local', COALESCE(local_before, ''), TRUE);
+        END IF;
+        changed := TRUE;
+    END IF;
+
+    IF changed THEN
+        UPDATE datasets SET stats_need_refresh = TRUE, stats_full_refreshed_at = NULL,
+                            stats_full_requests = stats_full_requests + 1
+        WHERE id = target_dataset;
+    END IF;
+    RETURN jsonb_build_object(
+        'repaired', COALESCE((SELECT jsonb_agg(entry ORDER BY entry ->> 'field')
+                              FROM jsonb_array_elements(repaired) AS entry), '[]'::JSONB),
+        'left', left_fields,
+        'rows', rewritten);
+END;
+$$;

@@ -906,15 +906,29 @@ except fridge.FieldTypeError as error:
   fields, a source whose values fit their types is never refused, in whatever order and batches it is written, and
   the copy's fields have the source's types. Into a dataset that has a field of another type, that type judges, and a
   value that doesn't fit refuses its batch (the batches before it are written). A source that still holds a value
-  its own field doesn't take (one from before this rule, or a mirror of an older primary) is refused the same way,
-  naming the field: fix it in the source. `python -m fridge.sync_between_instances` names the source's types the
+  its own field doesn't take (one from before this rule, a mirror of an older primary, or a field the upgrade left) is
+  refused the same way, naming the field: fix it in the source. `python -m fridge.sync_between_instances` names the source's types the
   same way.
 - Two writes that first give one field a type at once: one wins, and the other gets a 409 that the SDK retries; the
   retry is judged by the type the field took.
 - A rename or a clone with `overwrite` onto a field that has values is refused (422, `overwrite_does_not_fit`, with
   the count and one sample) when a value the target keeps does not fit the type it takes from the source; nothing
-  is converted there: clear the target first, or don't overwrite. A field's type can't be changed by hand
-  (`set_field_type`) while a bulk job on the dataset is unfinished, a stopped one too (until it is discarded).
+  is converted there: clear the target first, change its type first (which converts), or don't overwrite.
+- A type change by hand (`set_field_type`, Dataset Settings > Fields) keeps the same rule for what is stored: a stored
+  value that fits the new type stays, one that converts to it is converted (texts to numbers, `"true"` and `"false"`
+  to yes/no), and if one does neither the change is refused (422 `type_change_refused`, with `field`, `from`, `to`,
+  `count` and one `sample` `{id, filepath}`; no stored value is shown) and nothing changes. So text to number passes
+  when every value is a number or a text that converts, and number to text, or list to text with no list stored,
+  rewrites nothing. To `unknown` it is refused while the field holds a value: clear the field instead. It can't be
+  done while a bulk job on the dataset is unfinished, a stopped one too (until it is discarded), nor on an indexed
+  field. A change with values to convert on a dataset of more than 1,000 samples runs as a job (the SDK waits for
+  it; `wait=False` returns the Job): until it ends the field takes no other write (a write of it gets a 409 the SDK retries until the job
+  ends), and writes of the dataset's other fields go on. It converts first and changes the field's type last, so a
+  job stopped half way leaves a text field holding the numbers it made; it is not resumed, but asked for again.
+- When a database comes to this release, its stored values are made to fit once ([Upgrading](UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)):
+  what converts is converted, a field whose values another type takes as they are takes that type, and a field no
+  one type takes (a list among texts) is left and named; a copy of its dataset is refused until it is fixed. A version restore ends the same way: its answer lists the
+  fields it `repaired` and the fields it `left`.
 - The quality scores (`compute_uniqueness`, `compute_representativeness`, and normalizing them) are numbers: a
   `metadata_field` that exists and is not a number field, a text field too, is refused at the first chunk, with the
   field and its type only.
@@ -2264,6 +2278,15 @@ conflict, with all changes rolled back. Retry a concurrency conflict after the o
 writer finishes. The returned `auto_snapshot_id` can be restored with
 `exact_membership=True` to undo membership changes; deleted embeddings/hashes still
 require backfilling.
+
+A revert ends with the dataset's stored values fitting their types, as the upgrade leaves a database
+([Upgrading](UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)): a version saved before a value had
+to fit brings back its own values, and samples added since may hold another type than a restored field's. What
+converts is converted, a field whose values another type takes as they are takes that type, and a field no one type
+takes is left. The result says so: `repaired`, a list of `{"field", "type_before", "type_after", "converted"}`, and
+`left`, a list of `{"field", "type", "kinds"}`. A revert that would change an indexed field's type, or bring back a
+value its index can't hold, is refused (HTTP 409, `restore_needs_index_removed`, with `field` and `count`) before
+anything changes: remove the field's index first.
 
 ### Check Current Status
 

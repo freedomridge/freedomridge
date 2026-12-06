@@ -338,7 +338,10 @@ def test_vector_schema_keeps_registry_metadata(registry_database):
             assert fields[name]['sample_count'] == 1
             assert fields[name]['type'] == schema[name]['type']
             assert fields[name]['is_promoted'] is False
-        await datasets.set_field_type(1, 'vehicles', datasets.SetFieldTypeRequest(field_type='datetime'), USER)
+        # A declared type its values don't have, as a type change by hand left it before rule 1.12 refused that.
+        await database.execute(
+            "UPDATE dataset_fields SET field_type = 'datetime' WHERE dataset_id = 1 AND field_name = 'vehicles'",
+        )
         for response in (await datasets.get_dataset_schema(1), await datasets._get_dataset_field_stats_impl(1, None)):
             vector = next(field for field in response if field['name'] == 'vehicles')
             assert vector['type'] == 'detections'

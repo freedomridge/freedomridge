@@ -31,6 +31,32 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   naming `number` stores a CSV column's `"4"` as 4. `add_samples_from` and
   `python -m fridge.sync_between_instances` name the source's types with each batch, so a copy's fields have the
   source's types in whatever order its samples are written.
+- **A type change by hand converts what converts, or is refused**
+  ([SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). `set_field_type` and Dataset Settings > Fields now keep the
+  rule for what is stored: a value that converts to the new type is converted (texts like `"4"` to numbers), and a
+  value that neither fits nor converts refuses the change (422 `type_change_refused`, with the count and one sample),
+  nothing changed. Before, it changed the record and rewrote nothing, so a text field declared a number kept its
+  texts, a way into the fault above. To `unknown` it is refused while the field holds a value (clear it instead). A
+  change with values to convert on a dataset of more than 1,000 samples runs as a job that converts first and changes
+  the type last; until it
+  ends the field takes no other write (a 409 the SDK waits on), and writes of other fields go on. The settings page
+  shows the refusal's reason, and while such a job runs, that it does.
+- **A version restore ends with every stored value fitting its type**, as the upgrade leaves a database (below): its
+  answer adds `repaired` and `left`. A restore that would change an indexed field's type, or bring back a value its
+  index refuses, answers 409 `restore_needs_index_removed` before anything changes.
+- A rename's or a clone's job judges what each of its units copies by the target's type, so a job asked for before
+  this release whose source the upgrade gave another type fails at its next unit (that unit writes nothing; discard
+  the job).
+
+### Upgrade notes
+
+- **Stored values are made to fit their types** by migration `0046_stored_values_fit.sql`, applied with
+  `scripts/apply_migrations.sh` with the app stopped (step 4 of [Upgrading](docs/UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)).
+  A value that converts is converted where it lies; a field whose values another type takes as they are takes that
+  type (a promoted one loses its index, and its display type and overlay are forgotten); a field no one type takes (a
+  list among texts) is left as it is and named. The runner prints a line a field. It reads every sample, and rewrites
+  only the rows that hold a value to convert; a read-only query in the upgrade notes lists beforehand what it will do,
+  and another finds a field's stray values. Followers fetch a primary's repair at their next sync.
 
 ## 3.0.0 (2026-11-27)
 

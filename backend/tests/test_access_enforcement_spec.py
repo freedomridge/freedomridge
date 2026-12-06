@@ -595,7 +595,9 @@ ROUTES: list[Route] = [
         'PATCH',
         F + '/type',
         'edit',
-        lambda c: Call(f'/api/datasets/{c.d}/fields/note/type', {'field_type': 'unknown'}),
+        # The field's own type: the level is checked before the change is judged. (Rule 1.12 of "a write keeps a
+        # field's type" refuses `unknown` while the field holds values, as `note` does.)
+        lambda c: Call(f'/api/datasets/{c.d}/fields/note/type', {'field_type': 'string'}),
     ),
     route(
         'POST',
