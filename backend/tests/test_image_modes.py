@@ -113,7 +113,6 @@ def test_overlay_base_of_a_16_bit_png_is_not_white():
 
 
 def test_sdk_metrics_of_a_16_bit_image_describe_the_image_not_white():
-    pytest.importorskip('cv2')
     from fridge import compute_image_metrics
 
     metrics = compute_image_metrics(sixteen_bit(values=np.full((32, 32), 32768, dtype=np.uint16)))

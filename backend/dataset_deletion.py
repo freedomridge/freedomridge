@@ -139,7 +139,7 @@ async def _submit(pool, dataset_id, user_id, *, resume):
             dataset_id,
             job['id'],
         )
-        # At most two logical lane owners. Unstarted followers are reaped by claim_job.
+        # At most one owner a lane (job_queue.LANES), every lane cancelled. Unstarted followers are reaped by claim_job.
         await connection.execute(
             """UPDATE job_controls SET cancel_requested=TRUE WHERE job_id IN (
                    SELECT id FROM jobs WHERE dataset_id=$1 AND id<>$2

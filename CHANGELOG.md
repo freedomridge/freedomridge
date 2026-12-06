@@ -71,8 +71,47 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   `{"maskPath", "label"}` stored before this release, which was read as classifications (text badges), is now drawn as
   masks; the dataset's fields read it as a masks list after its first write or a full statistics refresh.
 
+### Image metrics computed on the server
+
+- **New: image metrics as a job on the server** ([DATASET_MANAGEMENT.md](docs/DATASET_MANAGEMENT.md#image-metrics),
+  [SDK.md](docs/SDK.md#image-metrics-here-or-on-the-server)). Dataset Settings > Image metrics (a new tab), `POST
+  /datasets/{id}/image-metrics` or the SDK's `compute_metrics(on_server=True)` start a run that computes the eight
+  numbers (brightness, blurriness, contrast, entropy, salt_and_pepper, saturation, pct_underexposed, pct_overexposed)
+  for the dataset's images and objects, each from its own file, read as the app shows it with the dataset's storage
+  configuration: no Python and no direct file access are needed. Progress and Cancel are in the Jobs indicator; the
+  sidebar shows the new fields with their ranges when it ends. By default a run fills in what is missing and never
+  overwrites a number that is there; "compute again for all" overwrites. Videos and audio files are never read; a file
+  that is no image, missing, refused, too large for the server or out of the server's reach is left alone and counted
+  (an image whose computing takes its process down or outlasts a step, or whose read does, is computed again alone, and
+  counted if it fails there: it never fails the run; an object whose bytes alone are more than the server's memory
+  can hold is not read at all), and the run's result names the first twenty of each. An image that needs more memory
+  than is free while the server is busy waits for it, two minutes an image (not counting while a map fit runs on the
+  server; the tab says it is waiting for memory), and is then counted as short of memory, for a later run; one whose
+  header shows it is larger than the image reader takes is counted at once, never waited for. One run a dataset at a
+  time, which
+  any user with edit level may cancel; while it is unfinished, a rename or a clear of one of the eight fields, or a
+  rename or clone onto one, is refused (409). It runs in a new job lane, `background`, so no other job of the dataset
+  waits for it, and computes at the lowest CPU priority within a memory budget. A mirror refuses it: run it on the
+  primary, and the numbers arrive with the next sync (every number written is a change the mirrors sync).
+- **The SDK computes image metrics with numpy and Pillow only.** `fridge.compute_image_metrics` gives the same numbers
+  as before, bit for bit, without OpenCV; the `metrics` extra installs nothing more (it stays a valid name).
+- **`compute_metrics()` on the caller's machine follows the server's rule**: it skips a sample none of whose eight
+  keys is missing (before: any sample with `brightness`), writes only the keys a sample lacks (before: all eight, over
+  a typed `brightness`), and refuses with `fridge.FieldTypeError` before reading an image when one of the eight fields
+  exists with another type (before: it wrote numbers into a text field).
+
 ### Upgrade notes
 
+- **A third job lane** (`background`, for the image metrics job) by migration `0047_background_lane.sql`, which only
+  widens the two lane checks; apply it with `scripts/apply_migrations.sh` as usual.
+- **The job runner reads sample files now**: in `docker-compose.prod.yml` it gets the backend's storage settings
+  (`STORAGE_TYPE`, `S3_BUCKET`, `S3_REGION`, one list for both services) and a quarter of the page's CPU weight: every
+  service now says its CPU shares, 1024, and the job runner `JOB_RUNNER_CPU_SHARES` (default 170), in
+  `docker-compose.try.yml` (what `npx freedomridge` runs) too. A deployment of its
+  own that starts the job runner gives it the same storage settings as the backend, or every `s3://` sample of a
+  dataset served by them counts as not readable. A deployment that computes metrics should set
+  `JOB_RUNNER_MEMORY_LIMIT`: without it an image between the memory free and the most the runner can have waits two
+  minutes before it is counted short of memory ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#cpu-and-memory)).
 - **Stored values are made to fit their types** by migration `0046_stored_values_fit.sql`, applied with
   `scripts/apply_migrations.sh` with the app stopped (step 4 of [Upgrading](docs/UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)).
   A value that converts is converted where it lies; a field whose values another type takes as they are takes that

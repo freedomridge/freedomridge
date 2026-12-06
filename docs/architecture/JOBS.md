@@ -49,8 +49,11 @@ browsing. It is read-only: it does not convert synchronous operations or change 
 
 ## Execution contract
 
-1. **Submission.** An operation submits a `jobs` row with a `lane`: `user` for work a person asked for, or
-   `maintenance` for scheduled upkeep. Deduplication joins only an identical request that is still
+1. **Submission.** An operation submits a `jobs` row with a `lane`: `user` for work a person asked for,
+   `maintenance` for scheduled upkeep, or `background`, which only the image metrics job uses
+   ([below](#image-metrics)): a run of hours that holds up no other job of its dataset, and that none holds up,
+   which is safe because what it leaves half way is single samples' numbers, which every other operation already
+   meets safely. Deduplication joins only an identical request that is still
    queued, unstarted and not being cancelled, from the same submitter (`dedupe_owner`).
    - Generic submissions with a different `barrier` queue a follow-up. Statistics explicitly
      coalesce a later barrier into the same submitter's unstarted, uncancelled queued refresh.
@@ -68,10 +71,11 @@ browsing. It is read-only: it does not convert synchronous operations or change 
    candidate filtering materializes the owner set once per poll and excludes blocked followers before
    the candidate limit, rather than rescanning job history for each waiting job. After locking a lane,
    the claim rechecks ownership to cover concurrent claims.
-   Maintenance and user lanes remain independent. Server and compute jobs share those lanes.
+   The three lanes are independent of each other. Server and compute jobs share those lanes.
    Ordinary edits never take a job-lane lock.
 3. **Slots.** A runner has N slots (`JOB_WORKER_SLOTS`, default 3). With more than one slot, slot 0
-   takes only `user` work, so long maintenance units can't occupy every slot. Its handler pool is explicit
+   takes only `user` work, so long maintenance units can't occupy every slot. `background` work shares the other
+   slots with maintenance, and gives its slot up every ten seconds as every job does (the step budget). Its handler pool is explicit
    (`JOB_POOL_MAX_SIZE`, default 2 per slot), plus one connection reserved for restore recovery.
    - Slots share one event loop and that pool. A handler that blocks the loop, or holds many connections,
      still delays the user slot, hence the handler rules below.
@@ -281,7 +285,10 @@ configs/memberships (`FRIDGE_TEST_DELETION_SCALE=1`).
 
 Status and history require current dataset access. After deletion, only the submitting
 user or an administrator may read the retained job. Global jobs are administrator-only.
-Cancellation additionally requires an administrator or the submitting power user.
+Stopping, resuming or discarding a job (`_can_cancel` in `routers/jobs.py`) needs an administrator, a manager of
+its dataset, or its starter while they have the level its kind needs (edit for most kinds, tag for a bulk edit of
+tags alone; a patch import and a mirror's sync are an administrator's only). A map re-fit and an image metrics run
+are the dataset's, not their starter's: any user with edit level there may stop them.
 Status responses omit internal arguments, checkpoints, and lease credentials. Dataset job
 history uses a bounded, chronological keyset cursor rather than offset pagination.
 Raw errors and results are included only for administrators and the job's submitter, even
@@ -322,14 +329,14 @@ FIFO position: placement, lanes, retries and available worker kinds also affect 
 
 This is read-only visibility, not a new execution gate. Ordinary edits continue; a
 whole-dataset job in the same lane waits behind the unfinished owner, including remote compute.
-Maintenance and user lanes remain independent. Synchronous operation endpoints
+The lanes are independent of each other. Synchronous operation endpoints
 appear here only once they run on the job runner.
 
 ### Cancel and history
 
 The jobs UI offers:
 - **Cancel.** The indicator offers a cancel control only where the cancel endpoint would accept
-  it: administrators, and the power user who submitted the job. The active-jobs response carries
+  it (the rule above). The active-jobs response carries
   `can_cancel`, computed by the same rule the endpoint enforces. Confirmation is built into the
   page. A running job stops after its current step and shows "Cancellation requested" until then;
   a 409 means the job row was briefly busy, and the person is asked to retry.
@@ -340,6 +347,82 @@ The jobs UI offers:
   submitter). It is fetched and polled only while open.
 - **Background jobs.** `GET /api/admin/jobs` (administrators only) lists jobs that belong to no
   dataset, such as scheduled cleanup, on the System status page.
+
+### Image metrics
+
+`image_metrics` (`backend/image_metrics.py`; the routes in [DATASET_MANAGEMENT.md](../DATASET_MANAGEMENT.md#image-metrics))
+computes the eight numbers of `fridge.compute_image_metrics` for a dataset's images, objects and samples of unknown
+kind, each read from its own file through `backend/media_read.py`, the path rules the media route uses.
+
+- **Lane `background`, its own.** In the user lane a run of hours would hold bulk edits and index builds; in the
+  maintenance lane, statistics and map placement. One run a dataset at a time is the request's own rule, under the
+  field gate held shared and an advisory lock of the dataset's run requests, since the queue's joining of equal
+  requests joins only one submitter's unstarted request: a request finds any unfinished run, joins it with the same
+  `recompute` and is refused (409) with the other. A dataset's deletion cancels it as it cancels every lane's owner.
+- **Units.** A unit aims at ten seconds (at most 10,000 samples, so its write commits within the publication budget),
+  in id order up to the highest id when the run was asked for. Samples are chosen by `media_type` before any file is
+  read; one with no key missing is counted, not read. Files are read ahead (S3 objects through the dataset's storage
+  configuration, never the API's media cache) and computed in processes of their own at `nice` 19, one per CPU,
+  admitted against `map_refit.fit_allowance()`, read at the unit's start (contract 10.2). An S3 object's length comes
+  with storage's answer before its body: twice it is taken from the budget before the body is read (one whose bytes
+  alone are over the most is not read: `too_large` with `bytes`; over free now, it waits, below), and its pixels' need (26 bytes a pixel) before it
+  is decoded. A sample waits for room only holding nothing: one whose bytes don't fit at once closes the answer and
+  opens it again after its wait; one whose pixels' need doesn't fit beside the unit's others gives its bytes back,
+  waits for its whole need, and reads the object again. So no two samples each wait for room the other's bytes take.
+  A local file is opened by the computing process and never held, its length not counted. Pillow's size guard is off only in those processes; the run judges what it would refuse.
+  An answer without a length is read, then judged by its pixels and bytes together (10.13); an open the deadline or a
+  cancel gives up closes its body when the call ends in its thread.
+- **Short of memory** (contract 10.1). A sample's whole need is judged alone against two numbers: `memory_most()` (the
+  machine's memory less the fifth `map_refit` keeps free, never more than `map_refit.cgroup_limit()`, the runner's
+  cgroup `memory.max`, which the fit's headroom reads too) and free
+  now (the unit's budget, `fit_allowance()`). Over the most is `too_large`. A header over Pillow's size guard is
+  `size_guard` at once, never waited for (no memory makes it computable). Between the two, the unit stops reading,
+  gives up the reads after that sample (their tasks cancelled and awaited, and the computing processes ended if one
+  was mid-computing), publishes the samples before it with its cursor just before it, and records it in the
+  checkpoint's `waiting`: what it needs, what was free, and its clock (`since`, a time of day, and `fit`). Each later
+  step first looks again: if it fits free now the unit takes it first with that reading; if `MEMORY_WAIT_SECONDS`
+  have passed with no map fit running here it is counted `short_of_memory` and the unit goes on; otherwise the step
+  raises `QueueContended`, so the run gives its slot up and looks again at the queue's backoff. A map fit running here
+  is a running `map_refit` row whose lease holds by the database's clock and whose `worker_id` is not a remote
+  worker's (`compute-` and a UUID); seeing one holds the clock, and the first look that sees none after it starts the
+  wait again. A look that changes the clock saves it in a step that writes only the checkpoint (and moves the failed
+  try's suspects, which a publication clears, into the checkpoint's `suspects`; a deferral carries them in its error).
+  No shortcut from one waiting sample to the next.
+- **Its write.** Under the field gate held shared by try-lock (`QueueContended` when busy), after a type change of
+  one of the eight has ended, a unit checks the eight fields' types, locks the computed samples' rows, writes the
+  keys missing in each (all eight with `recompute`) in one UPDATE that decides it on the row, then registers what it
+  wrote (writing first, so a new field's registration asks no field-wide statistics pass), judges it by the types
+  registration returns, describes the fields that registration made, and counts every sample it examined in the
+  checkpoint. A field of the eight that is not a number field fails the run (`JobUnprocessable` with the 422's body).
+- **A sample that takes its computing down, or outlasts a unit** (contract 10.7). A unit whose computing process is lost
+  (`BrokenProcessPool` from a crash or the out-of-memory killer, or a `MemoryError` passed back), or that reaches its
+  own deadline (`unit_deadline()`: the kind's limit for a unit less a fifth of it, at most ten seconds) with images
+  still in a computing process or objects still being read, ends those processes and raises `ComputeLost`, a transient
+  error whose `job_error` names the suspects: the samples lost with a process, those in a process and those whose object
+  is being read (10.10). A read given up is ended by closing its body. The runner records it with the error; the next
+  unit reads them from `job['error']` (and any its predecessor left in the checkpoint's `suspects`), and computes them
+  first, each alone: its object read within the deadline (one that runs out is `too_large`, reason `time`, with `bytes`,
+  judged first-suspect-only as below), then its header and its computing each in a `multiprocessing` process of its own,
+  whose `exitcode` is read. A MemoryError, or a SIGKILL this runner did not send, is `too_large` (`reason` `memory`); a
+  suspect computed first in its unit that outlasts the deadline is ended and `too_large` (`time`), a later one is named
+  again for the next unit; any other ending (a crash, an abort, a non-zero exit) is `undecodable`. That unit publishes
+  the suspects alone, keeping them in the checkpoint's `ahead` so later units pass over them, so one such image costs
+  one failed try and the publication after it resets the count: a dataset of a hundred never meets `max_failures`. Tests
+  put faults into one file's computing through `COMPUTE_FAULTS` (empty in the app).
+- **Storage.** A missing object (`NoSuchKey`, 404), a refusal of one object, an `http(s)://` path and a path the media
+  route refuses count against their sample. Connection errors, 5xx, throttling and credential errors, and a unit in
+  which every read (two or more) was refused the same way, raise `StorageUnavailable`, a transient error: the unit is
+  tried again as the queue retries and the run fails after the policy's tries, with what storage answered.
+- **Its end.** The last step asks the ordinary statistics refresh (as the system, joining the scheduler's) and waits
+  for that job, polling a few seconds a step and giving its slot up between looks (`QueueContended`), at most two
+  minutes: the per-block work its writes recorded is enough for exact ranges, but the page refreshes at the job's
+  end, which could come before that pass. Then it ends all the same, its result saying `ranges: "next_pass"`. A
+  cancelled run has no last step.
+- **Field operations.** A rename or a clear of one of the eight, or a rename or clone onto one, is refused while a run
+  is unfinished (409 `image_metrics_running`: inline, as a job, and when a stopped field job is resumed), and the run's
+  request is refused while such a field job is unfinished (409 `field_job_unfinished`); both under the field gate.
+- Recorded for later: a second runner that takes only the computing (its own weight and memory limit), which a remote
+  worker taking the kind would make natural.
 
 ## Incremental exact-duplicate upkeep
 

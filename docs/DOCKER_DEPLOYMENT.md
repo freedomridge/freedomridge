@@ -100,8 +100,9 @@ kernel stops only the fit, and the runner retries it with fewer points. Exports 
 "Memory containment is not available": build maps with the SDK instead (`compute_visualization`), or let a
 compute worker fit them (below).
 
-**Heavy computation runs where the SDK runs.** Embeddings, image metrics and maps are computed by
-the SDK on the machine that calls it, which only uploads the results. Run those from a machine
+**Heavy computation runs where the SDK runs.** Embeddings and maps are computed by
+the SDK on the machine that calls it, which only uploads the results (image metrics can be too, or by the job
+runner: [below](#image-metrics)). Run those from a machine
 with the RAM, CPU or GPU for them; the server does not need to be sized for that work. Map re-fits can
 work the same way: set `JOB_RUNNER_PLACEMENTS=server` in `.env` and run `python -m fridge.worker` on a
 machine with the memory ([SDK](SDK.md), "Compute workers"). The server still exports the vectors and swaps
@@ -109,6 +110,104 @@ the new map in; only the fit moves, so the server needs no `JOB_RUNNER_MEMORY_LI
 worker claims within 12 hours is cancelled, and the old map stays. Without a machine of your own, the server
 can start one on AWS for the waiting fits and let it power off afterwards ([On-demand compute
 workers](ON_DEMAND_WORKERS.md)).
+
+### Image metrics
+
+The eight image metrics (Dataset Settings > Image metrics, or the SDK's `compute_metrics(on_server=True)`;
+[DATASET_MANAGEMENT.md](DATASET_MANAGEMENT.md#image-metrics)) are computed by the job runner, which reads each image
+and object file itself, as the backend does to serve it:
+
+- **Files.** It mounts the data volume at `FRIDGE_DATA_ROOT`, as the backend does, and gets the backend's storage
+  settings (`STORAGE_TYPE`, `S3_BUCKET`, `S3_REGION`: in `docker-compose.prod.yml` one list both services share, so add
+  a storage setting there, not to one service) and `STORAGE_ENCRYPTION_KEY`, which decrypts the storage
+  configurations' secrets. On AWS it reads S3 with the instance role, as the backend does. A deployment of its own
+  that starts the job runner without these settings counts every `s3://` sample it can't route as not readable
+  (`not_allowed`). It neither reads nor fills the backend's media cache.
+- **Time.** One 8-megapixel photo takes about 0.17 s of one core of a desktop CPU, so 500,000 take about a day on one
+  core, longer on the live server's slower shared cores, plus reading from S3. The run goes on in the background; no
+  other job of the dataset waits for it (it has a job lane of its own), and the page stays usable.
+
+#### CPU and memory
+
+**CPU.** The images are computed in processes of their own at the lowest priority (`nice` 19), as many at once as the
+runner has CPUs. That makes them yield to the runner's own work, but a priority inside one container doesn't yield to
+another container, so `docker-compose.prod.yml` (and `docker-compose.try.yml`, which the launcher runs on one machine)
+gives every service its CPU shares, 1024, and the job runner a quarter of the page's weight (`JOB_RUNNER_CPU_SHARES`,
+default 170). A weight is felt only when the CPUs are fought over, and it is on the whole runner on purpose: most jobs
+spend their CPU in the database, and what the runner computes itself (these metrics, map fits, parts of an import or a
+backup) should yield to the page. It costs the run almost nothing, since a weight acts only while the page wants a
+CPU. Without containers (the processes of one user) the priority alone does it.
+
+Measured with the API, the job runner and the database each in a container of its own, all three on the same two
+physical cores, with 3-megapixel images and a run going, against a baseline with no run and the cores kept at full
+clock (an idle desktop core clocks down; a cloud server's does not):
+
+| Runner's weight | A thumbnail alone | The grid's page request | 8 thumbnails at once (a grid page loading) | The run, samples a minute |
+|---|---|---|---|---|
+| 100 (the API's) | +19% (p95 +40%) | +12% | +44% | 1653 |
+| 67 (two thirds; 640 shares give 70) | +11% (p95 +28%) | +11% | +35% | 1642 |
+| 25 (a quarter, the default) | +5% (p95 +7%) | +11% | +17% | 1626 |
+
+The figures for one request are good to about 3 points, the burst's to 10 to 15. So at a quarter, a thumbnail alone is
+within about 5% of its usual time and the grid's page request within about 11%, and a grid page's burst of thumbnails
+is about a sixth slower while a run computes. The page request's 11% is the same at every weight: it is not the CPU
+share (most likely the computing's memory traffic), and no weight removes it.
+
+cgroup v2 gives a container a weight (100 when it sets none), not shares, and docker turns shares into a weight in one
+of two ways, by its runtime's version:
+
+- The newer conversion (docker 29.1 with runc 1.3 on cgroup v2, as measured): 1024 shares are weight 100, the same as
+  a container that sets none; 170 are 25; 640 are 70.
+- The older, runc's linear one: 1024 shares are 39, 170 are 7, 640 are 25.
+
+No one number on the runner alone gives a quarter under both (170 is 7 under the older, beside the 100 of a service
+that sets none; 640 is 70 under the newer). With every service saying 1024, the runner is a quarter of the page's
+weight under the newer conversion (25 against 100) and a little under a fifth under the older (7 against 39), and the
+app's services keep one weight among themselves either way. Read the weights in the containers:
+
+```bash
+docker compose -f docker-compose.prod.yml exec job-runner cat /sys/fs/cgroup/cpu.weight  # 25 newer, 7 older
+docker compose -f docker-compose.prod.yml exec backend cat /sys/fs/cgroup/cpu.weight     # 100 newer, 39 older
+```
+
+The weights are read on production itself at each release. Two cases a weight does not cover:
+
+- **Two threads of one core.** The measurement's two physical cores are production's (an arm64 instance whose CPUs
+  share no core). Other deployers' x86 instances with two virtual CPUs often have two threads of one core: there the
+  computing slows the page whatever the weight, since the page's thread shares the core with it.
+- **Burstable instances.** A run of hours uses every CPU the page leaves, and so spends CPU credits. Where the
+  instance's credit setting holds it to its baseline once they are gone ("standard"), the whole server, the page too,
+  runs at that baseline until the run ends; where it may go over ("unlimited", the usual default), it costs surplus
+  credits instead, a few tens of cents for a run of five hours on two virtual CPUs. Check the setting before a long
+  run.
+
+**Memory.** Computing an image needs up to 26 bytes a pixel at its peak, beside the file while it is held, so one very
+large image can need gigabytes. Each image is judged by what it needs by itself against two numbers:
+
+- **The most** the runner can have: the machine's memory less a fifth, and never more than the runner's container
+  limit where one is set. An image that needs more is not decoded and is counted as too large for this server, at
+  once.
+- **Free now**: the memory available less a fifth of the machine's, and never more than the runner's own container
+  limit leaves (the map fit's rule), read when none of the run's images is held. The images computed at once are
+  admitted by their pixel count against it, so a map fit in the same runner and a run each size themselves on what
+  is free when they look. An image that needs more than is free now, but not more than the most, waits: the step
+  ends just before it, the run gives its slot up and looks again later, and the job's message names the image by its
+  id, with what it needs and what was free when it began to wait. (One whose header shows it is larger than the image
+  reader takes is not waited for: it could not be read with any memory.) The wait is two minutes an image and does
+  not run while a map fit runs on this server (a fit takes the free memory on purpose, and ends); at the run's first
+  look after it (the queue's waits double from 5 seconds, so about 155 seconds after the wait began) the image is
+  counted `short_of_memory`, and the run goes on with the next.
+
+An `s3://` object's bytes count too, from before they are read: its length comes with storage's answer, twice it is
+judged and taken from the budget before the body is read, and an object whose bytes alone are more than the most is not
+read at all (too large for this server, by its length). A local file is opened by the computing process itself and
+never held by the runner. With 4.33 GiB or more it refuses no image the image reader takes.
+
+Set `JOB_RUNNER_MEMORY_LIMIT` on a deployment that computes metrics. It is the backstop: without it (the default) a
+mistake meets the host's out-of-memory killer, which often picks the database. And it makes the most nearer the truth:
+without a limit the most counts memory other services hold for good (the database's), so a server with no container
+limit pays two minutes for each image between the two numbers (it waits, then is counted short of memory), where with
+a limit such an image is judged too large at once. A run works without it.
 
 ## TLS, startup and admin login
 
@@ -190,7 +289,7 @@ docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate backe
 | backend | API, media access checks, lazy CPU CLIP text/image inference |
 | db | PostgreSQL 18, PostGIS and pgvector |
 | worker | Hourly pruning of media caches only |
-| job-runner | Background jobs (index builds, statistics, placing new points on maps, map re-fits where supported, schedules) and expired demo-account cleanup; see [Sizing](#sizing) |
+| job-runner | Background jobs (index builds, statistics, placing new points on maps, map re-fits where supported, [image metrics](#image-metrics), schedules) and expired demo-account cleanup; see [Sizing](#sizing) |
 | backup | Daily logical dumps, two local copies, optional S3 copy |
 | certbot | On-demand certificate issuance/renewal; `tls` profile |
 

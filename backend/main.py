@@ -37,6 +37,7 @@ from .routers import (
     filter_query,
     followers,
     hashes,
+    image_metrics,
     index_advisor,
     jobs,
     primaries,
@@ -277,6 +278,7 @@ app.include_router(hashes.router, prefix="/api")
 app.include_router(versions.router, prefix="/api")
 app.include_router(sampling.router, prefix="/api")
 app.include_router(quality.router, prefix="/api")
+app.include_router(image_metrics.router, prefix="/api")
 app.include_router(concepts.router, prefix="/api")
 app.include_router(jobs.router, prefix="/api")
 app.include_router(backup_settings.router, prefix="/api")
@@ -553,6 +555,7 @@ from decimal import Decimal  # noqa: E402
 
 from fastapi.responses import RedirectResponse  # noqa: E402
 
+from . import media_read  # noqa: E402
 from .access import check_dataset_access, missing_unless_allowed  # noqa: E402
 from .database import db  # noqa: E402
 from .routers.auth import get_optional_user  # noqa: E402
@@ -565,72 +568,36 @@ log = logging.getLogger("fridge.media")
 _SAFE_FIELD_RE = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_]{0,62}$')
 
 
-def _parse_s3_path(s3_path: str) -> tuple[str, str]:
-    """`s3://bucket/key/with/slashes` -> ('bucket', 'key/with/slashes')."""
-    rest = s3_path[5:]  # strip "s3://"
-    if '/' not in rest:
-        return rest, ''
-    bucket, key = rest.split('/', 1)
-    return bucket, key
+# The path rules are media_read's, the one place that decides what the server reads for the media route and for the
+# jobs that read sample files (the image metrics job). These wrappers give the route's answers: each refusal as the
+# HTTPException it has always been.
+_parse_s3_path = media_read.parse_s3_path
 
 
 def _validate_s3_key(key: str) -> None:
-    """Reject S3 keys that would escape the dataset-scoped cache directory.
-
-    The cache path is `S3_LOCAL_PATH/{dataset_id}/{key}`. A malicious DB value
-    like `s3://bucket/../../etc/passwd` would parse to key=`../../etc/passwd`
-    and os.path.join would happily let it traverse out. Reject anything with
-    a `..` segment, a leading `/`, or a NUL byte.
-
-    Raises HTTPException(400) on invalid keys so the caller sees the failure
-    clearly instead of silently serving the wrong file.
-    """
-    if not key:
-        raise HTTPException(status_code=400, detail="Empty S3 key")
-    if key.startswith('/') or '\x00' in key:
-        raise HTTPException(status_code=400, detail=f"Unsafe S3 key: {key}")
-    # Normalise path separators and check each segment
-    for segment in key.replace('\\', '/').split('/'):
-        if segment in ('..', '.'):
-            raise HTTPException(status_code=400, detail=f"Unsafe S3 key: {key}")
+    """Refuse an S3 key that would escape the dataset-scoped cache folder (400), so the caller sees the failure
+    instead of the wrong file being served."""
+    try:
+        media_read.validate_s3_key(key)
+    except media_read.UnsafePath as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
 
 
 def _validate_bucket(bucket: str) -> None:
-    """Reject bucket names that would escape the cache dir once interpolated
-    into `S3_LOCAL_PATH/{dataset_id}/{bucket}/{key}`. The bucket is now part of
-    the on-disk cache path (so two buckets with the same key don't collide), so
-    a malicious `s3://../key` must not be allowed to traverse out."""
-    if not bucket or bucket in ('..', '.') or '/' in bucket or '\\' in bucket or '\x00' in bucket:
-        raise HTTPException(status_code=400, detail=f"Unsafe bucket name: {bucket}")
+    """Refuse a bucket name that would escape the cache folder once part of its path (400)."""
+    try:
+        media_read.validate_bucket(bucket)
+    except media_read.UnsafePath as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
 
 
 def _resolve_local_path(path: str) -> str:
-    """Resolve a local filepath for serving and confirm it stays inside the
-    configured FRIDGE_DATA_ROOT (same containment contract the /files route
-    enforces). Returns the resolved absolute path.
-
-    Freedom Ridge's schema allows absolute filepaths anywhere on disk in
-    principle, but the runtime policy is: local samples must live under
-    FRIDGE_DATA_ROOT. Anything else is either a data-entry bug or a
-    path-traversal attempt.
-
-    Relative filepaths are anchored to FRIDGE_DATA_ROOT (NOT the process CWD).
-    Ingest tools store relative paths for host/container portability (e.g. the
-    BDD100K example writes `bdd100k/100k_images/...`); without this join,
-    realpath() resolved them against the backend's CWD and every local image
-    404/403'd. The containment check below still blocks `../` traversal because
-    it runs after the join + realpath.
-    """
-    if not os.path.isabs(path):
-        path = os.path.join(DATA_ROOT, path)
-    resolved = os.path.realpath(path)
-    data_root = os.path.realpath(DATA_ROOT)
-    if resolved != data_root and not resolved.startswith(data_root + os.sep):
-        raise HTTPException(
-            status_code=403,
-            detail="Local filepath is outside FRIDGE_DATA_ROOT",
-        )
-    return resolved
+    """The resolved absolute path of a local filepath, which must stay inside FRIDGE_DATA_ROOT (403 otherwise); a
+    relative one is anchored to it (media_read.resolve_local_path)."""
+    try:
+        return media_read.resolve_local_path(path, DATA_ROOT)
+    except media_read.NotAllowed as error:
+        raise HTTPException(status_code=403, detail=str(error)) from None
 
 
 # --- Media content-type policy --------------------------------------------------
@@ -978,50 +945,9 @@ async def _media_from_primary(source, path: str, params: dict) -> Response:
 _HIGH_BIT_DEPTH_SUFFIXES = (".png", ".tif", ".tiff")
 
 
-class _S3ObjectFile(io.RawIOBase):
-    """An S3 object as a seekable file read by byte ranges, so Pillow reads an image's header without the whole object
-    (a PNG's header is in its first bytes; a TIFF's directory can be anywhere in the file)."""
-
-    def __init__(self, client, bucket: str, key: str):
-        self.client, self.bucket, self.key = client, bucket, key
-        self.position = 0
-        self.size: int | None = None
-
-    def readable(self) -> bool:
-        return True
-
-    def seekable(self) -> bool:
-        return True
-
-    def tell(self) -> int:
-        return self.position
-
-    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
-        if whence == io.SEEK_END and self.size is None:
-            raise io.UnsupportedOperation("The object's size isn't known yet")
-        self.position = max(0, offset + (0, self.position, self.size or 0)[whence])
-        return self.position
-
-    def readinto(self, buffer) -> int:
-        if not len(buffer) or (self.size is not None and self.position >= self.size):
-            return 0
-        try:
-            answer = self.client.get_object(
-                Bucket=self.bucket,
-                Key=self.key,
-                Range=f"bytes={self.position}-{self.position + len(buffer) - 1}",
-            )
-            self.size = int(answer["ContentRange"].rsplit("/", 1)[1])
-            body = answer["Body"]
-            try:
-                data = body.read(len(buffer))
-            finally:
-                body.close()
-        except Exception as error:  # a storage error, or no byte range in the answer: the image isn't read
-            raise OSError(f"Couldn't read s3://{self.bucket}/{self.key}: {error}") from error
-        buffer[: len(data)] = data
-        self.position += len(data)
-        return len(data)
+# An S3 object read by byte ranges (media_read.S3ObjectFile): its errors are OSErrors, as always, that keep storage's
+# own error code.
+_S3ObjectFile = media_read.S3ObjectFile
 
 
 async def _is_high_bit_depth(dataset_id: int, path: str) -> bool:
@@ -1061,6 +987,49 @@ async def _is_high_bit_depth(dataset_id: int, path: str) -> bool:
         return False  # not an image Pillow reads: served as it is, as before
 
 
+def _media_rules() -> media_read.Rules:
+    """The path rules and reads as this module names them (its wrappers, and storage's routing as imported here)."""
+    return media_read.Rules(resolve=_resolve_local_path, route=route_s3_bucket, backend=backend_for_route)
+
+
+class _MediaCache:
+    """The API's media cache of S3 originals (S3_LOCAL_PATH/{dataset}/{bucket}/{key}), which media_read reads before
+    it fetches an object and fills after. The bucket is part of the path, so the same key in two buckets (images in
+    one, masks in another) never serves the other's bytes."""
+
+    async def read(self, dataset_id: int, bucket: str, key: str) -> bytes | None:
+        return await asyncio.to_thread(read_cache, os.path.join(S3_LOCAL_PATH, str(dataset_id), bucket, key))
+
+    def write(self, dataset_id: int, bucket: str, key: str, body: bytes) -> None:
+        _queue_media_cache(os.path.join(S3_LOCAL_PATH, str(dataset_id), bucket, key), body)
+
+
+def _media_refusal(error: media_read.MediaReadError, dataset_id: int) -> HTTPException:
+    """The media route's answer to a sample's file that was not read: a path it may not read (403), an unsafe one
+    (400), a malformed s3:// path (500), a missing file or object (404), and storage's errors as admins tailing the
+    log tell them apart: denied credentials (500), another S3 error (500), storage that did not answer (502)."""
+    if isinstance(error, media_read.NotAllowed):
+        return HTTPException(status_code=403, detail=str(error))
+    if isinstance(error, media_read.UnsafePath):
+        return HTTPException(status_code=400, detail=str(error))
+    if isinstance(error, (media_read.MalformedPath, media_read.NotConfigured)):
+        return HTTPException(status_code=500, detail=str(error))
+    if isinstance(error, media_read.StorageError):
+        bucket, key, cause = error.bucket, error.key, error.__cause__ or error
+        if not error.answered:  # network, DNS, timeout
+            log.error("S3 fetch failed for %s/%s: %s", bucket, key, cause)
+            return HTTPException(status_code=502, detail="Storage backend unreachable")
+        if error.code in ("NoSuchKey", "404"):
+            return HTTPException(status_code=404, detail=f"S3 key not found: {bucket}/{key}")
+        if error.code in ("AccessDenied", "403"):
+            # A server-side credential or bucket-policy fault, not the caller's: they passed the access check.
+            log.error("S3 AccessDenied fetching %s/%s with config for dataset %s", bucket, key, dataset_id)
+            return HTTPException(status_code=500, detail="Storage backend denied access (check credentials)")
+        log.error("S3 ClientError (%s) fetching %s/%s: %s", error.code or "", bucket, key, cause)
+        return HTTPException(status_code=500, detail=f"S3 error: {error.code or ''}")
+    return HTTPException(status_code=404, detail=str(error))  # Missing: "File not found on disk"
+
+
 async def _require_readable_source(dataset_id: int, path: str) -> None:
     """The storage checks _fetch_media_bytes makes before it reads a source, without reading it: a local path must
     stay under the data root, and an s3:// path must be in a bucket this dataset may use now.
@@ -1068,101 +1037,31 @@ async def _require_readable_source(dataset_id: int, path: str) -> None:
     A cached thumbnail, crop or overlay is served only after these, so restricting a storage configuration to other
     datasets stops its derived images too, not only its originals. External URLs are refused where they are fetched.
     """
-    if path.startswith(("http://", "https://")):
+    try:
+        await media_read.locate(dataset_id, path, rules=_media_rules())
+    except media_read.RemotePath:
         return
-    if not path.startswith("s3://"):
-        _resolve_local_path(path)
-        return
-    bucket, key = _parse_s3_path(path)
-    if not bucket or not key:
-        raise HTTPException(status_code=500, detail=f"Malformed s3 path: {path}")
-    _validate_s3_key(key)
-    _validate_bucket(bucket)
-    if await route_s3_bucket(dataset_id, bucket) is None:
-        raise HTTPException(status_code=403, detail="Bucket not authorized for this dataset")
+    except media_read.MediaReadError as error:
+        raise _media_refusal(error, dataset_id) from None
 
 
 async def _fetch_media_bytes(dataset_id: int, path: str) -> tuple[bytes, str]:
-    """Fetch the raw bytes for a resolved media path.
+    """The raw bytes of a resolved media path (media_read.file_bytes, through the media cache), for the branches that
+    hand the image to PIL (overlays, crops, thumbnails). The full view of a local file still uses FileResponse for
+    zero-copy sendfile().
 
-    Handles the same three path shapes as the main serve_sample_media route
-    (local, s3, http) but always returns bytes — used by the overlay branch,
-    which needs to hand the image to PIL for compositing. The non-overlay
-    branch still uses FileResponse for zero-copy sendfile() on local files.
-
-    HTTP URLs are rejected here because composite math against a remote image
-    would mean proxying arbitrary internet content just to blend it locally.
-    External-URL samples don't have overlays in any realistic pipeline.
+    HTTP URLs are refused here: composite math against a remote image would mean proxying arbitrary internet content
+    just to blend it locally.
     """
-    if path.startswith(("http://", "https://")):
+    try:
+        return await media_read.file_bytes(dataset_id, path, rules=_media_rules(), cache=_MediaCache())
+    except media_read.RemotePath:
         raise HTTPException(
             status_code=400,
             detail="Cannot composite an overlay on an external-URL media source",
-        )
-
-    if not path.startswith("s3://"):
-        resolved = _resolve_local_path(path)
-        if not os.path.exists(resolved):
-            raise HTTPException(status_code=404, detail="File not found on disk")
-        with open(resolved, "rb") as f:
-            body = f.read()
-        return body, mimetypes.guess_type(resolved)[0] or "application/octet-stream"
-
-    bucket, key = _parse_s3_path(path)
-    if not bucket or not key:
-        raise HTTPException(status_code=500, detail=f"Malformed s3 path: {path}")
-    _validate_s3_key(key)
-    _validate_bucket(bucket)
-
-    # SSRF / confused-deputy guard: only fetch buckets this dataset is authorized
-    # for. Without this, a user who can set a sample's media path could point it
-    # at s3://arbitrary-bucket/key and the server would fetch it with our IAM creds.
-    route = await route_s3_bucket(dataset_id, bucket)
-    if route is None:
-        raise HTTPException(status_code=403, detail="Bucket not authorized for this dataset")
-
-    # Cache path includes the bucket so the same key in two different buckets
-    # (a realistic multi-bucket dataset: images in one, masks/overlays in
-    # another) can't collide and serve each other's bytes.
-    cached_path = os.path.join(S3_LOCAL_PATH, str(dataset_id), bucket, key)
-    cached_body = await asyncio.to_thread(read_cache, cached_path)
-    if cached_body is not None:
-        return cached_body, mimetypes.guess_type(key)[0] or "application/octet-stream"
-
-    backend = await backend_for_route(route)
-    if backend is None or not backend.s3_client:
-        raise HTTPException(status_code=500, detail="S3 backend not configured for this dataset")
-
-    def _fetch_blocking():
-        resp = backend.s3_client.get_object(Bucket=bucket, Key=key)
-        data = resp["Body"].read()
-        ct = resp.get("ContentType") or mimetypes.guess_type(key)[0] or "application/octet-stream"
-        return data, ct
-
-    try:
-        body, content_type = await asyncio.to_thread(_fetch_blocking)
-    except Exception as e:
-        # Mirror the error mapping used by the main route so admins can tell
-        # missing-key from denied-credentials from unreachable-backend.
-        try:
-            from botocore.exceptions import ClientError
-        except ImportError:
-            ClientError = ()  # type: ignore
-        if isinstance(e, ClientError):
-            code = e.response.get("Error", {}).get("Code", "")
-            if code in ("NoSuchKey", "404"):
-                raise HTTPException(status_code=404, detail=f"S3 key not found: {bucket}/{key}")
-            if code in ("AccessDenied", "403"):
-                log.error("S3 AccessDenied fetching %s/%s with config for dataset %s", bucket, key, dataset_id)
-                raise HTTPException(status_code=500, detail="Storage backend denied access (check credentials)")
-            log.error("S3 ClientError (%s) fetching %s/%s: %s", code, bucket, key, e)
-            raise HTTPException(status_code=500, detail=f"S3 error: {code}")
-        log.error("S3 fetch failed for %s/%s: %s", bucket, key, e)
-        raise HTTPException(status_code=502, detail="Storage backend unreachable")
-
-    _queue_media_cache(cached_path, body)
-
-    return body, content_type
+        ) from None
+    except media_read.MediaReadError as error:
+        raise _media_refusal(error, dataset_id) from None
 
 
 async def _serve_composite(
@@ -1736,29 +1635,9 @@ async def serve_media(
     try:
         stream, first, size, content_type = await asyncio.to_thread(_fetch_blocking)
     except Exception as e:
-        # Map S3 / boto3 errors to meaningful HTTP statuses instead of
-        # collapsing everything to 404. Admins tailing logs need to
-        # distinguish "key actually missing" (data bug) from "credentials
-        # are wrong" (config bug) from "network is down" (infra problem).
-        try:
-            from botocore.exceptions import ClientError
-        except ImportError:
-            ClientError = ()  # type: ignore  # fallthrough if boto3 isn't installed
-        if isinstance(e, ClientError):
-            code = e.response.get("Error", {}).get("Code", "")
-            if code in ("NoSuchKey", "404"):
-                raise HTTPException(status_code=404, detail=f"S3 key not found: {bucket}/{key}")
-            if code in ("AccessDenied", "403"):
-                # Surface as 500 — it's a server-side credential/bucket-policy
-                # bug, not a client auth problem. The caller already passed
-                # our own access-control check.
-                log.error("S3 AccessDenied fetching %s/%s with config for dataset %s", bucket, key, dataset_id)
-                raise HTTPException(status_code=500, detail="Storage backend denied access (check credentials)")
-            log.error("S3 ClientError (%s) fetching %s/%s: %s", code, bucket, key, e)
-            raise HTTPException(status_code=500, detail=f"S3 error: {code}")
-        # Network, DNS, timeout, etc.
-        log.error("S3 fetch failed for %s/%s: %s", bucket, key, e)
-        raise HTTPException(status_code=502, detail="Storage backend unreachable")
+        # S3 / boto3 errors as meaningful HTTP statuses, not all 404: a missing key (data bug), wrong credentials
+        # (config bug) and a network that is down (infra problem) each answer as they are.
+        raise _media_refusal(media_read.storage_error(e, bucket, key), dataset_id) from e
 
     kwargs = _media_response_kwargs(
         content_type,

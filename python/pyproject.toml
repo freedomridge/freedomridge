@@ -26,8 +26,9 @@ embeddings = ["sentence-transformers", "umap-learn", "psutil"]
 huggingface-embeddings = ["torch", "torchvision", "transformers>=5.21"]
 # Patch embeddings (compute_patch_embeddings)
 patch-embeddings = ["torch", "transformers>=5.21"]
-# Image quality metrics (compute_metrics)
-metrics = ["opencv-python-headless"]
+# Image quality metrics (compute_metrics): numpy and Pillow, in the base install. The extra stays so that
+# `pip install "freedomridge[metrics]"` keeps working; it installs nothing more.
+metrics = []
 # Perceptual hashing (compute_hashes)
 hashes = ["imagehash"]
 # Quality scoring + embedding dedup (compute_uniqueness/representativeness/find_unique/find_duplicates)
@@ -40,7 +41,6 @@ all = [
     "torch",
     "torchvision",
     "transformers>=5.21",
-    "opencv-python-headless",
     "imagehash",
     "scikit-learn",
 ]

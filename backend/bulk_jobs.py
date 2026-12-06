@@ -6,7 +6,7 @@ from datetime import datetime
 
 from fastapi import HTTPException
 
-from . import field_kinds, field_types, job_queue, local_writes, stale_lassos
+from . import field_kinds, field_types, image_metrics, job_queue, local_writes, stale_lassos
 from .api_errors import CodedHTTPException
 from .diskspace import INGEST_ROW_BYTES, require_free_space
 from .field_registry import (
@@ -243,6 +243,15 @@ async def submit(pool, dataset_id, user_id, operation, payload):
                 datasets._validate_field_name(field)
                 # Neither the field nor the target may be changing type (backend/field_types.py).
                 await field_types.refuse_while_converting(connection, dataset_id, [field, payload.get('new_name')])
+                # Nor be one image metrics are being computed into (backend/image_metrics.py, rule 2.6).
+                await image_metrics.refuse_while_running(
+                    connection,
+                    dataset_id,
+                    operation,
+                    field,
+                    payload.get('new_name'),
+                )
+                await image_metrics.pause_point(image_metrics.FIELD_OPERATION)
                 source = await datasets._definition(connection, dataset_id, field)
                 if source is not None and source['origin'] != 'metadata':
                     raise HTTPException(400, 'Field operations require a metadata field')
@@ -486,6 +495,15 @@ async def resume(pool, job_id):
             raise HTTPException(409, 'This bulk job was discarded; submit the operation again')
         if job['checkpoint'].get('staging'):
             raise HTTPException(409, 'This bulk job was never fully submitted; discard it and submit it again')
+        if job['args']['operation'] in ('rename', 'clone', 'clear'):
+            # Resumed, it would move a field image metrics are being computed into (rule 2.6), as asked for again.
+            await image_metrics.refuse_while_running(
+                connection,
+                job['dataset_id'],
+                job['args']['operation'],
+                job['args'].get('field_name') or '',
+                job['args'].get('new_name'),
+            )
         if (job['error'] or {}).get('type') == TypeChangedMidJob.__name__:
             raise HTTPException(
                 409,

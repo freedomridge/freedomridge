@@ -240,18 +240,29 @@ def _cgroup_folder(pid) -> Optional[str]:
     return os.path.join('/sys/fs/cgroup', path.lstrip('/'))
 
 
-def cgroup_headroom() -> Optional[int]:
-    """What this process's own cgroup may still allocate, or None without a memory limit. Page cache counts as
-    free, as the kernel reclaims it before an out-of-memory kill (the SDK's _cgroup_headroom_bytes, which sizes
-    the fit the same way)."""
+def cgroup_limit() -> Optional[int]:
+    """This process's own cgroup memory limit (its memory.max) in bytes, or None outside cgroup v2 or without a
+    limit. The fit's headroom reads it, and so does the image metrics run's most (backend/image_metrics.py)."""
     folder = _cgroup_folder('self')
     if folder is None:
         return None
     try:
         with open(os.path.join(folder, 'memory.max')) as limit_file:
             limit = limit_file.read().strip()
-        if limit == 'max':
-            return None
+        return None if limit == 'max' else int(limit)
+    except (OSError, ValueError):
+        return None
+
+
+def cgroup_headroom() -> Optional[int]:
+    """What this process's own cgroup may still allocate, or None without a memory limit. Page cache counts as
+    free, as the kernel reclaims it before an out-of-memory kill (the SDK's _cgroup_headroom_bytes, which sizes
+    the fit the same way)."""
+    limit = cgroup_limit()
+    folder = _cgroup_folder('self')
+    if limit is None or folder is None:
+        return None
+    try:
         with open(os.path.join(folder, 'memory.current')) as current:
             used = int(current.read().strip())
         with open(os.path.join(folder, 'memory.stat')) as stat_file:
@@ -259,7 +270,7 @@ def cgroup_headroom() -> Optional[int]:
     except (OSError, ValueError):
         return None
     cached = int(stat.get('active_file', 0)) + int(stat.get('inactive_file', 0))
-    return max(0, int(limit) - used + cached)
+    return max(0, limit - used + cached)
 
 
 def fit_allowance() -> Tuple[int, int]:
