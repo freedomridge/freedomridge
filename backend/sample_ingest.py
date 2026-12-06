@@ -4,7 +4,19 @@ import os
 from collections import defaultdict
 from typing import Any
 
-from .field_registry import invalidate_values, lock_value_rows, merge_annotation_values, prune_fields, register_fields
+from .api_errors import CodedHTTPException
+from .field_registry import (
+    declared_types,
+    invalidate_values,
+    judge,
+    lock_value_rows,
+    merge_annotation_values,
+    prune_fields,
+    refuse,
+    register_fields,
+    sent_back,
+    typed_by,
+)
 from .label_fields import append_discovery
 from .routers.hashes import hash_upsert_sql
 
@@ -77,8 +89,18 @@ def _unset_query(names):
     """
 
 
-async def insert_samples(connection, dataset_id, samples, on_duplicate, array_fields, replace_tags=False):
-    """replace_tags (update mode only): an existing sample's tags become the ones sent, instead of both."""
+async def insert_samples(
+    connection,
+    dataset_id,
+    samples,
+    on_duplicate,
+    array_fields,
+    replace_tags=False,
+    field_types=None,
+):
+    """replace_tags (update mode only): an existing sample's tags become the ones sent, instead of both. field_types:
+    the types the request names for its metadata fields (only those that are), which a field with no type yet takes
+    and its values are judged by."""
     previous_keys = set()
     if on_duplicate == 'update':
         previous_keys = set(
@@ -109,6 +131,54 @@ async def insert_samples(connection, dataset_id, samples, on_duplicate, array_fi
                 row['array_fields'] = {**(previous.get('array_fields') or {}), **(row.get('array_fields') or {})}
             grouped[sample.filepath] = row
 
+    # A write keeps a field's type (field_registry.judge): the copy of each filepath the request keeps is judged, and
+    # what converts is converted, before anything is inserted, under every on_duplicate: a promoted field's index must
+    # never meet a value the judge refuses or converts. A sample added again (update) that sends a value back as it
+    # stores it isn't judged for it (sent_back); a duplicate that error or skip won't write isn't judged at all. Both
+    # read the stored samples for the samples at issue only, so a request with nothing at fault pays nothing.
+    declared = await declared_types(
+        connection,
+        dataset_id,
+        {name for row in grouped.values() for name in row['metadata']},
+    )
+    typed = typed_by(declared, field_types or {})
+    judged = judge(typed, [(filepath, row['metadata']) for filepath, row in grouped.items()])
+    taken_for_stored: set[str] = set()
+    sent_back_to: dict[str, int] = {}  # update: the samples a value was sent back to (sent_back), by the id read
+    if on_duplicate == 'update':
+        if judged.misfits or judged.converted:
+            pairs = [(misfit[0], misfit[1]) for misfit in judged.misfits]
+            pairs += [(conversion[0], conversion[2]) for conversion in judged.converted]
+            found = await connection.fetch(
+                """SELECT pair.filepath, pair.key, samples.id, samples.metadata->pair.key AS value
+                   FROM unnest($2::text[], $3::text[]) AS pair(filepath, key)
+                   JOIN samples ON samples.dataset_id = $1 AND samples.filepath = pair.filepath
+                   WHERE samples.metadata ? pair.key""",
+                dataset_id,
+                [pair[0] for pair in pairs],
+                [pair[1] for pair in pairs],
+            )
+            judged = sent_back(judged, {(row['filepath'], row['key']): row['value'] for row in found})
+            at_issue = {(misfit[0], misfit[1]) for misfit in judged.misfits}
+            at_issue.update((conversion[0], conversion[2]) for conversion in judged.converted)
+            passed = {filepath for filepath, key in pairs if (filepath, key) not in at_issue}
+            sent_back_to = {row['filepath']: row['id'] for row in found if row['filepath'] in passed}
+    elif judged.misfits or judged.mixed:
+        at_fault = {misfit[0] for misfit in judged.misfits}
+        at_fault.update(filepath for filepath, row in grouped.items() if judged.mixed.keys() & row['metadata'].keys())
+        stored = await connection.fetchval(
+            'SELECT array_agg(filepath) FROM samples WHERE dataset_id = $1 AND filepath = ANY($2::text[])',
+            dataset_id,
+            sorted(at_fault),
+        )
+        if stored:
+            taken_for_stored = set(stored)
+            judged = judge(
+                typed,
+                [(filepath, row['metadata']) for filepath, row in grouped.items() if filepath not in taken_for_stored],
+            )
+    refuse(judged, 'filepath')
+
     query = _insert_query(array_fields, on_duplicate, replace_tags)
     written = {}
     rows = list(grouped.values())
@@ -127,6 +197,25 @@ async def insert_samples(connection, dataset_id, samples, on_duplicate, array_fi
         inserted = await connection.fetch(query, dataset_id, payloads)
         written.update({row['filepath']: row['id'] for row in inserted})
     await connection.execute('SET LOCAL plan_cache_mode = DEFAULT')
+    if taken_for_stored & written.keys():
+        # A sample at fault read as stored, and so not judged, was written after all: the read holds no lock, and a
+        # bulk delete's unit deletes samples under the shared gate. Judged now, it refuses the request, which rolls
+        # back. (A promoted field's index may have answered first, in its own words: refused either way.)
+        refuse(
+            judge(typed, [(filepath, row['metadata']) for filepath, row in grouped.items() if filepath in written]),
+            'filepath',
+        )
+    if any(written.get(filepath) != sample_id for filepath, sample_id in sent_back_to.items()):
+        # A value sent back as its sample stores it was not judged, but the sample was deleted after the read (which
+        # holds no lock; a bulk delete's unit deletes under the shared gate), and the insert added it anew holding
+        # that value unjudged. Nothing is written; the retry meets a new sample, judged as any other.
+        raise CodedHTTPException(
+            409,
+            'Nothing was written: a sample of the request was deleted while it was being written. Send the request '
+            "again: the sample is then added anew, and judged as a new one (refused if a value doesn't fit).",
+            'sample_deleted_meanwhile',
+            headers={'Retry-After': '1'},
+        )
     if on_duplicate == 'update':
         # A sample added again that sent null for a list field: the insert kept its stored list (COALESCE), and null
         # unsets it (rule 1.5). Only when a sample of the request did: one statement more, in the same transaction.
@@ -159,7 +248,14 @@ async def insert_samples(connection, dataset_id, samples, on_duplicate, array_fi
 
     written_metadata = [grouped[filepath]['metadata'] for filepath in written]
     inserted_fields: set[str] = set()
-    declared = await register_fields(connection, dataset_id, written_metadata, inserted_fields)
+    declared = await register_fields(
+        connection,
+        dataset_id,
+        written_metadata,
+        inserted_fields,
+        judged=declared,
+        named=field_types,
+    )
     await append_discovery(connection, dataset_id, written_metadata)
     await lock_value_rows(
         connection,

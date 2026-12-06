@@ -54,6 +54,7 @@ DATASET = 76
 QUERY = [1.0, 0.0, 0.0, 0.0]
 ORDER = ['notalist', 'kind', 'null', 'blue', 'unlabelled', 'red', 'none', 'empty']  # nearest to QUERY first
 NEAR = 5
+NOT_A_LIST = ('notalist', 'detections')  # (sample, field): a text where the field holds lists
 # For the reference, the list column is read as a key of the row: a sample never set has none.
 ROWS = {
     name: spec.Row({**held['metadata'], **held.get('array_fields', {})}, tags=tuple(held['tags']))
@@ -90,16 +91,32 @@ async def plant(r: Regions) -> spec.Planted:
     await r.dataset(DATASET)
     made = await r.call(ADMIN, 'POST', f'/api/datasets/{DATASET}/array-fields', json={'field_name': 'pests'})
     assert made.is_success, made.text
+    # `notalist`'s text where the others hold a list of labels is put in by SQL, and the field made text, as an older
+    # release's first write of them made it: a write that mixes a list with a text in one field is refused now.
     samples = [
         {
             'filepath': f'{name}.jpg',
-            'metadata': held['metadata'],
+            'metadata': {key: value for key, value in held['metadata'].items() if (name, key) != NOT_A_LIST},
             'tags': held['tags'],
             **({'array_fields': held['array_fields']} if 'array_fields' in held else {}),
         }
         for name, held in SAMPLES.items()
     ]
     await datasets.add_samples(DATASET, {'samples': samples}, user=ADMIN_USER)
+    name, key = NOT_A_LIST
+    await r.database.execute(
+        'UPDATE samples SET metadata = metadata || jsonb_build_object($3::text, $4::jsonb) '
+        'WHERE dataset_id = $1 AND filepath = $2',
+        DATASET,
+        f'{name}.jpg',
+        key,
+        SAMPLES[name]['metadata'][key],
+    )
+    await r.database.execute(
+        "UPDATE dataset_fields SET field_type = 'string' WHERE dataset_id = $1 AND field_name = $2",
+        DATASET,
+        key,
+    )
     stored = await r.database.fetch('SELECT id, filepath, metadata, tags FROM samples WHERE dataset_id = $1', DATASET)
     for row in stored:
         name = row['filepath'][: -len('.jpg')]

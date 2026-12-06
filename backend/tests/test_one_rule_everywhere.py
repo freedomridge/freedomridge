@@ -199,7 +199,13 @@ def test_the_list_tests_a_not_needs_are_true_or_false_never_null(registry_databa
             'unlabelled': {'f': [{'confidence': 0.5}]},
         }
         names = list(values)
-        await add(2, [(None, {'name': name, **values[name]}) for name in names], 'total/row')
+        # The text among lists is put in by SQL: a write that mixes a list with a text in one field is refused now.
+        await add(2, [(None, {'name': name, **values[name]}) for name in names if name != 'text'], 'total/row')
+        await add(2, [(None, {'name': 'text'})], 'total/row-text')
+        await database.execute(
+            """UPDATE samples SET metadata = metadata || '{"f": "a list"}'
+               WHERE dataset_id = 2 AND filepath LIKE 'total/row-text%'""",
+        )
         rows = await database.fetch(
             f"SELECT metadata->>'name' AS name, {datasets._list_sql("metadata->'f'")} AS listed, "
             f"{datasets._labels_valued_sql('f', 'label')} AS labelled FROM samples "

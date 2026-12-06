@@ -4,6 +4,34 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## Unreleased
+
+### 422: fix the data or the field; retrying won't pass
+
+- **A change in what a write accepts: a value must fit its field's type**
+  ([SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). A field keeps the type its first write gave it. A value of
+  another kind is converted where nothing is lost (into a number field, a text written as a plain decimal number:
+  `"4.50"` is stored as 4.5; into a yes/no field, `"true"` and `"false"`) and refused where something would be. A
+  refused request writes nothing and answers 422 `value_does_not_fit`, naming each field at fault with its type, how
+  many values and one sample; the SDK raises `fridge.FieldTypeError`, a `requests.HTTPError` with `.fields`.
+  **Writes that passed before are refused now.** The commonest, from CSV files: `""` sent to a datetime field was
+  stored, and is refused. Retrying won't pass: change the field's type, or clear the field, or fix the data. An
+  importer that sends batches has written the batches before the refused one. Before, such a value was stored, a
+  statistics refresh listed it, and from then on every add of the field failed with `invalid input syntax for type
+  json`; a number field's listed values now hold numbers only. Also: a value sent back as the sample stores it is
+  not judged, so a sample can still be saved; a bulk set job is judged when it is asked for, and its request gives a
+  new field its type; of two writes that first give a field a type at once, one gets a 409 that the SDK retries; a
+  rename or a clone with `overwrite` is refused (422 `overwrite_does_not_fit`) when a value the target keeps doesn't
+  fit the type it takes; a type change by hand is refused while a bulk job on the dataset is unfinished; a quality
+  score is refused into a field that exists and isn't a number field; a bulk job's units judge what they write, and
+  one that meets a field given another type meanwhile fails the job, which can only be discarded.
+- **New: a request that adds samples may name the types of its fields** (`field_types`; the SDK's
+  `add_samples(..., field_types=...)`, [SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). A field with no type
+  yet takes the one named, whatever the batch holds, so an importer's fields are typed alike in every batch, and
+  naming `number` stores a CSV column's `"4"` as 4. `add_samples_from` and
+  `python -m fridge.sync_between_instances` name the source's types with each batch, so a copy's fields have the
+  source's types in whatever order its samples are written.
+
 ## 3.0.0 (2026-11-27)
 
 A major version: the server and the SDK must both be 3.x, and the upgrade starts from 2.14.0. Filters now read one

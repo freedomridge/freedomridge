@@ -232,7 +232,8 @@ class ServerWorker:
             logger.warning('Worker %s stopped after losing job %s', self.worker_id, job['id'])
         except Exception as error:
             try:
-                detail = {'type': type(error).__name__, 'message': str(error)}
+                # An error may carry its own answer to record beside them (bulk_jobs.TypeChangedMidJob: 422's body).
+                detail = {**getattr(error, 'job_error', {}), 'type': type(error).__name__, 'message': str(error)}
                 if job_queue.is_transient(error):
                     count_failure = not isinstance(error, job_queue.QueueContended)
                     await self._record_end(

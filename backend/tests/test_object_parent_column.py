@@ -64,14 +64,14 @@ def test_the_column_follows_every_write_of_an_object_and_its_image_and_never_fai
         await add(
             1,
             [
-                ('object', {'parent_id': str(second)}),  # a string names it too
+                ('object', {'parent_id': str(second)}),  # a text that converts: stored as the number, naming it
                 ('object', {'parent_id': other}),  # an image of another dataset
                 ('object', {'parent_id': on_first}),  # another object
                 ('object', {'parent_id': 99_999_999}),  # nothing
                 ('object', {'parent_id': 99_999_999_999}),  # beyond INTEGER
                 ('object', {'parent_id': -first}),
                 ('object', {'parent_id': first + 0.5}),
-                ('object', {'parent_id': 'abc'}),
+                ('object', {}),  # 'abc', put in by SQL below: a write refuses it now
                 ('object', {'parent_id': None}),
                 ('object', {'label': 'standalone'}),
                 (None, {'parent_id': first}),  # a crop made by to_patches: an image, never linked
@@ -79,14 +79,21 @@ def test_the_column_follows_every_write_of_an_object_and_its_image_and_never_fai
             's3://p/b',
         )
         made = await ids(database, 1, 's3://p/b')
+        await database.execute(
+            """UPDATE samples SET metadata = '{"parent_id": "abc"}'
+               WHERE dataset_id = 1 AND filepath = 's3://p/b-7.jpg'""",
+        )
         assert await column(database, first, second, on_first, *made) == [None, None, first, second] + [None] * 10
 
         # metadata.parent_id changed through the API: a sample's PATCH, a bulk set, a removed key.
         update = datasets.SampleUpdate
         await datasets.update_sample(1, on_first, update(metadata={'parent_id': second}), user=USER)
         assert await column(database, on_first) == [second]
-        await datasets.update_sample(1, on_first, update(metadata={'parent_id': 'junk'}), user=USER)
-        assert await column(database, on_first) == [None]
+        # A text that is no number is refused now (a write keeps a field's type): the column stays as it was.
+        with pytest.raises(HTTPException) as refused:
+            await datasets.update_sample(1, on_first, update(metadata={'parent_id': 'junk'}), user=USER)
+        assert refused.value.status_code == 422
+        assert await column(database, on_first) == [second]
         bulk = datasets.BulkSetRequest
         await datasets.bulk_set_metadata(1, bulk(sample_ids=[on_first], metadata={'parent_id': first}), user=USER)
         assert await column(database, on_first) == [first]

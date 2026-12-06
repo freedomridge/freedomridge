@@ -40,8 +40,18 @@ async def every_kind(database) -> dict:
         'gone': {'parent_id': 99_000_000},
         'none': {},
     }
-    await add(1, [('object', {**values[kind], 'label': 'weed'}) for kind in UNLINKED], 's3://r/b')
+    # The junk text among the number field's ids is put in by SQL, as an older release's write left it: a write
+    # refuses it now.
+    await add(
+        1,
+        [('object', {**values[kind], 'label': 'weed'} if kind != 'junk' else {'label': 'weed'}) for kind in UNLINKED],
+        's3://r/b',
+    )
     unlinked = await ids(database, 1, 's3://r/b')  # in UNLINKED's order: the paths end -0 .. -5
+    await database.execute(
+        """UPDATE samples SET metadata = metadata || '{"parent_id": "abc"}' WHERE id = $1""",
+        unlinked[UNLINKED.index('junk')],
+    )
     assert await database.fetchval('SELECT count(parent_id) FROM samples WHERE id = ANY($1::int[])', unlinked) == 0
     return {'corn': corn, 'soy': soy, 'on_corn': on_corn, 'on_soy': on_soy, **dict(zip(UNLINKED, unlinked))}
 

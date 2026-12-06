@@ -22,14 +22,14 @@ export const FIXTURE_VERSION = 'e2e-fixture-1';
 /** What the fixture makes (frontend/e2e/fixtures/regions-e2e.geojson). */
 export const FIXTURE_COUNTS = { country: 5, state: 8, group: 3 };
 
-const ROOT = path.resolve(__dirname, '..', '..');
+export const ROOT = path.resolve(__dirname, '..', '..');
 const FILE = path.join(__dirname, 'fixtures', 'regions-e2e.geojson');
 
 /** ci.yml's e2e database (the Install + start backend step's DATABASE_URL). */
 const GITHUB_E2E_DATABASE = 'postgres://freedomridge:password@localhost:5432/freedomridge';
 
 /** The Python that has the backend's packages: the activated environment, ci_local's, or the repository's. */
-function backendPython(): string | undefined {
+export function backendPython(): string | undefined {
     const candidates = [
         process.env.VIRTUAL_ENV ? path.join(process.env.VIRTUAL_ENV, 'bin', 'python') : '',
         path.join(ROOT, '.venv-e2e', 'bin', 'python'),
@@ -54,6 +54,11 @@ async def main():
 asyncio.run(main())
 `;
 
+/** The e2e backend's database, where the run says it: ci_local's DATABASE_URL, or ci.yml's in GitHub Actions. */
+export function e2eDatabaseUrl(): string {
+    return process.env.DATABASE_URL || (process.env.GITHUB_ACTIONS === 'true' ? GITHUB_E2E_DATABASE : '');
+}
+
 /** Why the region tests don't run, or null when the run opted in to loading the fixture. */
 export const regionsNotOptedIn: string | null = process.env.FRIDGE_E2E_LOAD_REGIONS === '1'
     ? null
@@ -67,7 +72,7 @@ type Sets = { sets: Array<{ name: string; loaded: { version: string } | null }> 
  */
 export async function loadRegionFixture(cookie: string): Promise<string | null> {
     if (regionsNotOptedIn) return regionsNotOptedIn;
-    const databaseUrl = process.env.DATABASE_URL || (process.env.GITHUB_ACTIONS === 'true' ? GITHUB_E2E_DATABASE : '');
+    const databaseUrl = e2eDatabaseUrl();
     if (!databaseUrl) return 'DATABASE_URL is not set: set it to the e2e backend\'s database to load the region fixture';
     const env = { ...process.env, DATABASE_URL: databaseUrl };
     const loaded = ((await apiFetch(cookie, '/admin/regions')) as Sets).sets.find(set => set.name === REGION_SET)?.loaded;

@@ -22,6 +22,7 @@ import time
 from typing import Dict
 
 from .core.client import Client, _raise_for_status
+from .core.copy_objects import FIELD_TYPES, batch_field_types
 
 # Metadata keys a server of this version refuses (they name a sample's own fields, which are copied as such): an older
 # source can still hold them, so they are left out, and the run says how often.
@@ -113,9 +114,18 @@ def sync(
 
     # A mirror's own fields (`@local.`, docs/FOLLOWERS.md) are the source server's alone: the target isn't a mirror of
     # it, so it couldn't take them under those names. They're left out, and the run says so.
-    own = sorted(f['name'] for f in source.get_schema(source_id) if f.get('origin') == 'local')
+    schema = source.get_schema(source_id)
+    own = sorted(f['name'] for f in schema if f.get('origin') == 'local')
     if own:
         print(f"Left out, {len(own)} field(s) of the source server's own: {', '.join(own)}")
+
+    # The source's field types, read once: each batch names its fields' (field_types), so the target's fields have
+    # them whatever order the samples come in (Dataset.add_samples_from does the same).
+    types = {
+        f['name']: f.get('declared_type')
+        for f in schema
+        if f.get('origin') == 'metadata' and f.get('declared_type') in FIELD_TYPES
+    }
 
     # An object's metadata.parent_id is its image's sample id here; the target numbers its samples itself. Each
     # object is sent with its parent's target id when the parent is already there, and given it afterwards
@@ -169,7 +179,8 @@ def sync(
         # add_samples wraps the list into {"samples": ...} itself — pass the bare
         # list, not a pre-wrapped dict (double-wrapping 422s on the first batch).
         # on_duplicate='skip' so re-syncing an existing target doesn't error.
-        target.add_samples(target_id, payload, on_duplicate='skip')
+        named = batch_field_types(types, payload)
+        target.add_samples(target_id, payload, on_duplicate='skip', **({'field_types': named} if named else {}))
 
         # Map source->target by FILEPATH, not a positional zip of returned ids:
         # 'skip' returns ids only for fresh inserts, so on a re-sync (targets

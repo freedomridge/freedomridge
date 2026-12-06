@@ -87,6 +87,13 @@ print(response.json())  # {"message": ..., "ids": [new sample ids], ...}
 Use `"skip"` for a script you may re-run. Send smaller batches if you get HTTP 413
 (the shipped nginx allows 100 MB on this route).
 
+`"field_types"` beside `"samples"` names the type of fields, `{"plot_id": "number", "notes": "string"}`, each one of
+`number`, `string`, `boolean`, `datetime`, `list` and `object`: a field the dataset has no type for yet takes the one
+named, whatever this batch's values are (all null too), and they are judged by it ([below](#a-value-must-fit-its-fields-type)).
+A field that has a type keeps it; a name that is no metadata field, or that no sample of the request carries, is
+passed over. Anything else there (another type, `unknown`, a value that is no text, a `field_types` that is no
+object) is refused with a 422, nothing written. A server older than this release ignores the key.
+
 ### Sample fields
 
 | Field | Notes |
@@ -116,6 +123,55 @@ field, written without an offset: `captured_at: "2026-06-01T17:05:00-07:00"` and
 from California and one from Illinois both match, though they are two hours apart. Every datetime field behaves
 the same way; this one simply holds clock readings. For "after 5 PM on any day", also store the hour as a
 number field.
+
+### A value must fit its field's type
+
+A field takes its type from the first write that carries it (the kind its values share, `string` for a mix of
+single values), and every later write keeps it: adding samples, `PATCH .../samples/{id}`, `samples/bulk-set` and its
+jobs, a mirror's own `@local.` fields, the quality scores. A value that fits is stored as sent; one of another kind
+is converted where nothing is lost, and refused where something would be:
+
+| field's type | converted | refused, for example |
+|---|---|---|
+| `number` | a text written as a plain decimal number (`"4"`, `"-3.5"`, `"4.0"`, `"4.50"`), stored as that number sent as JSON is | `"07"`, `" 4"`, `"+4"`, `".5"`, `"1e3"`, `"NaN"`, `""`, `true` |
+| `boolean` | exactly `"true"` and `"false"` | `"yes"`, `1` |
+| `string` | nothing to convert: a text, a number, true and false all fit, as sent | a list, an object |
+| `datetime`, `list`, `object` | nothing | a value of another kind: `""` in a datetime field, a text in a list field |
+
+`null` fits every type. A new field never converts, and a first write mixing a list or an object with other kinds
+is refused. A refused request writes nothing and answers **422** (retrying won't pass: change the field's type, or
+clear the field):
+
+```json
+{
+  "detail": "Nothing was written: a value does not fit its field's type. license (number): 1 value, e.g. sample 'img/0003.jpg' sent \"CC BY 2.0\". Change the field's type, or clear the field. Retrying won't pass.",
+  "code": "value_does_not_fit",
+  "fields": [
+    {"field": "license", "type": "number", "count": 1, "sample": {"filepath": "img/0003.jpg"}, "value": "CC BY 2.0"}
+  ]
+}
+```
+
+The body has exactly `detail`, `code` and `fields`. `fields` is in name order (a mirror's own field with its
+`@local.` prefix); `count` counts the request's (sample, field) pairs that don't fit, and for one value set on many
+samples (bulk-set) the samples named; `sample` is the one whose `value` is shown, `{"filepath"}` when adding samples and
+`{"id"}` otherwise; `value` is the value sent, or, when its JSON text is longer than 200 characters, the first 200 of
+them as a text with `"value_shortened": true`. A bulk-set whose samples a filter or a selection names has no `count`
+or `sample`, a first write's mix is `{"field", "type": null, "kinds"}`, and a quality score refused has the field and
+its type only (a text field is refused there too). `detail` names the first five fields and how many more there are.
+
+A duplicate a request doesn't write is not judged, and a value sent back as the sample stores it (`on_duplicate`
+`update`, or a patch, sending the whole sample) is not judged either, and stays as stored. A bulk-set job's units
+judge what they write by the type the field has then: one given another type meanwhile fails the job with this
+answer in its `error`, and the job can only be discarded. Two requests that first
+give a field a type at once: the other gets **409** `field_type_just_set` with `Retry-After: 1`, and its retry is
+judged by the type the field took. A bulk-set job is judged when it is asked for (no job is made when refused), and
+its request gives a new field its type at once.
+
+A rename or clone with `overwrite` onto a field that has values answers **422** `overwrite_does_not_fit`
+(`field`, the target, `type`, the type it takes, `count`, `sample` `{id, filepath}`) when a value the target keeps
+doesn't fit; clear the target first, or don't overwrite. `PATCH .../fields/{name}/type` answers **409** while a bulk
+job on the dataset is unfinished, as a version restore does.
 
 ### Labels
 

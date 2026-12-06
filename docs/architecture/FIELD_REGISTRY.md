@@ -52,13 +52,19 @@ row or first 500-row chunk. Values all written in the one datetime grammar the d
 heterogeneous values infer `string`. Later batches cannot downgrade a concrete declaration. The only
 automatic widening is `unknown` to a concrete type when a null-only field gains values.
 Invalid non-finite or out-of-float8-range numeric JSON values are rejected before encoding.
+Every write of a caller is judged against the declared types by one function, `field_registry.judge`, before it
+writes: a value of another kind converts where nothing is lost and refuses the whole request (422
+`value_does_not_fit`) where something would be ([SDK.md](../SDK.md#a-value-must-fit-its-fields-type)). Its types are
+read under the lifecycle gate; a field the request took for new that registration finds typed otherwise by another
+write answers a retryable 409 (`field_type_just_set`). A bulk set job is judged, and registers its new fields, when
+it is asked for. A number field's listed values hold numbers only.
 
 An explicit correction uses `PATCH /datasets/{id}/fields/{name}/type` with
 `{"field_type": "number"}` (or another canonical type), SDK
 `dataset.set_field_type("score", "number")`, or Dataset Settings → Fields. This changes
 interpretation, not stored sample values. It clears incompatible display/overlay settings
 and cached measurements and requests a full refresh. Native/system types cannot change;
-an indexed metadata field must be unindexed first. Statistics and quality jobs never
+an indexed metadata field must be unindexed first, and no bulk job on the dataset may be unfinished. Statistics and quality jobs never
 silently change a concrete declaration.
 
 PATCH locks its sample while merging, preventing concurrent edits from losing each

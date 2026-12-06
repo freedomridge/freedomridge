@@ -1,14 +1,17 @@
 """Authoritative field definitions; statistics are optional, derived measurements."""
 
 import asyncio
+import json
 import math
+import re
 import time
-from collections.abc import Iterable, Mapping
-from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, NamedTuple
 
 import asyncpg
 from fastapi import HTTPException
 
+from .api_errors import CodedHTTPException
 from .datetimes import parse_instant
 from .field_descriptions import BUILT_IN_FIELDS
 from .label_fields import LABEL_CACHES, LEGACY_GEOMETRY_FIELDS, LEGACY_LABEL_FIELDS, label_context, overlay_type
@@ -196,11 +199,234 @@ def infer_fields(metadata: Iterable[Mapping[str, Any]]) -> dict[str, str]:
     return fields
 
 
+# A write keeps a field's type (docs/SDK.md, "A value must fit its field's type"): a value of another kind is converted
+# where nothing is lost, and the write is refused where something would be. Every write a caller sends is judged here.
+
+# The one text a number field converts: a plain decimal number. fullmatch, since `$` also matches before a final
+# newline; [0-9], since `\d` is a digit of any script ("٤").
+_NUMBER_TEXT = re.compile(r'-?(0|[1-9][0-9]*)(\.[0-9]+)?')
+NOT_CONVERTED = object()
+# The kinds of value (exactly these, as JSON decodes them) each type takes whatever the value; a datetime needs a look.
+_PLAINLY_FITS: dict[str, tuple[type, ...]] = {
+    'number': (int, float),
+    'boolean': (bool,),
+    'string': (str, int, float, bool),
+    'list': (list,),
+    'object': (dict,),
+}
+
+
+def fits(field_type: str, value: Any) -> bool:
+    """Whether a field of `field_type` takes `value` as it is. null is no value and fits every type, a field with no
+    type yet takes anything, and a text field takes any single value: a number and true or false too, as sent."""
+    if value is None or field_type == 'unknown':
+        return True
+    if field_type == 'string':
+        return not isinstance(value, (list, dict))
+    return value_type(value) == field_type
+
+
+def converted(field_type: str, value: Any) -> Any:
+    """What a value that does not fit `field_type` is stored as, or NOT_CONVERTED. Into a number field, a text written
+    as a plain decimal number, stored as that number sent would be: whole digits exactly, a text with a point as the
+    nearest float (`"4.0"` is 4.0, `"4.50"` 4.5), within what a number sent may be (validate_metadata). Into a yes/no
+    field, exactly "true" and "false". Nothing else converts: no list from one value, no date from a number, and
+    true is no number."""
+    if field_type == 'boolean' and value in ('true', 'false'):
+        return value == 'true'
+    if field_type == 'number' and isinstance(value, str) and _NUMBER_TEXT.fullmatch(value):
+        try:
+            number = float(value) if '.' in value else int(value)
+            if math.isfinite(number):
+                return number
+        except (OverflowError, ValueError):  # past a float, or more digits than Python reads into an int
+            pass
+    return NOT_CONVERTED
+
+
+class Judged(NamedTuple):
+    """What judge found in a write: each value that neither fits nor converts, as (sample, field, its type, the
+    value); each value it converted, as (sample, the metadata holding it, field, the value sent); and each field
+    with no type whose values mix a list or an object with other kinds, as field: the kinds, in name order."""
+
+    misfits: list[tuple[Any, str, str, Any]]
+    converted: list[tuple[Any, dict[str, Any], str, Any]]
+    mixed: dict[str, list[str]]
+
+
+# The types a request that adds samples may name for its fields (field_types): every type but unknown.
+NAMED_TYPES = FIELD_TYPES - {'unknown'}
+
+
+def typed_by(declared: Mapping[str, str], named: Mapping[str, str]) -> dict[str, str]:
+    """The types a write's values are judged by: each field's own, and for a field with no type yet that the request
+    names (field_types) the named one. A named type never changes a field that has one."""
+    return {**declared, **{name: kind for name, kind in named.items() if declared.get(name, 'unknown') == 'unknown'}}
+
+
+def judge(
+    declared: Mapping[str, str],
+    rows: Sequence[tuple[Any, dict[str, Any]]],
+    *,
+    local: bool = False,
+) -> Judged:
+    """Judge the values a write sends against the types its fields had when it read them (`declared`, by name; a
+    name not there has no type yet). `rows` are (the sample, as a refusal names it, the metadata sent for it). A value
+    that fits stays; one that `converted` converts is replaced in that metadata; the rest are misfits. A field with no
+    type takes its type from the write (infer_fields) and converts nothing, but a list or an object beside other kinds
+    is a mix no type takes. Names infer_fields skips are no fields. `local`: a mirror's own fields, named without
+    their prefix, where every name is a field (local_writes.register)."""
+    misfits: list[tuple[Any, str, str, Any]] = []
+    conversions: list[tuple[Any, dict[str, Any], str, Any]] = []
+    shapes: dict[str, set[str]] = {}
+    types: dict[str, str] = {}  # each name's type, '' for a name that is no field: decided once a request
+    for sample, metadata in rows:
+        for name, value in metadata.items():
+            field_type = types.get(name)
+            if field_type is None:
+                skipped = name in SYSTEM_FIELDS or name in RESERVED_METADATA_KEYS or name.startswith(LOCAL_PREFIX)
+                field_type = types[name] = '' if skipped and not local else declared.get(name, 'unknown')
+            # Most values are of a kind their type takes plainly (as fits answers): a request at fault in nothing
+            # costs a lookup a value.
+            if value is None or not field_type or type(value) in _PLAINLY_FITS.get(field_type, ()):
+                continue
+            if field_type == 'unknown':
+                shape = 'list' if isinstance(value, list) else 'object' if isinstance(value, dict) else 'single'
+                shapes.setdefault(name, set()).add(shape)
+            elif not fits(field_type, value):
+                stored = converted(field_type, value)
+                if stored is NOT_CONVERTED:
+                    misfits.append((sample, LOCAL_PREFIX + name if local else name, field_type, value))
+                else:
+                    metadata[name] = stored  # a value, not a key: the dict being read keeps its size
+                    conversions.append((sample, metadata, name, value))
+    mixed = {
+        LOCAL_PREFIX + name if local else name: sorted(
+            {value_type(metadata[name]) for _, metadata in rows if metadata.get(name) is not None},
+        )
+        for name, seen in shapes.items()
+        if len(seen) > 1
+    }
+    return Judged(misfits, conversions, mixed)
+
+
+def sent_back(judged: Judged, stored: Mapping[tuple[Any, str], Any]) -> Judged:
+    """A value sent back as the sample stores it is not judged: `stored` holds, by (sample, field), what a write that
+    reads its samples found stored. Such a misfit is dropped, and such a conversion undone, so the value stays as
+    stored. Sample.save() sends a sample's whole metadata, so without this a sample holding one value that does not
+    fit could not be saved at all (as unchanged_column_keys does for a sample's own fields)."""
+
+    def unchanged(sample: Any, name: str, value: Any) -> bool:
+        return (sample, name) in stored and _same_json(value, stored[sample, name])
+
+    for sample, metadata, name, value in judged.converted:
+        if unchanged(sample, name, value):
+            metadata[name] = value
+    return judged._replace(
+        misfits=[misfit for misfit in judged.misfits if not unchanged(misfit[0], misfit[1], misfit[3])],
+        converted=[
+            conversion for conversion in judged.converted if not unchanged(conversion[0], conversion[2], conversion[3])
+        ],
+    )
+
+
+def _json_text(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def refuse(judged: Judged, key: str, *, each: int | None = 1) -> None:
+    """The 422 for what judge found, if anything is at fault: nothing of the request is written. `key` is how a
+    sample is named, 'filepath' where samples are added and 'id' elsewhere. `each`: how many samples one row stands
+    for, a value set on every sample a request names; None where a filter names them, so no count and no sample.
+    A mix (judge) has no count, sample or value: only its kinds."""
+    if not judged.misfits and not judged.mixed:
+        return
+    fields: dict[str, dict[str, Any]] = {}
+    texts: dict[str, str] = {}
+    for sample, name, field_type, value in judged.misfits:
+        if name not in fields:
+            texts[name] = text = _json_text(value)
+            named = {} if each is None else {'count': 0, 'sample': {key: sample}}
+            shown = {'value': text[:200], 'value_shortened': True} if len(text) > 200 else {'value': value}
+            fields[name] = {'field': name, 'type': field_type, **named, **shown}
+        if each is not None:
+            fields[name]['count'] += each
+    for name, kinds in judged.mixed.items():
+        fields[name] = {'field': name, 'type': None, 'kinds': kinds}
+    entries = [fields[name] for name in sorted(fields)]
+    parts = []
+    for entry in entries[:5]:
+        if entry['type'] is None:
+            parts.append(f"{entry['field']} (no type yet): its values mix {' and '.join(entry['kinds'])}")
+            continue
+        text = texts[entry['field']]
+        text = text if len(text) <= 40 else text[:40] + '…'
+        if 'count' not in entry:
+            parts.append(f"{entry['field']} ({entry['type']}): sent {text}")
+            continue
+        sample = entry['sample'][key]
+        where = f"sample '{sample}'" if key == 'filepath' else f'sample {sample}'
+        many = 's' if entry['count'] != 1 else ''
+        parts.append(f"{entry['field']} ({entry['type']}): {entry['count']} value{many}, e.g. {where} sent {text}")
+    if len(entries) > 5:
+        parts.append(f'and {len(entries) - 5} more fields (see fields)')
+    which = "a value does not fit its field's type"
+    if len(entries) > 1:
+        which = f'values of {len(entries)} fields do not fit their types'
+    raise CodedHTTPException(
+        422,
+        f"Nothing was written: {which}. {'; '.join(parts)}. Change the field's type, or clear the field. "
+        "Retrying won't pass.",
+        'value_does_not_fit',
+        body={'fields': entries},
+    )
+
+
+async def declared_types(connection: Any, dataset_id: int, names: Iterable[str]) -> dict[str, str]:
+    """The types these fields have, by name, as register_fields reads them. A write judges its values by them under
+    the lifecycle gate, where a concrete type no longer changes: set_field_type, rename and clone hold it
+    exclusively."""
+    rows = await connection.fetch(
+        'SELECT field_name, field_type FROM dataset_fields WHERE dataset_id = $1 AND field_name = ANY($2::text[])',
+        dataset_id,
+        sorted(set(names)),
+    )
+    return {row['field_name']: row['field_type'] for row in rows}
+
+
+def refuse_type_just_set(
+    given: Mapping[str, str],
+    judged: Mapping[str, str],
+    declared: Mapping[str, str],
+    prefix: str = '',
+) -> None:
+    """Two writes that first write a field at once: the field takes one's type, and the other was judged as if the
+    field had none. So a field this write took for new (no type in `judged`, what it was judged by) that registration
+    gave another type (`declared`) than this write gives it (`given`) refuses the write: a 409 the SDK retries, and
+    the retry is judged by the type the field took. The caller's transaction rolls back, so nothing is written."""
+    taken = sorted(
+        name
+        for name, kind in given.items()
+        if kind != 'unknown' and judged.get(name, 'unknown') == 'unknown' and declared.get(name, kind) != kind
+    )
+    if taken:
+        names = ', '.join(f"'{prefix}{name}' ({declared[name]})" for name in taken)
+        raise CodedHTTPException(
+            409,
+            f'Nothing was written: another write just gave {names} its type. Send the request again: it is then '
+            "judged by that type, and refused if a value doesn't fit.",
+            'field_type_just_set',
+            headers={'Retry-After': '1'},
+        )
+
+
 async def register_fields(
     connection: Any,
     dataset_id: int,
     metadata: Iterable[Mapping[str, Any]],
     inserted_fields: set[str] | None = None,
+    judged: Mapping[str, str] | None = None,
+    named: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """One set-based registration per write transaction. Only unknown may become concrete.
 
@@ -210,8 +436,15 @@ async def register_fields(
     A 'system' row of the name (a built-in's description, or a private flag kept when the
     field went: forget_definitions) is a placeholder the definition takes over, keeping
     its description, unit and values_private.
+    `judged`: the types the write's values were judged by (declared_types, before the write);
+    a field another write gave its type meanwhile refuses this one (refuse_type_just_set).
+    `named`: the types the request names for its fields (field_types); a field with no type yet that the
+    write carries takes the named one in place of the kind its values share, all null too. Still
+    `judged` holds what was read before the request (no type), so the 409 above fires for it as well.
     """
     fields = infer_fields(metadata)
+    if named:
+        fields.update({name: kind for name, kind in named.items() if name in fields})
     if not fields:
         return {}
     existing = await connection.fetch(
@@ -243,6 +476,8 @@ async def register_fields(
             list(fields),
         )
         declared = {row['field_name']: row['field_type'] for row in existing}
+    if judged is not None:
+        refuse_type_just_set(fields, judged, declared)
     return declared
 
 
