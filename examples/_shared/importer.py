@@ -602,8 +602,12 @@ def duplicates(dataset, paths, policy, media=None):
     return existing
 
 
-def add_batch(dataset, samples, policy, media=None):
-    result = dataset.add_samples(media.publish(samples) if media else samples, on_duplicate=policy)
+def add_batch(dataset, samples, policy, media=None, field_types=None):
+    result = dataset.add_samples(
+        media.publish(samples) if media else samples,
+        on_duplicate=policy,
+        field_types=field_types,
+    )
     if result.get('existing'):
         raise RuntimeError(f"Duplicate conflict during upload: {result['existing']}")
     return result
@@ -964,7 +968,7 @@ def ingest(
                     raise RuntimeError("Encoder returned the wrong number of vectors")
                 for sample, vector in zip(pending, vectors):
                     sample.embeddings = {args.field_name: vector}
-            result = add_batch(dataset, pending, args.on_duplicate, media)
+            result = add_batch(dataset, pending, args.on_duplicate, media, field_types)
             counts["written"] += len(result.get("ids", []))
             counts["duplicate_skipped"] += result.get("skipped", 0)
             if not media_checked and result.get("ids"):
@@ -975,11 +979,6 @@ def ingest(
             for image in images:
                 image.close()
 
-    # Null-only columns still need their intended types for the Filters UI.
-    schema = {f["name"]: f for f in dataset.get_schema()}
-    for name, kind in field_types.items():
-        if name in schema and schema[name].get("declared_type", schema[name]["type"]) != kind:
-            dataset.set_field_type(name, kind)
     dataset.refresh_stats()
     print(f"Import complete: {dict(counts)}; elapsed={time.monotonic() - start:.1f}s", flush=True)
     reduce_if_written(client, dataset, args, args.field_name, counts['written'])

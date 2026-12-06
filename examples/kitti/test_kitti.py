@@ -297,7 +297,7 @@ class MemoryDataset:
         self.projected = set()
         self.logins = []
 
-    def add_samples(self, samples, on_duplicate):
+    def add_samples(self, samples, on_duplicate, field_types=None):
         ids = []
         for sample in samples:
             sample.id = self.rows[sample.filepath].id if sample.filepath in self.rows else len(self.rows) + 1

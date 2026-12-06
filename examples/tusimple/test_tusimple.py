@@ -321,10 +321,7 @@ def importer(tmp_path, monkeypatch):
         def lookup_samples(self, field, paths):
             return {p: 1 for p in paths if p in samples}
 
-        def get_schema(self):
-            return []
-
-        def add_samples(self, batch, on_duplicate):
+        def add_samples(self, batch, on_duplicate, field_types=None):
             events.append("write")
             assert on_duplicate in ("skip", "update")
             for sample in batch:
