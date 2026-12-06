@@ -149,7 +149,8 @@ def test_inline_batches_resume_and_duplicate_modes(coco, monkeypatch):
     monkeypatch.setattr(common, "check_media", lambda client, sample_id, media=None: None)
     root, _ = coco
     samples = list(inat.iter_samples(root, 0, "all", Counter()))
-    stored, calls = {}, []
+    stored: dict[str, dict] = {}
+    calls: list[int] = []
 
     class Client:
         def login(self, *args):

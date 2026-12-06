@@ -590,16 +590,20 @@ def test_s3_upload_failure_records_nothing(backend, coco, monkeypatch, code):
 
 
 def test_skip_uploaded_sends_only_what_s3_lacks_or_holds_at_another_size(tmp_path):
-    s3 = FakeS3()
+    sent: list[str] = []
+
+    class RecordingS3(FakeS3):
+        def put_object(self, **kwargs):
+            sent.append(kwargs['Key'])
+            super().put_object(**kwargs)
+
+    s3 = RecordingS3()
     s3.objects['bucket', 'same.jpg'] = (b'same', 'image/jpeg')
     s3.objects['bucket', 'changed.png'] = (b'old', 'image/png')
     for name, body in (('same.jpg', b'same'), ('changed.png', b'redrawn'), ('new.jpg', b'new')):
         (tmp_path / name).write_bytes(body)
     args = types.SimpleNamespace(data_root=tmp_path, media_uri='s3://bucket', skip_uploaded=True)
     media = common.Media(args, client=s3)
-    sent = []
-    put = s3.put_object
-    s3.put_object = lambda **kwargs: sent.append(kwargs['Key']) or put(**kwargs)
     paths = [str(tmp_path / name) for name in ('same.jpg', 'changed.png', 'new.jpg')]
     media.upload({media.remote(path): path for path in paths})
     assert sorted(sent) == ['changed.png', 'new.jpg'] and s3.objects['bucket', 'changed.png'][0] == b'redrawn'
