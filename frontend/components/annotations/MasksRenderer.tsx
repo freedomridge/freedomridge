@@ -3,12 +3,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { maskElementUrl, maskFiles, maskPixelValue, maskProblems, type MaskFile } from '@/lib/masks-list';
 import { decodeMaskPicture, maskSelfCheck, type MaskPicture } from '@/lib/mask-read';
-import { MaskTops, type PixelBox } from '@/lib/mask-order';
-import { MaskReadQueue, retryAfterMs } from '@/lib/mask-reads';
-
-/** A refusal (429, 503) is asked for again after the wait it names, this many times; a network error once (rule 5.4). */
-const MASK_REFUSAL_RETRIES = 3;
-const MASK_NETWORK_RETRIES = 1;
+import { MaskTops, nearestPixels as nearest, type PixelBox } from '@/lib/mask-order';
+import { MaskReadQueue } from '@/lib/mask-reads';
+import { fetchMask } from '@/lib/mask-fetch';
 
 /** Whether the page reads packed pictures exactly (rule 1.3): null until its one check of a page load has run. */
 export function useMaskSelfCheck(wanted: boolean): boolean | null {
@@ -22,37 +19,8 @@ export function useMaskSelfCheck(wanted: boolean): boolean | null {
     return ok;
 }
 
-function pause(ms: number, signal: AbortSignal): Promise<void> {
-    return new Promise((resolve, reject) => {
-        const timer = setTimeout(resolve, ms);
-        signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
-    });
-}
-
 /** Lets the page draw and answer between two masks: no long task on the main thread. */
 const yieldToPage = () => new Promise<void>(resolve => setTimeout(resolve, 0));
-
-/** A mask's file; a 429 or 503 asked for again after its Retry-After, a network error once. Throws when the answer is
- * no file after those. */
-async function fetchMask(url: string, signal: AbortSignal, cache?: RequestCache): Promise<Blob> {
-    let refusals = 0;
-    let errors = 0;
-    for (;;) {
-        let response: Response;
-        try {
-            response = await fetch(url, { signal, cache });
-        } catch (error) {
-            if (signal.aborted || errors++ >= MASK_NETWORK_RETRIES) throw error;
-            continue;
-        }
-        if ((response.status === 429 || response.status === 503) && refusals++ < MASK_REFUSAL_RETRIES) {
-            await pause(retryAfterMs(response.headers.get('Retry-After')), signal);
-            continue;
-        }
-        if (!response.ok) throw new Error(`The mask's file answered ${response.status}`);
-        return await response.blob();
-    }
-}
 
 interface Measure {
     count: number;
@@ -94,14 +62,6 @@ function measure(picture: MaskPicture, wanted: readonly (number | null)[]): Map<
         }
     }
     return found;
-}
-
-/** The source pixel each pixel of the image takes when a picture of `from` pixels is stretched to `to` (the one whose
- * span holds the pixel's centre, a tie going to the lower: as an unsmoothed drawImage). */
-function nearest(from: number, to: number): Int32Array {
-    const map = new Int32Array(to);
-    for (let x = 0; x < to; x++) map[x] = Math.min(from - 1, Math.max(0, Math.ceil(((x + 0.5) * from) / to) - 1));
-    return map;
 }
 
 function hexColor(hex: string): [number, number, number] {
@@ -214,6 +174,8 @@ interface Props {
     hiddenIndices?: Set<number>;
     /** The list positions whose file could not be loaded, each time one more fails. */
     onFailures?: (fieldName: string, failed: number[]) => void;
+    /** Each of the field's masks has been drawn or has failed (an open sample goes first, rule 11.9). */
+    onLoaded?: (fieldName: string) => void;
     /** Hands up the field's lookup for hover: the mask on top under a pointer (list position), or -1. */
     registerLookup?: (fieldName: string, lookup: ((clientX: number, clientY: number) => number) | null) => void;
 }
@@ -237,6 +199,7 @@ export function MasksRenderer({
     opacity,
     hiddenIndices,
     onFailures,
+    onLoaded,
     registerLookup,
 }: Props) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -245,9 +208,9 @@ export function MasksRenderer({
     const colorsKey = colors.join(',');
     const hiddenKey = hiddenIndices ? [...hiddenIndices].sort((a, b) => a - b).join(',') : '';
     // The latest of each, for the run that starts when the list or the image changes.
-    const latest = useRef({ colors, opacity, hiddenKey, onFailures, registerLookup });
+    const latest = useRef({ colors, opacity, hiddenKey, onFailures, onLoaded, registerLookup });
     useEffect(() => {
-        latest.current = { colors, opacity, hiddenKey, onFailures, registerLookup };
+        latest.current = { colors, opacity, hiddenKey, onFailures, onLoaded, registerLookup };
     });
     const { width: W, height: H } = imageSize;
 
@@ -296,15 +259,18 @@ export function MasksRenderer({
             const packed = files.some(file => file.elements.some(index => maskPixelValue(list[index]) !== null));
             const exact = packed ? await maskSelfCheck() : true;
             if (controller.signal.aborted) return;
+            const loading: Promise<void>[] = [];
             for (const file of files) {
                 const indices = file.elements.filter(index => exact || maskPixelValue(list[index]) === null);
                 if (indices.length === 0) continue;
-                painter.reads.request(file, indices).catch(() => {
+                loading.push(painter.reads.request(file, indices).catch(() => {
                     if (controller.signal.aborted) return;
                     for (const index of indices) failed.add(index);
                     latest.current.onFailures?.(fieldName, [...failed].sort((a, b) => a - b));
-                });
+                }));
             }
+            await Promise.all(loading);
+            if (!controller.signal.aborted) latest.current.onLoaded?.(fieldName);
         })();
 
         return () => {

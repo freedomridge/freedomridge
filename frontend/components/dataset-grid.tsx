@@ -14,6 +14,11 @@ import { parseAnnotations, isOverlayActive, isDerivedLabelField } from '@/lib/la
 import type { PatchInfo } from '@/hooks/usePatchState';
 import { isLocalField, localValue } from '@/lib/local-fields';
 
+// A cell's overlay draws again only when its own props change: the grid re-renders its mounted cells on each scroll
+// step, and a cell's masks, boxes and image have nothing to redo then (contract g13, rule 12.11).
+const CellOverlay = memo(AnnotationOverlay);
+const NO_METADATA: Record<string, unknown> = {};
+
 interface GridCellProps {
     sample: Sample;
     imageSrc: string;
@@ -50,11 +55,10 @@ const GridCell = memo(function GridCell({
         [activeOverlayFields, sample.metadata],
     );
 
-    // Decide from this sample's annotation types and the field's own toggle. A cell draws no masks list yet (the
-    // sample view does), so one changes nothing here.
+    // Decide from this sample's annotation types and the field's own toggle.
     const cellShowAnnotations = useMemo(
         () => parseAnnotations(sample.metadata || {}).some(ann =>
-            ann.type !== 'heatmap' && ann.type !== 'masks' && isOverlayActive(ann.fieldName, activeOverlayFields, sample.metadata)),
+            ann.type !== 'heatmap' && isOverlayActive(ann.fieldName, activeOverlayFields, sample.metadata)),
         [activeOverlayFields, sample.metadata],
     );
 
@@ -81,14 +85,15 @@ const GridCell = memo(function GridCell({
                     also routes through AnnotationOverlay, which draws the image + the box even when
                     no annotation overlays are active. */}
                 {cellShowAnnotations || highlightBox ? (
-                    <AnnotationOverlay
+                    <CellOverlay
                         imageSrc={imageSrc}
                         sampleId={sample.id}
-                        metadata={sample.metadata || {}}
+                        metadata={sample.metadata || NO_METADATA}
                         className="w-full h-full"
                         activeOverlayFields={overlaysWithoutHeatmaps}
                         overlayConfigs={overlayConfigs}
                         compactOverlays
+                        inCell
                         segmentationConfig={segmentationConfig}
                         highlightBox={highlightBox ?? null}
                     />

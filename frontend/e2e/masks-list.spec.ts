@@ -10,9 +10,9 @@
 // the opacity is a single mask field's (9.6: its default and its setting, asked by equivalence with a single mask on
 // the same image); a shared file's address is the first naming element that can be drawn (9.7); a box is as today, a
 // mask is named in the hover text where no box takes the pointer with its confidence as a box shows it ("87%"), and a
-// box's own mask is not hovered apart from its box (9.8); 1, 40 and 100 masks are drawn in one canvas, and the long
-// task bar is 200 ms with 100 masks, run only with FRIDGE_E2E_PRODUCTION_BUILD=1 (9.9); a failed file is any answer
-// that is no picture after asking again for a 429 or a 503 (up to 3 times) and a network error (once) (9.13).
+// box's own mask is not hovered apart from its box (9.8); 1, 40 and 100 masks are drawn in one canvas (9.9; its long
+// task bar, 200 ms with 100 masks, is masks-long-tasks.fits.spec.ts's); a failed file is any answer that is no picture
+// after asking again for a 429 or a 503 (up to 3 times) and a network error (once) (9.13).
 //
 // Read this way where the contract leaves it open (the full list is in the spec notes of this piece):
 // - "Asked for once" is counted as the media requests of `<field>.maskPath` the page makes from turning the field on
@@ -23,10 +23,10 @@ import { test, expect, type Locator, type Page } from '@playwright/test';
 import { apiFetch } from './api';
 import { AUTH_STATE, expandField, fulfillFieldStats } from './helpers';
 import {
-    PRODUCTION_BUILD, askedOnce, blocks, centre, colorsAt, distinctHeld, dot, elementRow, expectAsked, expectColors,
-    fieldEye, hoverAt, image, letGoOfHeld, longTasksSince, markOf, markText, maskFile, masksCanvas, openFromGrid,
-    openSampleView, releaseUntil, routeMedia, sampleImage, screenColor, screenPoint, showField, shows, tooltip,
-    watchLongTasks, withDataset, type MediaRoute, type Metadata, type Rect, type Size,
+    LARGE, PRODUCTION_BUILD, askedOnce, blocks, centre, colorsAt, distinctHeld, dot, elementRow, expectAsked,
+    expectColors, fieldEye, hoverAt, image, letGoOfHeld, manyMasks, markOf, markText, maskFile, masksCanvas,
+    openFromGrid, openSampleView, releaseUntil, routeMedia, sampleImage, screenColor, screenPoint, showField, shows,
+    tooltip, withDataset, type MediaRoute, type Metadata, type Rect, type Size,
 } from './masks-list-helpers';
 
 test.use({ storageState: AUTH_STATE, viewport: { width: 1600, height: 1100 } });
@@ -438,22 +438,6 @@ test('reading masks again after a hide waits its turn among six, and hiding and 
     }, { colors: { masks: { band: RED, column: GREEN } } });
 });
 
-const LARGE: Size = { width: 600, height: 450 };
-const LABELS = ['cake', 'cup', 'tea', 'pie', 'jam'];
-const LABEL_COLOURS = [RED, GREEN, BLUE, YELLOW, MAGENTA];
-
-/** `count` masks, each its own file of 600 x 450, in a 10 x 10 arrangement of 60 x 45 blocks. */
-function manyMasks(count: number) {
-    const rects = Array.from({ length: count }, (_, k): Rect => ({ x: (k % 10) * 60, y: Math.floor(k / 10) * 45, w: 60, h: 45 }));
-    return {
-        rects,
-        metadata: { masks: rects.map((_, k) => maskOf(`m${k}`, LABELS[k % 5], `m/${k}.png`)) },
-        files: Object.fromEntries(rects.map((rect, k) => [`m/${k}.png`, maskFile(LARGE, rect)])),
-        expected: rects.map((rect, k) => [...centre(rect), LABEL_COLOURS[k % 5]] as [number, number, string]),
-        colors: { masks: Object.fromEntries(LABELS.map((label, k) => [label, LABEL_COLOURS[k]])) },
-    };
-}
-
 for (const count of [1, 40, 100]) {
     test(`${count} masks on an image are all drawn, in one canvas`, async ({ page }) => {
         test.setTimeout(120_000);  // its drawing is given 60 s, beside the dataset's making and removing
@@ -467,26 +451,6 @@ for (const count of [1, 40, 100]) {
         }, { colors });
     });
 }
-
-test('100 masks make no task over 200 ms on the main thread, from the first answer to the last mask drawn', async ({ page }) => {
-    // 9.9: the bar kept by the test (the design aims at 50 ms; the builder's report gives the measured figure), against
-    // the production build only, which the setting names.
-    test.skip(!PRODUCTION_BUILD, 'runs against the production build only (FRIDGE_E2E_PRODUCTION_BUILD=1)');
-    test.setTimeout(120_000);
-    const { metadata, files, expected, colors } = manyMasks(100);
-    await watchLongTasks(page);
-    await withDataset('long-tasks', [sample('a', metadata)], async ({ datasetId, ids }) => {
-        const media = await routeMedia(page, { metadata: byId(ids, [metadata]), image: image(LARGE), files });
-        let since = Infinity;
-        media.onFirstMask = async () => { since = await page.evaluate(() => performance.now()); };
-        const dialog = await openSampleView(page, datasetId, ids[0]);
-        await showField(dialog, 'masks');
-        await expectColors(masksCanvas(dialog, 'masks'), LARGE, expected, 60_000);
-        const until = await page.evaluate(() => performance.now());
-        const tasks = (await longTasksSince(page, since)).filter(task => task.start <= until);
-        expect(tasks.filter(task => task.duration > 200)).toEqual([]);
-    }, { colors });
-});
 
 // --- 9.6: opacity, as a single mask field's ---
 

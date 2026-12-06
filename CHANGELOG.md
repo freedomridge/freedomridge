@@ -58,8 +58,18 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   sample view draws every mask in its label's colour (a box's colour for that label), in one canvas of the image's
   size, the smaller of two masks that overlap on top, and lists the masks in the properties panel, each with a dot
   that hides it and a mark when it cannot be drawn. Masks may each be a file of their own, or packed several to an
-  8-bit gray picture, each with its `pixel_value`; the docs give a recipe for packing. **The grid does not draw these
-  masks yet.**
+  8-bit gray picture, each with its `pixel_value`; the docs give a recipe for packing.
+- **New: the grid draws these masks** in its cells, the picture the sample view shows at the cell's size, once each
+  cell's image has loaded. A page asks for at most 16 mask files at once, the cells on the screen first, each file
+  once a cell; the files are decoded and painted in background workers, so loading masks makes no long pause.
+  Scrolling with masks on is heavier than with them off (each cell's masks are a canvas the browser composes): on a
+  large screen full of cells a scroll step can take up to about a tenth of a second. A cell with a
+  mask it does not draw (its file could not be loaded, its element cannot be drawn, or it is packed where the browser
+  cannot read packed pictures exactly) shows one small mark, whose hover text counts them by kind. A sample opened
+  over a grid still loading goes first: the grid waits until the sample's masks are drawn. A version's grid, the
+  version page's own included, draws the version's lists.
+- **Changed: with any overlay on, a grid cell's image still loads lazily and is asked for again when a load fails**,
+  as with none on. With an overlay on it loaded at once, on screen or not, and one failed load left it blank.
 - `InstanceMask` refuses (`ValueError`) an `id` that is neither text nor a whole number and a `pixel_value` that is
   no whole number from 1 to 255: masks the app would mark as ones it cannot draw.
 - **New: a box with a mask.** `Detection(..., mask_path=...)` writes a box that names its mask's picture; the box

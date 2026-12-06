@@ -1,16 +1,19 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { parseAnnotations, isOverlayActive, getOverlayColorConfig } from '@/lib/labels';
 import { isCalibration } from '@/lib/geometry3d';
 import type { AnnotationField, Heatmap, Calibration, Detection } from '@/lib/labels';
 import { formatConfidence, generateColor, getColorByAttribute } from '@/lib/annotation-utils';
-import { hasMask } from '@/lib/masks-list';
+import { hasMask, maskProblems } from '@/lib/masks-list';
+import { holdGridRequests } from '@/lib/mask-requests';
 import { AnnotationRenderer } from './AnnotationRenderer';
 import { AnnotationTooltip } from './AnnotationTooltip';
 import { HeatmapRenderer } from './HeatmapRenderer';
 import { ClassProbabilityRenderer } from './ClassProbabilityRenderer';
 import { MasksRenderer } from './MasksRenderer';
+import { MasksCell, cellMissingText, type CellMissing } from './MasksCell';
+import { RetryImg } from '../retry-img';
 import { defaultRule, type ClassProbabilities, type ProbabilityView } from '@/lib/class-rules';
 import type { SegmentationConfig, FieldColorConfig } from '@/lib/api';
 
@@ -50,8 +53,11 @@ interface Props {
     /** Reports the loaded image's natural pixel size (fires on every image load).
      *  The modal uses it to size its zoom wrapper to the contained dimensions. */
     onImageLoad?: (width: number, height: number) => void;
-    /** Draw the masks of masks lists and of boxes that name one (the sample view; a cell draws none yet). */
+    /** Draw the masks of masks lists and of boxes that name one in the sample view's way (MasksRenderer). */
     drawMasks?: boolean;
+    /** A grid's cell: its image loads lazily and is asked for again when it fails (RetryImg), whatever overlay is on,
+     *  as a cell with none does; and its masks are drawn in the grid's way (MasksCell), once its image has loaded. */
+    inCell?: boolean;
     /** The list positions of a field's masks whose file could not be loaded (drawMasks). */
     onMaskFailures?: (field: string, failed: number[]) => void;
 }
@@ -81,6 +87,7 @@ export function AnnotationOverlay({
     highlightBox,
     onImageLoad,
     drawMasks = false,
+    inCell = false,
     onMaskFailures,
 }: Props) {
     const [imageSize, setImageSize] = useState({ width: 0, height: 0 });
@@ -148,12 +155,13 @@ export function AnnotationOverlay({
 
     // The masks drawn in one canvas a field (MasksRenderer), under the boxes and taking no pointer: box fields' masks
     // first, then masks lists, as boxes are drawn before masks.
-    const maskFields = drawMasks && imageSize.width > 0
+    const shownMaskFields = drawMasks || inCell
         ? [
             ...annotations.filter(ann => ann.type === 'detections' && Array.isArray(ann.data) && ann.data.some(hasMask)),
             ...annotations.filter(ann => ann.type === 'masks' && Array.isArray(ann.data)),
         ].filter(ann => isOverlayActive(ann.fieldName, activeOverlayFields, metadata))
         : [];
+    const maskFields = imageSize.width > 0 ? shownMaskFields : [];
     const maskColors = (ann: AnnotationField): string[] => {
         const config = getFieldColorConfig(ann.fieldName);
         return (ann.data as Detection[]).map(element => {
@@ -174,7 +182,29 @@ export function AnnotationOverlay({
         if (lookup) maskLookups.current.set(field, lookup);
         else maskLookups.current.delete(field);
     };
-    const listFields = maskFields.filter(ann => ann.type === 'masks');
+    const listFields = inCell ? [] : maskFields.filter(ann => ann.type === 'masks');
+    // A cell's one mark (rule 11.3): what each of its drawn fields does not draw, by kind.
+    const [cellMissing, setCellMissing] = useState<Record<string, CellMissing>>({});
+    const noteCellMissing = useCallback((field: string, missing: CellMissing) => setCellMissing(prev => {
+        const was = prev[field];
+        if (was && was.failed === missing.failed && was.undrawable === missing.undrawable && was.unchecked === missing.unchecked) {
+            return prev;
+        }
+        return { ...prev, [field]: missing };
+    }), []);
+    // A cell with masks to show gets the grid's module and workers ready while its image loads, so its first mask is
+    // asked for as soon as the image is in.
+    const cellWillDrawMasks = inCell && shownMaskFields.length > 0;
+    useEffect(() => {
+        if (cellWillDrawMasks) void import('@/lib/mask-grid').then(grid => grid.prepareCellMasks());
+    }, [cellWillDrawMasks]);
+    const missingInCell = maskFields.reduce<CellMissing>((sum, ann) => {
+        const field = cellMissing[ann.fieldName];
+        return field
+            ? { failed: sum.failed + field.failed, undrawable: sum.undrawable + field.undrawable, unchecked: sum.unchecked + field.unchecked }
+            : sum;
+    }, { failed: 0, undrawable: 0, unchecked: 0 });
+    const missingCount = missingInCell.failed + missingInCell.undrawable + missingInCell.unchecked;
     const handleMaskPointer = (e: React.MouseEvent<HTMLDivElement>) => {
         let label: string | null = null;
         if (e.target === e.currentTarget || e.target === imageRef.current) {
@@ -208,22 +238,60 @@ export function AnnotationOverlay({
     const [failedSrc, setFailedSrc] = useState<string | null>(null);
     const failed = failedSrc === imageSrc;
 
+    // An open sample goes first (rule 11.9): from the moment the sample view shows a sample with masks of fields whose
+    // eye is on, the grid starts no further mask request until each of them is drawn or has failed; then, or when the
+    // sample is closed, another opened, or its image fails, the grid goes on. Its own reads take its queue of six.
+    const waitingFields = !inCell && sampleId !== undefined
+        ? shownMaskFields.filter(ann => {
+            const list = ann.data as unknown[];
+            return maskProblems(list, ann.type === 'detections').some((problem, index) => {
+                const path = (list[index] as { maskPath?: unknown } | null)?.maskPath;
+                return problem === null && typeof path === 'string' && path !== '';
+            });
+        }).map(ann => ann.fieldName)
+        : [];
+    // What has loaded is kept by sample and version (rule 12.10): a field counts once it has reported for this sample;
+    // one turned off drops out of what is waited for (and of the record, so turned on again it holds until it reports).
+    const sampleKey = !inCell && sampleId !== undefined ? `${sampleId}|${versionId ?? ''}` : '';
+    const [loadedFields, setLoadedFields] = useState<{ key: string; fields: string[] }>({ key: '', fields: [] });
+    if (loadedFields.key === sampleKey && loadedFields.fields.some(field => !waitingFields.includes(field))) {
+        setLoadedFields({ key: sampleKey, fields: loadedFields.fields.filter(field => waitingFields.includes(field)) });
+    }
+    const loaded = loadedFields.key === sampleKey ? loadedFields.fields : [];
+    const holdGrid = sampleKey !== '' && !failed && waitingFields.some(field => !loaded.includes(field));
+    useEffect(() => (holdGrid ? holdGridRequests() : undefined), [holdGrid, sampleKey]);
+    const noteMasksLoaded = (field: string) => setLoadedFields(prev => (prev.key === sampleKey
+        ? (prev.fields.includes(field) ? prev : { key: sampleKey, fields: [...prev.fields, field] })
+        : { key: sampleKey, fields: [field] }));
+
     return (
         <div
             className={`relative ${className}`}
             onMouseMoveCapture={listFields.length > 0 ? handleMaskPointer : undefined}
             onMouseLeave={listFields.length > 0 ? handleMaskPointerLeave : undefined}
         >
-            {/* Base image */}
-            {/* eslint-disable-next-line @next/next/no-img-element -- authenticated media proxy, next/image not applicable */}
-            <img
-                ref={imageRef}
-                src={imageSrc}
-                alt="Sample"
-                className="w-full h-full object-contain"
-                onLoad={handleImageLoad}
-                onError={() => setFailedSrc(imageSrc)}
-            />
+            {/* Base image. A cell's is the grid's own tile image, lazy and retried, which says itself when it gives up. */}
+            {inCell ? (
+                <RetryImg
+                    src={imageSrc}
+                    alt="Sample"
+                    className="w-full h-full object-contain"
+                    loading="lazy"
+                    onLoad={handleImageLoad}
+                    // Retries exhausted (see RetryImg): a failed media load may mean the session expired.
+                    onError={() => window.dispatchEvent(new Event('fridge:check-session'))}
+                />
+            ) : (
+                // eslint-disable-next-line @next/next/no-img-element -- authenticated media proxy, next/image not applicable
+                <img
+                    ref={imageRef}
+                    src={imageSrc}
+                    alt="Sample"
+                    className="w-full h-full object-contain"
+                    onLoad={handleImageLoad}
+                    onError={() => setFailedSrc(imageSrc)}
+                />
+            )}
             {failed && (
                 <div
                     className="absolute inset-0 flex items-center justify-center bg-zinc-950 text-sm text-zinc-400"
@@ -233,8 +301,33 @@ export function AnnotationOverlay({
                 </div>
             )}
 
-            {/* Masks of masks lists and of boxes, one canvas a field, under the boxes (MasksRenderer) */}
-            {sampleId !== undefined && maskFields.map(ann => (
+            {/* Masks of masks lists and of boxes, one canvas a field, under the boxes: a cell's in the grid's way */}
+            {sampleId !== undefined && inCell && maskFields.map(ann => (
+                <MasksCell
+                    key={ann.fieldName}
+                    sampleId={sampleId}
+                    versionId={versionId}
+                    fieldName={ann.fieldName}
+                    elements={ann.data as unknown[]}
+                    boxes={ann.type === 'detections'}
+                    imageSize={imageSize}
+                    colors={maskColors(ann)}
+                    opacity={overlayConfigs?.[ann.fieldName]?.opacity ?? MASK_OPACITY}
+                    onMissing={noteCellMissing}
+                />
+            ))}
+            {inCell && missingCount > 0 && (
+                <span
+                    data-testid="cell-mask-missing"
+                    role="note"
+                    title={cellMissingText(missingInCell)}
+                    aria-label={cellMissingText(missingInCell)}
+                    className="absolute bottom-1 right-1 z-10 rounded bg-black/70 px-1 text-[10px] leading-4 text-amber-400 pointer-events-auto"
+                >
+                    ! {missingCount}
+                </span>
+            )}
+            {sampleId !== undefined && !inCell && maskFields.map(ann => (
                 <MasksRenderer
                     key={ann.fieldName}
                     sampleId={sampleId}
@@ -247,6 +340,7 @@ export function AnnotationOverlay({
                     opacity={overlayConfigs?.[ann.fieldName]?.opacity ?? MASK_OPACITY}
                     hiddenIndices={hiddenAnnotations[ann.fieldName]}
                     onFailures={onMaskFailures}
+                    onLoaded={noteMasksLoaded}
                     registerLookup={registerLookup}
                 />
             ))}
