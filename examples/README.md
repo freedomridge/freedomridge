@@ -277,6 +277,13 @@ S3 doesn't already hold at the same size (it asks S3 for each file's size, which
 is gone afterwards, including one written since the import; tags are merged, and a list column the importer no longer
 writes keeps its values.
 
+A value must fit its field's type ([SDK guide](../docs/SDK.md#a-value-must-fit-its-fields-type)). A batch holding a
+value that neither fits its field's type nor converts to it (`"4"` into a number field is stored as 4) is refused with
+`fridge.FieldTypeError`, which names the field, its type and one value; the batches before it stay written, and retrying
+won't pass. This mostly meets a rewrite of a dataset whose earlier import wrote the field as another kind: change the
+field's type (Dataset Settings → Fields, or `Dataset.set_field_type`) and rerun the same command, or clear the field
+(`Dataset.clear_field`) and rerun with `--on-duplicate update` so every sample's value is written again.
+
 ## Resume, logs and verification
 
 Downloads use parallel HTTP ranges, verify Content-Length and available published

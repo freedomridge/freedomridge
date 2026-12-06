@@ -23,7 +23,6 @@ def backend(monkeypatch, tmp_path):
     client = Mock()
     dataset = Mock(_id=1)
     dataset.lookup_samples.return_value = {}
-    dataset.get_schema.return_value = []
     dataset.add_samples.side_effect = lambda samples, **kwargs: {'ids': list(range(1, len(samples) + 1))}
     monkeypatch.setattr(fridge, 'connect', Mock())
     monkeypatch.setattr(fridge, 'get_client', lambda: client)
