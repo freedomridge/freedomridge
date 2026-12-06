@@ -336,7 +336,7 @@ test.describe('as an admin', () => {
         await page.goto('/');
         await expect.poll(() => asked).toBeGreaterThan(0);
         await page.waitForTimeout(1000);
-        await expect(page.getByText(/Couldn't load data/)).toHaveCount(0);
+        await expect(page.getByText(/Couldn't load data/)).toHaveCount(0, { timeout: 5_000 });
         await expect(page.getByTestId('low-disk-banner')).toHaveCount(0);
 
         await page.goto('/settings/status');

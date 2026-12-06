@@ -22,7 +22,12 @@ DISCOVERY_TYPES = {
     '__mask_overlay_fields__': 'segmentation',
     '__classification_fields__': 'classification',
 }
-LABEL_CACHES = (*VECTOR_CACHES, '__classification_fields__')
+# The caches whose members may be single objects or lists: a member is a label list only when the field is registered
+# `list` (a masks list beside single masks, a classification list beside single classifications).
+LIST_ONLY_CACHES = ('__classification_fields__', '__mask_overlay_fields__')
+LABEL_CACHES = (*VECTOR_CACHES, *LIST_ONLY_CACHES)
+# The cache each kind overlay_type answers is kept in: a masks list joins the single masks' cache.
+KIND_CACHES = {**{kind: cache for cache, kind in DISCOVERY_TYPES.items()}, 'masks': '__mask_overlay_fields__'}
 # No other sidebar scan has a server-side limit. Match statistics measurements' 10 s budget.
 DISCOVERY_TIMEOUT_MS = 10_000
 # Applied to an object, never a string element (JSONB's ? also matches strings).
@@ -59,6 +64,8 @@ def overlay_type(value):
         return 'keypoints'
     if isinstance(first.get('points'), list) or isinstance(first.get('paths'), list):
         return 'polygons'
+    if 'maskPath' in first:
+        return 'masks'
     return 'classification' if 'label' in first else None
 
 
@@ -66,7 +73,6 @@ async def append_discovery(connection, dataset_id, metadata):
     from .field_registry import RESERVED_METADATA_KEYS  # (field_registry imports this module)
 
     members: dict[str, set[str]] = {}
-    by_type = {kind: cache for cache, kind in DISCOVERY_TYPES.items()}
     for row in metadata:
         for name, value in row.items():
             if name in RESERVED_METADATA_KEYS:  # a stored key named as a sample's own field is no field
@@ -76,7 +82,7 @@ async def append_discovery(connection, dataset_id, metadata):
                 continue
             if kind == 'classification' and name in LEGACY_GEOMETRY_FIELDS:
                 continue
-            members.setdefault(by_type[kind], set()).add(name)
+            members.setdefault(KIND_CACHES[kind], set()).add(name)
     # Deterministic lock order; skip unchanged rows, including their xmin token.
     for cache, names in sorted(members.items()):
         await connection.execute(
@@ -122,8 +128,14 @@ DISCOVERY_SQL.update(
         "AND value->0->>'_type'='cuboid'",
         '__heatmap_fields__': "jsonb_typeof(value)='object' AND value->>'type'='heatmap'",
         '__probability_fields__': "jsonb_typeof(value)='object' AND value->>'type'='class_probabilities'",
-        '__mask_overlay_fields__': "jsonb_typeof(value)='object' AND value ? 'maskPath' AND key<>'segmentation' "
-        "AND value->>'type' IS DISTINCT FROM 'heatmap'",
+        # A single mask (an object; the name `segmentation` is the single mask's own) or a masks list (a list whose
+        # first element has a maskPath and is no box, keypoints, polyline or cuboid).
+        '__mask_overlay_fields__': "(jsonb_typeof(value)='object' AND value ? 'maskPath' AND key<>'segmentation' "
+        "AND value->>'type' IS DISTINCT FROM 'heatmap') OR "
+        "(jsonb_typeof(value)='array' AND jsonb_typeof(value->0)='object' AND value->0 ? 'maskPath' "
+        f"AND NOT {BBOX_SQL} AND jsonb_typeof(value->0->'points') IS DISTINCT FROM 'array' "
+        "AND jsonb_typeof(value->0->'paths') IS DISTINCT FROM 'array' "
+        "AND value->0->>'_type' IS DISTINCT FROM 'cuboid' AND value->0->>'_type' IS DISTINCT FROM 'keypoints')",
         '__classification_fields__': """key NOT IN ('detections','polygons') AND (
         (jsonb_typeof(value)='object' AND value ? 'label'
          AND value->>'_type' IS DISTINCT FROM 'cuboid' AND NOT value ? 'maskPath'
@@ -133,7 +145,7 @@ DISCOVERY_SQL.update(
          AND jsonb_typeof(value->0->'points') IS DISTINCT FROM 'array'
          AND jsonb_typeof(value->0->'paths') IS DISTINCT FROM 'array'
          AND value->0->>'_type' IS DISTINCT FROM 'cuboid'
-         AND value->0->>'_type' IS DISTINCT FROM 'keypoints'))""",
+         AND value->0->>'_type' IS DISTINCT FROM 'keypoints' AND NOT value->0 ? 'maskPath'))""",
     },
 )
 
@@ -316,8 +328,8 @@ async def label_context(connection, dataset_id, columns=()):
     labels = set(LEGACY_LABEL_FIELDS)
     for row in rows:
         members = set(row['unique_values'] or [])
-        if row['field_name'] == '__classification_fields__':
-            members &= lists  # single classification objects are overlays, not label lists
+        if row['field_name'] in LIST_ONLY_CACHES:
+            members &= lists  # single classification objects and single masks are overlays, not label lists
         labels.update(members)
     return DatasetArrayColumns(
         columns,

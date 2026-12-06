@@ -265,6 +265,7 @@ function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
                             segmentationConfig={settings?.segmentation_config}
                             overlayConfigs={overlayConfigs}
                             compactOverlays
+                            inCell
                             className="aspect-square w-full"
                         />
                         <div className="p-2 text-xs space-y-1">

@@ -1,4 +1,4 @@
-from .core.client import IncompatibleServerError, StaleLassoWarning, connect, get_client
+from .core.client import FieldTypeError, IncompatibleServerError, StaleLassoWarning, connect, get_client
 from .core.dataset import COMPUTED_FIELD_DESCRIPTIONS, Dataset, compute_image_metrics
 from .core.geometry3d import Calibration
 from .core.job import Job, JobCancelled, JobError, JobFailed, JobTimeout
@@ -11,6 +11,8 @@ from .core.labels import (
     Detection,
     Detections,
     Heatmap,
+    InstanceMask,
+    InstanceMasks,
     Keypoint,
     Keypoints,
     Polygon,
@@ -47,6 +49,7 @@ __all__ = [
     'get_client',
     'IncompatibleServerError',
     'StaleLassoWarning',
+    'FieldTypeError',
     # Core classes
     'Dataset',
     'Sample',
@@ -89,6 +92,8 @@ __all__ = [
     'Keypoint',
     'Keypoints',
     'Segmentation',
+    'InstanceMask',
+    'InstanceMasks',
     'Heatmap',
     'ClassProbabilities',
     'argmax_rule',

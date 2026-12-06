@@ -269,6 +269,21 @@ that the backend can read the bucket; a 403 means the bucket is not in its `S3_B
 setting or a storage configuration. BDD100K (which records its own S3 paths with
 `--s3-bucket`) and TuSimple (whose terms keep it local) have no `--media-uri`.
 
+To rewrite a dataset an earlier version imported with this version's fields, rerun its importer with
+`--on-duplicate update`: each existing sample's metadata is replaced. `--skip-embeddings` keeps the vectors and maps
+the dataset already has (none are computed or sent), and with `--media-uri`, `--skip-uploaded` sends only the files
+S3 doesn't already hold at the same size (it asks S3 for each file's size, which needs `s3:ListBucket` as well as
+`s3:GetObject`: without it a missing file answers 403 and the import stops). A metadata key the importer doesn't write
+is gone afterwards, including one written since the import; tags are merged, and a list column the importer no longer
+writes keeps its values.
+
+A value must fit its field's type ([SDK guide](../docs/SDK.md#a-value-must-fit-its-fields-type)). A batch holding a
+value that neither fits its field's type nor converts to it (`"4"` into a number field is stored as 4) is refused with
+`fridge.FieldTypeError`, which names the field, its type and one value; the batches before it stay written, and retrying
+won't pass. This mostly meets a rewrite of a dataset whose earlier import wrote the field as another kind: change the
+field's type (Dataset Settings → Fields, or `Dataset.set_field_type`) and rerun the same command, or clear the field
+(`Dataset.clear_field`) and rerun with `--on-duplicate update` so every sample's value is written again.
+
 ## Resume, logs and verification
 
 Downloads use parallel HTTP ranges, verify Content-Length and available published

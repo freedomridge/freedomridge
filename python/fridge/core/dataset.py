@@ -12,15 +12,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-from .client import _check_everyone_level, get_client
+from .client import FieldTypeError, _check_everyone_level, get_client
 from .copy_objects import (
     OBJECT,
+    batch_field_types,
     copy_passes,
     image_paths,
     listing,
     parent_sample_id,
     parents_in_target,
     refuse_unknown,
+    source_field_types,
 )
 from .path_prefixes import PathRule, check_collisions
 from .sample import Sample, _jsonable
@@ -441,13 +443,48 @@ def _exposure_clipping(gray):
 
 def _require_metric_dependencies():
     try:
-        import cv2  # noqa: F401
         import numpy  # noqa: F401
         from PIL import ImageStat  # noqa: F401
     except ImportError:
-        raise ImportError(
-            "Please install: pip install opencv-python-headless numpy Pillow  (or: pip install \"freedomridge[all]\")",
-        )
+        raise ImportError("Please install: pip install numpy Pillow  (or: pip install \"freedomridge\")")
+
+
+def _laplacian_variance(gray):
+    """The variance of the Laplacian of a grey-level PIL image, exactly as OpenCV's
+    ``cv2.Laplacian(np.array(gray), cv2.CV_64F).var()`` gives it, bit for bit, with numpy alone: the 3x3 kernel
+    [[0, 1, 0], [1, -4, 1], [0, 1, 0]] with the border reflected without repeating the edge (OpenCV's
+    BORDER_REFLECT_101, numpy's pad mode "reflect"; an axis of length 1 repeats its one value in both), in whole
+    numbers (the sums lie in -1020..1020), then float64, and the variance over the H x W array (another shape sums
+    in another order)."""
+    import numpy as np
+
+    pixels = np.array(gray, dtype=np.int16)
+    around = np.pad(pixels, 1, mode="reflect")
+    laplacian = around[1:-1, :-2] + around[1:-1, 2:]
+    laplacian += around[:-2, 1:-1]
+    laplacian += around[2:, 1:-1]
+    del around
+    pixels *= 4
+    laplacian -= pixels
+    del pixels
+    return float(np.ascontiguousarray(laplacian, dtype=np.float64).var())
+
+
+def _opened_2x2(mask):
+    """``cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))`` for a boolean mask, as OpenCV computes
+    it: an erosion then a dilation, both with the kernel's anchor at (1, 1), so each takes the minimum (maximum) of a
+    pixel, the one above it, the one to its left and the one above-left, pixels outside the image ignored. With an
+    even kernel that shifts the opened mask a pixel down and right (a solid 2x2 block comes back moved, so three of
+    its four pixels count as lone specks); the copy keeps that, so the numbers stay what they always were."""
+    eroded = mask.copy()
+    eroded[1:, :] &= mask[:-1, :]
+    eroded[:, 1:] &= mask[:, :-1]
+    eroded[1:, 1:] &= mask[:-1, :-1]
+    opened = eroded.copy()
+    opened[1:, :] |= eroded[:-1, :]
+    opened[:, 1:] |= eroded[:, :-1]
+    opened[1:, 1:] |= eroded[:-1, :-1]
+    return opened
 
 
 def compute_image_metrics(img):
@@ -457,10 +494,10 @@ def compute_image_metrics(img):
     ``salt_and_pepper``, ``saturation``, ``pct_underexposed`` and ``pct_overexposed`` (all floats).
     A non-RGB image is converted to RGB first. Use this to compute the same metrics before upload.
 
-    Requires ``opencv-python-headless``, ``numpy`` and ``Pillow`` (``pip install "freedomridge[all]"``).
+    Needs numpy and Pillow only, both in the base install. The numbers are the ones the OpenCV version of this
+    function gave, bit for bit; the server's image metrics job computes them with this function too.
     """
     _require_metric_dependencies()
-    import cv2
     import numpy as np
     from PIL import ImageStat
 
@@ -477,7 +514,7 @@ def compute_image_metrics(img):
         r = g = b = stat.mean[0]
     brightness = float(np.sqrt(0.241 * r * r + 0.691 * g * g + 0.068 * b * b))
 
-    blurriness = float(cv2.Laplacian(np.array(gray), cv2.CV_64F).var())
+    blurriness = _laplacian_variance(gray)
 
     # The spread of the channel values: what the last minus the first non-empty bin of a 256-bin
     # histogram gives, without the histogram (which took most of this function's time).
@@ -487,10 +524,7 @@ def compute_image_metrics(img):
     gray_pixels = np.array(gray)
     salt = gray_pixels >= 244
     pepper = gray_pixels <= 10
-    kernel = np.ones((2, 2), np.uint8)
-    salt_open = cv2.morphologyEx(salt.astype(np.uint8), cv2.MORPH_OPEN, kernel)
-    pepper_open = cv2.morphologyEx(pepper.astype(np.uint8), cv2.MORPH_OPEN, kernel)
-    isolated = np.sum(salt & ~salt_open.astype(np.uint8)) + np.sum(pepper & ~pepper_open.astype(np.uint8))
+    isolated = np.count_nonzero(salt & ~_opened_2x2(salt)) + np.count_nonzero(pepper & ~_opened_2x2(pepper))
     salt_and_pepper = float(isolated / gray_pixels.size * 100)
 
     under, over = _exposure_clipping(gray)
@@ -553,6 +587,19 @@ COMPUTED_FIELD_DESCRIPTIONS: Dict[str, tuple[str, Optional[str]]] = {
     'pct_underexposed': ('Share of pixels whose grey level is 5 or less (of 255): crushed shadows.', '%'),
     'pct_overexposed': ('Share of pixels whose grey level is 250 or more (of 255): blown highlights.', '%'),
 }
+
+
+# The eight fields compute_image_metrics() gives and compute_metrics() writes, in that order.
+METRIC_FIELDS = (
+    'brightness',
+    'blurriness',
+    'contrast',
+    'entropy',
+    'salt_and_pepper',
+    'saturation',
+    'pct_underexposed',
+    'pct_overexposed',
+)
 
 
 def _held_values(metadata, written=()):
@@ -797,7 +844,14 @@ class Dataset:
         self._array_field_names = [f['name'] for f in fields]
         return list(self._array_field_names)
 
-    def add_samples(self, samples: List[Sample], on_duplicate: str = 'error', *, replace_tags: bool = False):
+    def add_samples(
+        self,
+        samples: List[Sample],
+        on_duplicate: str = 'error',
+        *,
+        replace_tags: bool = False,
+        field_types: Optional[Dict[str, str]] = None,
+    ):
         """Add samples and return the response (includes 'ids' of created samples).
 
         Embeddings AND hashes set on a Sample ride inline in the same request, written
@@ -815,6 +869,10 @@ class Dataset:
             replace_tags: With 'update', an existing sample's tags become exactly the ones given, so tags
                 added in the app are removed too, and a sample sent with no tags has its tags cleared. Off by
                 default.
+            field_types: The type of each field named, one of number, string, boolean, datetime, list and
+                object, which a field with no type yet in the dataset takes whatever this batch's values are:
+                an importer's fields typed alike in every batch. The values are judged by it, so naming number
+                stores a CSV column's "4" as 4. A field that has a type keeps it.
 
         In 'error' mode, a duplicate HTTP 409 is returned as a dictionary, not raised.
         Validation and write failures still raise and roll back the request.
@@ -827,7 +885,13 @@ class Dataset:
             return {"ids": []}
 
         payload = [s.to_dict() for s in samples]
-        result = self.client.add_samples(self._id, payload, on_duplicate=on_duplicate, replace_tags=replace_tags)
+        result = self.client.add_samples(
+            self._id,
+            payload,
+            on_duplicate=on_duplicate,
+            replace_tags=replace_tags,
+            field_types=field_types,
+        )
 
         sample_ids = result.get("ids", [])
         if sample_ids:
@@ -1069,13 +1133,21 @@ class Dataset:
         """
         return self.client.get_schema(self._id, filters=filters)
 
-    def set_field_type(self, field_name: str, field_type: str) -> dict:
-        """Correct a metadata declaration without rewriting sample values.
+    def set_field_type(self, field_name: str, field_type: str, *, wait: bool = True, timeout: float = 3600) -> dict:
+        """Change a metadata field's type, converting what converts (docs/SDK.md, "A value must fit its field's
+        type"): a stored text written as a plain decimal number becomes a number, "true" and "false" become yes/no.
+        A stored value that neither fits the new type nor converts to it refuses the change (422,
+        ``type_change_refused``, with how many and one sample) and nothing changes; to unknown, any stored value does.
 
         Choose unknown, boolean, number, string, datetime, list, or object.
         Demote indexed fields first. Existing statistics are invalidated and refresh separately.
+        Refused (409) while a bulk job on the dataset is unfinished, a stopped one too: its values
+        were judged by the type the field had when it was asked for. A change with many values to convert runs in a
+        server job, which this waits for (``wait=False`` returns the Job): until it ends, a write of the field is
+        held back (a 409 the SDK retries) and writes of other fields go on.
         """
-        result = self.client.set_field_type(self._id, field_name, field_type)
+        options = {} if wait and timeout == 3600 else {'wait': wait, 'timeout': timeout}
+        result = self.client.set_field_type(self._id, field_name, field_type, **options)
         self._dirty = True
         return result
 
@@ -1286,6 +1358,9 @@ class Dataset:
                 if name not in existing:
                     self.create_array_field(name)
 
+        # The source's field types, read once: each batch names its fields' (field_types), so the copy's fields have
+        # the source's types whatever order and batches the samples are written in (images first, below).
+        types = source_field_types(view)
         # Every image before any object, so each object finds the copy of its image (copy_objects.py).
         has_objects, passes = copy_passes(view, listed, batch_size)
         images_of = image_paths(view, listed)
@@ -1335,7 +1410,12 @@ class Dataset:
                             f"the copy. {added} samples were added before it stopped; run it again to check it whole.",
                         )
                 for (moved, orphan), group in groups.items():
-                    result = self.client.add_samples(self._id, group, on_duplicate='skip')
+                    result = self.client.add_samples(
+                        self._id,
+                        group,
+                        on_duplicate='skip',
+                        field_types=batch_field_types(types, group),
+                    )
                     count = len(result.get("ids", []))
                     added += count
                     skipped += result.get("skipped", 0)
@@ -2255,24 +2335,47 @@ class Dataset:
         if processed > 0:
             self.refresh_stats()
 
-    def compute_metrics(self, image_loader=None, batch_size=100, skip_existing=True):
+    def compute_metrics(self, image_loader=None, batch_size=100, skip_existing=True, on_server=False, wait=True):
         """Compute image quality metrics (brightness, blurriness, contrast, entropy,
         salt_and_pepper, saturation, pct_underexposed, pct_overexposed).
 
-        Downloads each image, computes metrics, and updates sample metadata.
-        Automatically refreshes field stats when done. Each field the run wrote a
-        value of gets its description and unit (COMPUTED_FIELD_DESCRIPTIONS) where it
-        has none of its own; if the server refuses them, the values stay and a
+        Without ``on_server``, the numbers are computed here: each image is read with
+        ``image_loader``, measured with ``compute_image_metrics`` and written to its
+        sample's metadata, and the field stats refresh when done. By default
+        (``skip_existing=True``) only what is missing is filled in: a sample whose
+        eight keys all hold a value is skipped without its image being read, and for
+        the others only the keys a sample lacks are sent, so a number someone typed
+        stays. ``skip_existing=False`` computes again for all and sends all eight.
+        Before it reads an image, a run refuses (``fridge.FieldTypeError``, nothing
+        written) when one of the eight fields exists and is not a number field, as
+        the server's run does: change its type, or rename or clear it. Each field the
+        run wrote a value of gets its description and unit (COMPUTED_FIELD_DESCRIPTIONS)
+        where it has none of its own; if the server refuses them, the values stay and a
         warning says which fields and why. A run that skipped a sample because it
         already had its values describes nothing: those values may be your own, in
         another scale. Nor is a field described that a sample whose image could not
         be read already holds.
 
+        With ``on_server=True`` the server computes, as a job (progress and Cancel in
+        the dataset's Jobs; Dataset Settings > Image metrics starts the same run): it
+        reads each image, object and sample of unknown kind from its file as the app
+        shows it, with the dataset's storage configuration, so nothing is downloaded
+        here. ``skip_existing=False`` is its "compute again for all". With ``wait``
+        (the default) returns the run's result: how many samples were computed, had
+        the numbers, hold something else in a key, were not images, were too large for
+        the server, could not be read (by cause) or were gone, how many are video or
+        audio, up to twenty of each kind left alone, and whether the ranges are
+        ``"ready"`` (None when the run is someone else's, which this joins). With
+        ``wait=False`` returns the Job. ``batch_size`` has no meaning there, and an
+        ``image_loader`` is a ValueError: the server reads the files.
+
         Args:
             image_loader: Callable(filepath) -> PIL.Image. If None, uses a default
                           S3 loader (requires boto3 and AWS credentials).
             batch_size: Samples per iteration batch (default: 100)
-            skip_existing: Skip samples that already have a 'brightness' field (default: True)
+            skip_existing: Fill in only what is missing (default: True)
+            on_server: Compute on the server, as a job (default: False)
+            wait: With on_server, wait for the run's result (default: True)
 
         Example:
             dataset = Dataset("my_dataset")
@@ -2280,8 +2383,16 @@ class Dataset:
 
             # Custom loader for local files:
             dataset.compute_metrics(image_loader=lambda p: Image.open(p))
+
+            # On the server:
+            dataset.compute_metrics(on_server=True)
         """
+        if on_server:
+            if image_loader is not None:
+                raise ValueError("compute_metrics(on_server=True) takes no image_loader: the server reads the files")
+            return self.client.compute_image_metrics_on_server(self._id, recompute=not skip_existing, wait=wait)
         _require_metric_dependencies()
+        self._refuse_metric_fields_of_another_type()
         if image_loader is None:
             image_loader = _default_s3_image_loader()
 
@@ -2298,7 +2409,9 @@ class Dataset:
                 pending.clear()
 
         for sample in self.iter_samples(progress=True, batch_size=batch_size):
-            if skip_existing and sample.metadata.get("brightness") is not None:
+            # Only the keys the sample lacks (none, or null) are sent: a value that is there stays, whoever wrote it.
+            missing = [name for name in METRIC_FIELDS if sample.metadata.get(name) is None]
+            if skip_existing and not missing:
                 skipped += 1
                 continue
 
@@ -2318,7 +2431,8 @@ class Dataset:
                 unvouched.update(_held_values(sample.metadata))
                 continue
 
-            pending[sample.id] = compute_image_metrics(img)
+            values = compute_image_metrics(img)
+            pending[sample.id] = values if not skip_existing else {name: values[name] for name in missing}
             written.update(pending[sample.id])
             unvouched.update(_held_values(sample.metadata, pending[sample.id]))
             processed += 1
@@ -2331,6 +2445,25 @@ class Dataset:
             self._describe_computed("compute_metrics", written - unvouched)
         if processed > 0:
             self.refresh_stats()
+
+    def _refuse_metric_fields_of_another_type(self) -> None:
+        """FieldTypeError, before anything is read or written, when one of the eight metric fields exists with a type
+        other than number or no type yet (a list column's is list): the numbers would not fit it, as the server's run
+        refuses (its 422 value_does_not_fit, without count, sample or value)."""
+        types = {field.get("name"): field.get("declared_type") for field in self.get_schema()}
+        fields = [
+            {"field": name, "type": types[name]}
+            for name in METRIC_FIELDS
+            if types.get(name) not in (None, "number", "unknown")
+        ]
+        if fields:
+            named = ", ".join(f"'{field['field']}' ({field['type']})" for field in fields)
+            what = "is not a number field" if len(fields) == 1 else "are not number fields"
+            raise FieldTypeError(
+                f"Nothing was computed: {named} {what}, and the image metrics are numbers written under these fixed "
+                "names. Change the type to number, or rename or clear the field.",
+                fields=fields,
+            )
 
     def _describe_computed(self, method: str, written: set) -> None:
         """Give each field in `written` (those `method` wrote a value of in this run) its description and unit from

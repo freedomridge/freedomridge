@@ -14,14 +14,18 @@ is checked on that fake alone.
 import asyncio
 import os
 from typing import Any, Dict, Optional
+from unittest.mock import Mock
 
 import pytest
 import requests
 from fridge.core.client import Client
+from fridge.core.copy_objects import source_field_types
 from fridge.core.dataset import Dataset
 from fridge.core.sample import Sample
+from fridge.core.version_view import VersionView
 from fridge.core.view import SampleQuery, SimilarityResultView
 
+from backend.field_registry import register_fields
 from backend.tests import test_access_rule_spec, test_field_registry_postgres
 from backend.tests.test_access_rule_spec import ADMIN
 from backend.tests.test_add_samples_from import FakeServer
@@ -158,6 +162,11 @@ async def seed_source(w) -> None:
         await insert(w, SOURCE, None, path, 'object', {'parent_id': parent})
     await insert(w, SOURCE, None, NOT_AN_ID, 'object', {'parent_id': 'abc'})
     await insert(w, SOURCE, None, CROP, 'image', {'parent_id': ELSEWHERE})
+    # The field records a write of these samples would have made: no real dataset stores a key without one. As one
+    # write of them all, so parent_id, holding 'abc' among sample ids, is a text field.
+    async with w.database.pool.acquire() as connection:
+        stored = await connection.fetch('SELECT metadata FROM samples WHERE dataset_id = $1', SOURCE)
+        await register_fields(connection, SOURCE, [row['metadata'] for row in stored])
     await w.database.execute("SELECT setval(pg_get_serial_sequence('samples', 'id'), 10000)")
     linked = await w.database.fetchval(
         "SELECT count(*) FROM samples WHERE dataset_id = $1 AND media_type = 'object' AND parent_id IS NOT NULL",
@@ -454,6 +463,57 @@ def test_a_heading_without_a_location_is_kept(world, sdk, rule):
             assert {row['filepath'] for row in copied if row['located']} == {prefix + 'both.jpg'}
 
     world(scenario)
+
+
+@needs_database
+def test_a_copy_of_a_version_saved_before_field_records_names_the_types_the_server_infers(world, sdk, monkeypatch):
+    """1.13 for a version saved before field records were kept: the copy asks the server for the types it infers
+    from the version's samples (as a restore registers them) and names them with each batch. `code` holds a number in
+    the first sample and a text in the next: copied one sample a batch, it is a text field, never refused."""
+
+    async def scenario(w):
+        for dataset_id in (SOURCE, TARGET):
+            await w.dataset(dataset_id)
+        await insert(w, SOURCE, 5001, '/m/a.jpg', 'image', {'code': 1, 'n': 1})
+        await insert(w, SOURCE, 5002, '/m/b.jpg', 'image', {'code': 'x', 'n': 2})
+        made = await w.call(ADMIN, 'POST', f'/api/datasets/{SOURCE}/versions', json={'name': 'old'})
+        assert made.status_code == 200, made.text
+        await w.database.execute(
+            "UPDATE dataset_versions SET dataset_snapshot = dataset_snapshot - 'field_registry_version' - 'fields' "
+            'WHERE id = $1',
+            made.json()['id'],
+        )
+        named: list = []
+        adding = Client.add_samples
+
+        def recording(self, dataset_id, samples, *args, **kwargs):
+            named.append(kwargs.get('field_types'))
+            return adding(self, dataset_id, samples, *args, **kwargs)
+
+        monkeypatch.setattr(Client, 'add_samples', recording)
+        client = sdk(w)
+        version = await asyncio.to_thread(handle(client, SOURCE, 'source').version, 'old')
+        copy = handle(client, TARGET, 'copy')
+        answer = await asyncio.to_thread(copy.add_samples_from, version, batch_size=1)
+        assert answer['added'] == 2, answer
+        assert named == [{'code': 'string', 'n': 'number'}] * 2
+        types = 'SELECT field_name, field_type FROM dataset_fields WHERE dataset_id = $1 AND field_name = ANY($2)'
+        assert dict(await w.database.fetch(types, TARGET, ['code', 'n'])) == {'code': 'string', 'n': 'number'}
+        copied = await rows(w, TARGET)
+        assert [copied[path]['metadata']['code'] for path in ('/m/a.jpg', '/m/b.jpg')] == [1, 'x']
+
+    world(scenario)
+
+
+def test_a_server_that_infers_no_types_for_an_old_version_has_none_named():
+    """A server older than the inferred types ignores the request's inferred_types and answers the version's own
+    fields only (none, for a version saved before field records were kept): the copy names no type, as before."""
+    client = Mock()
+    for answer in ({'dataset_snapshot': {'name': 'old'}}, {'dataset_snapshot': None}, {}):
+        client.get_version.return_value = answer
+        view = VersionView(handle(client, SOURCE, 'source'), {'id': 7, 'name': 'old'})
+        assert source_field_types(view) == {}, answer
+    client.get_version.assert_called_with(SOURCE, 7, inferred_types=True)
 
 
 @needs_database

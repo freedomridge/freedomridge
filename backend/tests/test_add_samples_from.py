@@ -95,6 +95,10 @@ class FakeServer:
             return FakeResponse([{"field_name": f, "count": 1} for f in fields])
         if url.endswith("/array-fields"):
             return FakeResponse([{"name": n} for n in self.array_fields[d]])
+        if url.endswith("/schema"):
+            # The source's field types, which a copy reads once and names with each batch: this fake keeps no field
+            # records, so the copy names none.
+            return FakeResponse([])
         raise AssertionError(f"unexpected GET {url}")
 
     def post(self, url, json=None, **kw):

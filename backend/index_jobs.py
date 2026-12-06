@@ -515,11 +515,14 @@ _LANE_OWNED = """EXISTS (SELECT 1 FROM jobs owner WHERE owner.dataset_id = {data
 
 # The rebuild queue's kinds (ann_index_rebuilds.kind, 0032): each one's build job and the argument naming its field.
 _REBUILDS = {'vector': (ANN_KIND, 'field'), 'field': (FIELD_KIND, 'field_name')}
-# A bulk job that keeps its dataset's fields while unfinished, a stopped one too (bulk_jobs.require_no_pending_bulk,
-# fields_only): a field build of that dataset would be refused, so its rebuilds wait, parked (_park_held_rebuilds).
-_HELD_BY = """bulk.dataset_id = {dataset} AND bulk.kind = 'bulk_mutation' AND bulk.state <> 'succeeded'
-    AND NOT COALESCE(bulk.result, '{{}}'::jsonb) ? 'discarded'
-    AND bulk.args->>'operation' IN ('rename', 'clone', 'clear')"""
+# A bulk job that keeps its dataset's fields while unfinished, a stopped one too, or a type change by hand still
+# converting its values (field_types.KIND, queued or running) (bulk_jobs.require_no_pending_bulk, fields_only): a field
+# build of that dataset would be refused, so its rebuilds wait, parked (_park_held_rebuilds).
+_HELD_BY = """bulk.dataset_id = {dataset} AND (
+    (bulk.kind = 'bulk_mutation' AND bulk.state <> 'succeeded'
+     AND NOT COALESCE(bulk.result, '{{}}'::jsonb) ? 'discarded'
+     AND bulk.args->>'operation' IN ('rename', 'clone', 'clear'))
+    OR (bulk.kind = 'field_type_change' AND bulk.state IN ('queued', 'running')))"""
 _FIELDS_HELD = f'EXISTS (SELECT 1 FROM jobs bulk WHERE {_HELD_BY})'
 
 
@@ -702,8 +705,14 @@ async def _park_held_rebuilds(connection) -> None:
     await connection.execute(
         f"""UPDATE jobs build SET available_at = clock_timestamp() + interval '1 day', updated_at = clock_timestamp(),
                error = jsonb_build_object('type', 'QueueContended', 'code', 'fields_held', 'message',
-                   (SELECT 'Waiting for the unfinished bulk ' || string_agg(bulk.args->>'operation' || ' job '
-                        || bulk.id, ', ' ORDER BY bulk.created_at) || ' on this dataset to finish or be discarded'
+                   (SELECT concat_ws('; ',
+                        'Waiting for the unfinished bulk ' || string_agg(bulk.args->>'operation' || ' job ' || bulk.id,
+                            ', ' ORDER BY bulk.created_at) FILTER (WHERE bulk.kind = 'bulk_mutation')
+                            || ' on this dataset to finish or be discarded',
+                        -- a type change by hand is no bulk job, and is cancelled, never discarded
+                        'Waiting for the type change ' || string_agg('job ' || bulk.id, ', ' ORDER BY bulk.created_at)
+                            FILTER (WHERE bulk.kind = 'field_type_change')
+                            || ' on this dataset to finish or be cancelled')
                     FROM jobs bulk WHERE {_HELD_BY.format(dataset='build.dataset_id')}))
            WHERE build.kind = $1 AND build.state = 'queued' AND build.started_at IS NULL
              AND build.args->>'rebuild' = 'true' AND build.available_at < clock_timestamp() + interval '12 hours'

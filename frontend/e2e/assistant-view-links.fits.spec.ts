@@ -485,8 +485,8 @@ test('a dropped request is asked again, then the link screen offers Try again an
     await expect(screen.getByRole('alert')).toHaveText('Couldn\'t open the link: Failed to fetch', { timeout: 15_000 });
     await screen.getByRole('button', { name: 'Open the dataset without it', exact: true }).click();
     await expect(page.getByTestId('total-samples')).toHaveText(/^\s*\d+ (samples|images)\s*$/, { timeout: 15_000 });
-    await expect(page.getByText(SOMEONE_ELSES)).toHaveCount(0);
-    await expect(page.getByText(NO_VIEW)).toHaveCount(0);
+    await expect(page.getByText(SOMEONE_ELSES)).toHaveCount(0, { timeout: 5_000 });
+    await expect(page.getByText(NO_VIEW)).toHaveCount(0, { timeout: 5_000 });
     expect((await settledAddress(page)).searchParams.has('w')).toBe(false);
 });
 

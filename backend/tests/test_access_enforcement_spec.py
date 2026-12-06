@@ -595,7 +595,9 @@ ROUTES: list[Route] = [
         'PATCH',
         F + '/type',
         'edit',
-        lambda c: Call(f'/api/datasets/{c.d}/fields/note/type', {'field_type': 'unknown'}),
+        # The field's own type: the level is checked before the change is judged. (Rule 1.12 of "a write keeps a
+        # field's type" refuses `unknown` while the field holds values, as `note` does.)
+        lambda c: Call(f'/api/datasets/{c.d}/fields/note/type', {'field_type': 'string'}),
     ),
     route(
         'POST',
@@ -1156,6 +1158,14 @@ ROUTES: list[Route] = [
         '/api/datasets/{dataset_id}/sparse-sample',
         'view',
         lambda c: Call(f'/api/datasets/{c.d}/sparse-sample', {'fields': ['score'], 'count': 2}),
+    ),
+    # --- image_metrics.py ---
+    route('GET', D + '/image-metrics', 'view', lambda c: Call(f'/api/datasets/{c.d}/image-metrics')),
+    route(
+        'POST',
+        D + '/image-metrics',
+        'edit',
+        lambda c: Call(f'/api/datasets/{c.d}/image-metrics', {'recompute': False}, params={'wait': 'false'}),
     ),
     # --- quality.py ---
     route(

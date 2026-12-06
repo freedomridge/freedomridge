@@ -181,7 +181,20 @@ def test_a_number_fields_value_list_keeps_numbers_and_guards_its_texts(world):
         for prefix, cases in (('number', NUMBER_VALUES), ('text', NUMBER_TEXTS)):  # numbers first: a number field
             await add(
                 NUMBERS,
-                [{'filepath': f'{prefix}-{n}.jpg', 'metadata': {'amount': v}} for n, (_, v, _) in enumerate(cases)],
+                [
+                    {'filepath': f'{prefix}-{n}.jpg', 'metadata': {'amount': v} if prefix == 'number' else {}}
+                    for n, (_, v, _) in enumerate(cases)
+                ],
+            )
+        # The texts in the number field put in by SQL, as an older release's writes left them: a write refuses them
+        # now (and stores "-8" as the number -8).
+        for n, (_, v, _) in enumerate(NUMBER_TEXTS):
+            await w.database.execute(
+                "UPDATE samples SET metadata = jsonb_build_object('amount', $3::text) "
+                'WHERE dataset_id = $1 AND filepath = $2',
+                NUMBERS,
+                f'text-{n}.jpg',
+                v,
             )
         kind = await w.database.fetchval(
             "SELECT field_type FROM dataset_fields WHERE dataset_id = $1 AND field_name = 'amount'",

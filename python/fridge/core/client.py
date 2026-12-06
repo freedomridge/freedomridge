@@ -87,6 +87,22 @@ def _warn_stale_lassos(answer, stacklevel=3):
         )
 
 
+class FieldTypeError(requests.HTTPError):
+    """A write refused because a value doesn't fit its field's type (422, ``value_does_not_fit``): nothing of the
+    request was written, and retrying won't pass. Change the field's type, or clear the field, or fix the data.
+
+    ``fields`` lists each field at fault as the server names it: ``field``, ``type``, ``count`` (how many of the
+    request's values), ``sample`` (one of them: ``{"filepath"}`` for added samples, ``{"id"}`` otherwise) and the
+    ``value`` it sent (with ``value_shortened`` when cut to 200 characters). A value set on samples a filter finds
+    has no ``count`` or ``sample``; a new field whose values mix a list or an object with other kinds is
+    ``{"field", "type": None, "kinds"}``. A write sent in batches (``add_samples``) has written the batches before
+    the refused one."""
+
+    def __init__(self, *args, fields=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields = fields or []
+
+
 def _raise_for_status(resp):
     """``raise_for_status()``, but with the server's error detail in the message.
 
@@ -94,7 +110,8 @@ def _raise_for_status(resp):
     requests' default HTTPError ("500 Server Error: Internal Server Error for
     url: ...") throws away — a real failure reads as noise. Raises the same
     ``requests.HTTPError`` type callers already handle, carrying status,
-    method + URL, and the detail (or the first 500 chars of the body).
+    method + URL, and the detail (or the first 500 chars of the body); a value
+    that doesn't fit its field's type raises ``FieldTypeError``, one of them.
     """
     if resp.ok:
         return
@@ -102,12 +119,14 @@ def _raise_for_status(resp):
         body = resp.json()
         detail = body.get("detail", body) if isinstance(body, dict) else body
     except ValueError:
-        detail = resp.text
+        body, detail = None, resp.text
     detail = str(detail)[:500] or resp.reason
     method = resp.request.method if resp.request is not None else ""
     msg = f"{resp.status_code} {resp.reason} for {method} {resp.url}: {detail}"
     if resp.status_code == 401:
         msg += " — call client.login(username, password) or set FRIDGE_API_TOKEN"
+    if isinstance(body, dict) and body.get("code") == "value_does_not_fit":
+        raise FieldTypeError(msg, response=resp, fields=body.get("fields"))
     raise requests.HTTPError(msg, response=resp)
 
 
@@ -747,7 +766,7 @@ class Client:
         _warn_stale_lassos(answer)
         return answer
 
-    def add_samples(self, dataset_id, samples, on_duplicate='error', replace_tags=False):
+    def add_samples(self, dataset_id, samples, on_duplicate='error', replace_tags=False, field_types=None):
         """Add samples to a dataset.
 
         Args:
@@ -758,10 +777,14 @@ class Client:
                          'update' (replace an existing sample's metadata, location, heading and array
                          fields; tags are merged, and embeddings and hashes replace only those of the same name)
             replace_tags: with 'update', an existing sample's tags become the ones sent instead of being merged
+            field_types: field name to type (number, string, boolean, datetime, list or object): a field with no
+                type yet takes the one named, whatever the values sent; a field that has one keeps it
         """
         payload = {"samples": samples, "on_duplicate": on_duplicate}
         if replace_tags:
             payload["replace_tags"] = True
+        if field_types:
+            payload["field_types"] = field_types
         resp = self.session.post(f"{self.base_url}/datasets/{dataset_id}/samples", json=payload)
         if resp.status_code == 409 and on_duplicate == 'error':
             try:
@@ -1841,18 +1864,23 @@ class Client:
         _raise_for_status(resp)
         return resp.json()
 
-    def set_field_type(self, dataset_id, field_name, field_type) -> dict:
-        """Correct a metadata field's declared type without converting its stored values.
+    def set_field_type(self, dataset_id, field_name, field_type, *, wait=True, timeout=3600) -> dict:
+        """Change a metadata field's type. A stored value that converts to the new type is converted (a text written
+        as a plain decimal number to a number, "true" and "false" to yes/no); one that neither fits nor converts
+        refuses the change (HTTPError 422, ``type_change_refused``: how many, and one sample), and nothing changes.
 
-        Types: unknown, boolean, number, string, datetime, list, object.
-        Remove a field's index before changing its type; native/system fields cannot change type.
+        Types: unknown, boolean, number, string, datetime, list, object (unknown only while no value is stored).
+        Remove a field's index before changing its type; native/system fields cannot change type. A change with many
+        values to convert runs in a server job: this waits for it and returns the same answer
+        (``{"field_name", "field_type", "converted"}``); ``wait=False`` returns the Job.
         """
-        resp = self.session.patch(
-            f"{self.base_url}/datasets/{dataset_id}/fields/{field_name}/type",
-            json={"field_type": field_type},
-        )
-        _raise_for_status(resp)
-        return resp.json()
+        params = self._wait_params(wait, timeout)
+        url = f"{self.base_url}/datasets/{dataset_id}/fields/{field_name}/type"
+        if params:
+            resp = self.session.patch(url, json={"field_type": field_type}, params=params)
+        else:
+            resp = self.session.patch(url, json={"field_type": field_type})
+        return self._job_result(resp, wait=wait, timeout=timeout)
 
     def set_field_description(self, dataset_id, field_name, description=None, unit=None) -> dict:
         """Say what a field means: its description (at most 1,000 characters) and unit (at most 40). Needs edit.
@@ -2028,9 +2056,16 @@ class Client:
         _raise_for_status(resp)
         return resp.json()
 
-    def get_version(self, dataset_id, version_id) -> dict:
-        """Get a specific version's details."""
-        resp = self.session.get(f"{self.base_url}/datasets/{dataset_id}/versions/{version_id}")
+    def get_version(self, dataset_id, version_id, inferred_types=False) -> dict:
+        """Get a specific version's details.
+
+        Args:
+            inferred_types: for a version saved before field records were kept, also list in its
+                dataset_snapshot's fields each other key with the type the server infers from the version's samples
+                (which reads them all). A server older than this ignores it and lists none.
+        """
+        url = f"{self.base_url}/datasets/{dataset_id}/versions/{version_id}"
+        resp = self.session.get(url, params={"inferred_types": "true"}) if inferred_types else self.session.get(url)
         _raise_for_status(resp)
         return resp.json()
 
@@ -2260,6 +2295,26 @@ class Client:
             json={"field": field},
             params=self._wait_params(wait, timeout),
             timeout=(10, 300),
+        )
+        return self._job_result(resp, wait=wait, timeout=timeout)
+
+    def image_metrics(self, dataset_id) -> dict:
+        """What a run of image metrics on the server would take (docs/SDK.md, compute_metrics): ``samples`` (images,
+        objects and samples of unknown kind), how many of them have the eight numbers (``with_numbers``) and lack them
+        (``without_numbers``), ``video_or_audio``, and the unfinished ``run`` (``{"job_id", "recompute"}``) or None."""
+        resp = self.session.get(f"{self.base_url}/datasets/{dataset_id}/image-metrics")
+        _raise_for_status(resp)
+        return resp.json()
+
+    def compute_image_metrics_on_server(self, dataset_id, *, recompute=False, wait=True, timeout=7 * 24 * 3600):
+        """Ask the server for a run of image metrics (needs edit): it reads each sample's file as the app shows it
+        and writes the eight numbers. With ``wait`` returns the run's result (None to a user who didn't start the run,
+        which joins it); without, the Job. A wait timeout raises JobTimeout and never stops the run."""
+        resp = self.session.post(
+            f"{self.base_url}/datasets/{dataset_id}/image-metrics",
+            json={"recompute": recompute},
+            params=self._wait_params(wait, timeout),
+            timeout=(10, 30),
         )
         return self._job_result(resp, wait=wait, timeout=timeout)
 

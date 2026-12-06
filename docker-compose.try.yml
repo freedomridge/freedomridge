@@ -13,9 +13,12 @@
 # Docker needs at least 4 GB of memory for it.
 name: freedomridge-try
 
+# Every service says its CPU shares, 1024, and the job runner a quarter of the page's weight (JOB_RUNNER_CPU_SHARES,
+# 170), as in docker-compose.prod.yml: on one machine a run competes with the page.
 services:
   db:
-    image: ghcr.io/freedomridge/db:3.0.0
+    image: ghcr.io/freedomridge/db:3.1.0
+    cpu_shares: 1024
     environment:
       POSTGRES_USER: freedomridge
       POSTGRES_PASSWORD: password
@@ -37,7 +40,8 @@ services:
     restart: unless-stopped
 
   backend:
-    image: ghcr.io/freedomridge/backend:3.0.0
+    image: ghcr.io/freedomridge/backend:3.1.0
+    cpu_shares: 1024
     environment:
       DATABASE_URL: postgresql://freedomridge:password@db:5432/freedomridge
       FRIDGE_ENV: development
@@ -59,9 +63,13 @@ services:
     restart: unless-stopped
 
   job-runner:
-    image: ghcr.io/freedomridge/worker:3.0.0
+    image: ghcr.io/freedomridge/worker:3.1.0
     command: python3 -m backend.job_service
     init: true
+    # A quarter of the CPU weight of the page's services (each says 1024 shares), felt only when the CPUs are fought
+    # over: what the runner computes itself (image metrics, map fits) yields to the page. docs/DOCKER_DEPLOYMENT.md,
+    # "CPU and memory".
+    cpu_shares: ${JOB_RUNNER_CPU_SHARES:-170}
     environment:
       DATABASE_URL: postgresql://freedomridge:password@db:5432/freedomridge
       FRIDGE_ENV: development
@@ -77,7 +85,8 @@ services:
     stop_grace_period: 30s
 
   frontend:
-    image: ghcr.io/freedomridge/frontend:3.0.0
+    image: ghcr.io/freedomridge/frontend:3.1.0
+    cpu_shares: 1024
     environment:
       # Next standalone otherwise binds to Docker's hostname and its localhost healthcheck fails.
       HOSTNAME: 0.0.0.0

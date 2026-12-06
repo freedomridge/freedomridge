@@ -6,16 +6,19 @@ from datetime import datetime
 
 from fastapi import HTTPException
 
-from . import field_kinds, job_queue, local_writes, stale_lassos
+from . import field_kinds, field_types, image_metrics, job_queue, local_writes, stale_lassos
 from .api_errors import CodedHTTPException
 from .diskspace import INGEST_ROW_BYTES, require_free_space
 from .field_registry import (
     LOCAL_PREFIX,
     RESERVED_METADATA_KEYS,
+    declared_types,
     forget_definitions,
     invalidate_values,
+    judge,
     lock_field_lifecycle,
     prune_fields,
+    refuse,
     refuse_column_keys,
     register_fields,
 )
@@ -86,6 +89,18 @@ async def require_no_pending_bulk(connection, dataset_id, *, fields_only=False):
         dataset_id,
         fields_only,
     )
+    if not blocking:
+        # A field's type changed by hand still converting its values (backend/field_types.py): the field's record says
+        # its old type until the last step, so neither another type change, an index build nor a restore comes first.
+        from . import field_types
+
+        changing = await field_types.pending(connection, dataset_id)
+        if changing is not None:
+            raise HTTPException(
+                409,
+                f"Unfinished jobs block this operation: '{changing['args']['field_name']}' is changing type to "
+                f"{changing['args']['to']} (job {changing['id']}, {changing['state']}). Let it finish, or cancel it.",
+            )
     if not blocking and not fields_only:
         # A list field being made this dataset's (backend/list_fields.py): its empty lists from before are being set to
         # never set, and a restore would write them back from its version.
@@ -129,6 +144,7 @@ async def submit(pool, dataset_id, user_id, operation, payload):
     patches = {item['sample_id']: item['metadata'] for item in updates} if updates is not None else None
     if patches is not None:
         ids = list(patches)
+    named = payload.get('filters') is None and not payload.get('selection_token')  # the samples, by their ids
     node = payload.get('filters') or {}
     id_filter = node.get('field') == 'id' and node.get('operator') == 'in' and not {'filters', 'logic'} & node.keys()
     if id_filter:
@@ -225,6 +241,17 @@ async def submit(pool, dataset_id, user_id, operation, payload):
                 await connection.execute('SET LOCAL enable_seqscan=off')
                 field = payload['field_name']
                 datasets._validate_field_name(field)
+                # Neither the field nor the target may be changing type (backend/field_types.py).
+                await field_types.refuse_while_converting(connection, dataset_id, [field, payload.get('new_name')])
+                # Nor be one image metrics are being computed into (backend/image_metrics.py, rule 2.6).
+                await image_metrics.refuse_while_running(
+                    connection,
+                    dataset_id,
+                    operation,
+                    field,
+                    payload.get('new_name'),
+                )
+                await image_metrics.pause_point(image_metrics.FIELD_OPERATION)
                 source = await datasets._definition(connection, dataset_id, field)
                 if source is not None and source['origin'] != 'metadata':
                     raise HTTPException(400, 'Field operations require a metadata field')
@@ -249,6 +276,8 @@ async def submit(pool, dataset_id, user_id, operation, payload):
                         payload['overwrite'],
                         connection,
                     )
+                    # The type the target takes, which each unit checks it still has (_require_target_type).
+                    payload['target_type'] = source['field_type']
                     await connection.execute(
                         """INSERT INTO dataset_fields
                            (dataset_id,field_name,field_type,display_type,origin,overlay_config,description,unit,
@@ -287,6 +316,8 @@ async def submit(pool, dataset_id, user_id, operation, payload):
                 )
                 or 0
             )
+            if operation == 'set':
+                payload['registered'] = await _judge_set(connection, dataset_id, payload, ids, patches, named)
             job = await job_queue.enqueue_job(
                 connection,
                 KIND,
@@ -336,6 +367,39 @@ async def submit(pool, dataset_id, user_id, operation, payload):
     if ids:
         await _stage_targets(pool, dataset_id, job['id'], ids, patches)
     return {'job_id': str(job['id']), 'state': job['state'], **({'stale_lassos': stale} if stale else {})}
+
+
+async def _judge_set(connection, dataset_id, payload, ids, patches, named):
+    """A set job is judged when it is asked for, where every value it will write is known (field_registry.judge): its
+    units each commit, so a value that doesn't fit refuses the request, and no job is made. What converts is converted
+    in what is queued and staged. The request also gives a field new to the dataset its type, here, under the gate
+    it holds, as a rename's request does for its target: registered by the first unit instead, in a transaction of
+    its own, another write could give the field another type in between. Returns the names it registered (without a
+    mirror's prefix): one that no sample holds when the job ends (its last steps) or when it is discarded (discard)
+    is forgotten again, as an emptied field is, so a job whose filter finds no sample leaves no empty field behind."""
+    local = bool(payload.get('local'))
+    metadata = payload.get('metadata') or {}
+    each: int | None = 1
+    if patches is not None:
+        rows = [(sample_id, patches[sample_id]) for sample_id in ids]
+    elif named:  # one value set on the samples the request names: counted once a sample
+        rows, each = [(first, metadata) for first in ids[:1]], len(ids)
+    else:  # ... or on those a filter finds: no count, no sample
+        rows, each = [(None, metadata)], None
+    names = {name for _, patch in rows for name in patch}
+    declared = await (local_writes.declared_types if local else declared_types)(connection, dataset_id, names)
+    refuse(judge(declared, rows, local=local), 'id', each=each)
+    remove = payload.get('remove_metadata_keys') or []
+    written = (
+        [patch for _, patch in rows]
+        if patches is not None
+        else [{k: v for k, v in metadata.items() if k not in remove}]
+    )
+    if local:
+        await local_writes.register(connection, dataset_id, written, judged=declared)
+    else:
+        await register_fields(connection, dataset_id, written, judged=declared)
+    return sorted({name for patch in written for name in patch if declared.get(name, 'unknown') == 'unknown'})
 
 
 async def _stage_targets(pool, dataset_id, job_id, ids, patches):
@@ -395,7 +459,26 @@ async def discard(pool, job_id, user):
                 f"Discarded by {user.get('username') or 'user ' + str(user['id'])}",
                 user['id'],
             )
-        return {'job_id': str(job_id), 'state': job['state'], 'discarded': True}
+    # Also when the job was discarded already: a repeated discard finishes a prune that was not done.
+    registered = job['args'].get('registered') or []
+    if registered:
+        await _prune_registered(pool, job, registered)
+    return {'job_id': str(job_id), 'state': job['state'], 'discarded': True}
+
+
+async def _prune_registered(pool, job, registered):
+    """A field a discarded job's request registered (_judge_set) that no sample holds goes again, as an emptied field
+    does, once the discard has committed: in a transaction of its own (a job queue transaction's lock timeout can't
+    wait), whose first statement waits for the gate exclusively, as every unregister holds it: a write in flight
+    ends first, one asked for after waits. The discard never fails for it: refused even so (only while a map re-fit
+    swaps its new map in), the field stays, empty, until the job is discarded again (prune_fields is idempotent)."""
+    with suppress(HTTPException):
+        async with job_queue._connection(pool) as connection, connection.transaction():
+            await lock_field_lifecycle(connection, job['dataset_id'], exclusive=True)
+            if job['args'].get('local'):
+                await local_writes.prune(connection, job['dataset_id'], registered)
+            else:
+                await prune_fields(connection, job['dataset_id'], registered)
 
 
 async def resume(pool, job_id):
@@ -412,6 +495,21 @@ async def resume(pool, job_id):
             raise HTTPException(409, 'This bulk job was discarded; submit the operation again')
         if job['checkpoint'].get('staging'):
             raise HTTPException(409, 'This bulk job was never fully submitted; discard it and submit it again')
+        if job['args']['operation'] in ('rename', 'clone', 'clear'):
+            # Resumed, it would move a field image metrics are being computed into (rule 2.6), as asked for again.
+            await image_metrics.refuse_while_running(
+                connection,
+                job['dataset_id'],
+                job['args']['operation'],
+                job['args'].get('field_name') or '',
+                job['args'].get('new_name'),
+            )
+        if (job['error'] or {}).get('type') == TypeChangedMidJob.__name__:
+            raise HTTPException(
+                409,
+                "This bulk job stopped because a field's type changed after it was asked for: discard it, and ask "
+                'for the operation again, which is judged by the type the field has now',
+            )
         await connection.execute(
             """UPDATE jobs SET state='queued',error=NULL,failures=0,contentions=0,
                lease_token=NULL,lease_expires_at=NULL,finished_at=NULL,
@@ -420,6 +518,62 @@ async def resume(pool, job_id):
         )
         await connection.execute('UPDATE job_controls SET cancel_requested=FALSE WHERE job_id=$1', job_id)
         return {'job_id': str(job_id), 'state': 'queued'}
+
+
+class TypeChangedMidJob(Exception):
+    """A unit met a field whose type changed after its job was asked for (cleared, or pruned, and typed again by
+    another write), so what it writes was judged by a type the field no longer has. The unit rolls back, the units
+    before it stay written (they fitted the type the field then had), and the job fails with `job_error`, which the
+    runner records with the error. It can only be discarded (resume)."""
+
+    def __init__(self, message: str, job_error: dict):
+        super().__init__(message)
+        self.job_error = job_error
+
+
+def _judge_as_written(declared, written, each, *, local=False):
+    """A set unit's values, judged by the types its registration returned (declared): `written` holds (sample id,
+    the values it wrote), one row standing for `each` samples. Nothing is converted in a unit, since what converts was
+    converted when the job was asked for: a text that would need it doesn't fit either. A job whose fields kept their
+    types pays a lookup a value and never fails here."""
+    judged = judge(declared, written, local=local)
+    misfits = judged.misfits + [
+        (sample, LOCAL_PREFIX + name if local else name, declared[name], sent)
+        for sample, _, name, sent in judged.converted
+    ]
+    try:
+        refuse(judged._replace(misfits=misfits, converted=[]), 'id', each=each)
+    except CodedHTTPException as refusal:
+        message = 'This unit wrote nothing (the units before it stay written): ' + refusal.detail.removeprefix(
+            'Nothing was written: ',
+        )
+        raise TypeChangedMidJob(f'{message} Discard the job.', {'code': refusal.code, **refusal.body}) from None
+
+
+async def _require_target_type(connection, dataset_id, request):
+    """A rename's or a clone's unit writes the source's values into the target, which took the source's type when the
+    job was asked for (submit keeps it as `target_type`) and holds no value until the units write. Cleared, or pruned
+    after a key's removal, and typed again, the target may have lost that type: the unit then fails the job. One row
+    read in the unit's transaction, under the gate it holds, where a concrete type can't change. Returns the target's
+    type, which the unit judges what it copies by where the source's record says another type. A job asked for before
+    this check has no `target_type`: its target's record isn't compared, but where its source's type is no longer the
+    target's, what it copies is judged all the same (rule 2.2, a job asked for before this release: the upgrade's
+    repair may have given its source another type than its target's)."""
+    given = request.get('target_type')
+    found = await connection.fetchval(
+        "SELECT field_type FROM dataset_fields WHERE dataset_id = $1 AND field_name = $2 AND origin <> 'system'",
+        dataset_id,
+        request['new_name'],
+    )
+    if given is not None and found != given:
+        target = request['new_name']
+        now = f'is {found} now' if found is not None else 'has no type now'
+        raise TypeChangedMidJob(
+            f"This unit wrote nothing (the units before it stay written): '{target}' took the type {given} when the "
+            f'job was asked for, and {now}. Discard the job.',
+            {'code': 'target_type_changed', 'field': target, 'given': given, 'found': found},
+        )
+    return found or 'unknown'
 
 
 async def _mutate_local(connection, job, ids):
@@ -448,11 +602,12 @@ async def _mutate_local(connection, job, ids):
         rows = await connection.fetch(
             """UPDATE samples s SET local_metadata = s.local_metadata || t.patch
                FROM bulk_job_targets t WHERE t.job_id = $1 AND t.sample_id = s.id
-               AND s.dataset_id = $2 AND s.id = ANY($3::int[]) RETURNING t.patch""",
+               AND s.dataset_id = $2 AND s.id = ANY($3::int[]) RETURNING s.id, t.patch""",
             job['id'],
             dataset_id,
             ids,
         )
+        by_sample, each = [(row['id'], row['patch']) for row in rows], 1
         written, count = [row['patch'] for row in rows], len(rows)
     else:
         status = await connection.execute(
@@ -465,8 +620,9 @@ async def _mutate_local(connection, job, ids):
         )
         written = [{name: value for name, value in request['metadata'].items() if name not in remove}]
         count = int(status.split()[-1])
+        by_sample, each = [(ids[0], written[0])], count
     if count:
-        await local_writes.register(connection, dataset_id, written)
+        _judge_as_written(await local_writes.register(connection, dataset_id, written), by_sample, each, local=True)
     await local_writes.finish(connection, dataset_id, {name for patch in written for name in patch}, remove)
     return count
 
@@ -557,13 +713,14 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None):
             rows = await connection.fetch(
                 """UPDATE samples s SET metadata=COALESCE(s.metadata,'{}') || (t.patch - $4::text[])
                    FROM bulk_job_targets t WHERE t.job_id=$1 AND t.sample_id=s.id
-                   AND s.dataset_id=$2 AND s.id=ANY($3::int[]) RETURNING t.patch - $4::text[] AS patch""",
+                   AND s.dataset_id=$2 AND s.id=ANY($3::int[]) RETURNING s.id, t.patch - $4::text[] AS patch""",
                 job['id'],
                 dataset_id,
                 ids,
                 protected,
             )
-            patches = [row['patch'] for row in rows]
+            written, each = [(row['id'], row['patch']) for row in rows], 1
+            patches = [patch for _, patch in written]
             count = len(rows)
             names.update(key for patch in patches for key in patch)
         else:
@@ -577,8 +734,9 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None):
                 request['remove_metadata_keys'],
             )
             patches, count = [patch], int(status.split()[-1])
+            written, each = [(ids[0], patch)], count
         if count:
-            await register_fields(connection, dataset_id, patches)
+            _judge_as_written(await register_fields(connection, dataset_id, patches), written, each)
     else:
         field = request['field_name']
         names.add(field)
@@ -592,15 +750,39 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None):
             )
         )
         values = [dataset_id, ids, field]
-        if operation != 'clear':
-            refuse_column_keys([request['new_name']])  # a rename queued before the refusal
-            values.append(request['new_name'])
-            names.add(request['new_name'])
-        status = await connection.execute(
-            f'UPDATE samples SET metadata={expression} WHERE dataset_id=$1 AND id=ANY($2::int[]) AND metadata ? $3',
-            *values,
-        )
-        count = int(status.split()[-1])
+        if operation == 'clear':
+            status = await connection.execute(
+                f'UPDATE samples SET metadata={expression} WHERE dataset_id=$1 AND id=ANY($2::int[]) AND metadata ? $3',
+                *values,
+            )
+            count = int(status.split()[-1])
+        else:
+            target = request['new_name']
+            refuse_column_keys([target])  # a rename queued before the refusal
+            # After it: a target that names a sample's column has no record to check.
+            target_type = await _require_target_type(connection, dataset_id, request)
+            # The source's record, one row under the gate the unit holds, as the target's: while it says the type the
+            # target took, the values are carried as they are, as the rename or clone in the request carries them
+            # (rule 1.6), a field the upgrade left (a list among texts) included. Where it says another (a job asked
+            # for before this release whose source the upgrade's repair retyped; a source cleared and written again as
+            # another type while the job waits), what the unit copies is judged by the target's type, as a set unit
+            # judges what it writes: a value that doesn't fit fails the job, and the unit rolls back.
+            source_type = await connection.fetchval(
+                'SELECT field_type FROM dataset_fields WHERE dataset_id = $1 AND field_name = $2 '
+                "AND origin <> 'system'",
+                dataset_id,
+                field,
+            )
+            names.add(target)
+            copied = await connection.fetch(
+                f'UPDATE samples SET metadata={expression} WHERE dataset_id=$1 AND id=ANY($2::int[]) AND metadata ? $3 '
+                'RETURNING id, metadata -> $4 AS value',
+                *values,
+                target,
+            )
+            count = len(copied)
+            if (source_type or 'unknown') != target_type:
+                _judge_as_written({target: target_type}, [(row['id'], {target: row['value']}) for row in copied], 1)
     if operation in ('rename', 'clone', 'clear'):
         await connection.execute(
             'SELECT record_stats_work($1,block,$3::text[]) FROM '
@@ -668,8 +850,15 @@ def handler(pool):
                     size,
                 )
         if not rows:
+            # With the fields the job's request registered (_judge_set): one no sample holds goes again.
             names = list(
-                dict.fromkeys([*request.get('remove_metadata_keys', []), *checkpoint.get('removed_fields', [])]),
+                dict.fromkeys(
+                    [
+                        *request.get('remove_metadata_keys', []),
+                        *checkpoint.get('removed_fields', []),
+                        *request.get('registered', []),
+                    ],
+                ),
             )
             if request['operation'] in ('rename', 'clear'):
                 names.append(request['field_name'])

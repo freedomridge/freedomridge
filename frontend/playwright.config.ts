@@ -1,7 +1,8 @@
 import { defineConfig } from '@playwright/test';
 
 // The specs whose tests make the server lay out a map for real (a reduce, a managed re-fit). A fit keeps the API busy
-// for seconds (numba's threads and first-call compiles), and a spec waiting on the API meanwhile timed out.
+// for seconds (numba's threads and first-call compiles), and a spec waiting on the API meanwhile timed out. The project
+// also holds the specs that measure the page's own main-thread work (long tasks), which need the machine to themselves.
 const FITS = /\.fits\.spec\.ts$/;
 
 // GUI smoke tests. Requires the Freedom Ridge backend on :8000 (E2E_API_URL to
@@ -10,6 +11,9 @@ const FITS = /\.fits\.spec\.ts$/;
 export default defineConfig({
     testDir: './e2e',
     timeout: 60_000,
+    // A state wait (an expect with no timeout of its own) must outlast a slow moment of the one backend every worker
+    // shares (16 of them on a 32-core machine). A wait that means to check speed names its own timeout. Both projects.
+    expect: { timeout: 15_000 },
     retries: 0,
     reporter: [['list']],
     projects: [

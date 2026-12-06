@@ -29,11 +29,19 @@
 #   E2E_SPECS        Playwright spec files (a :line is fine) to run instead of the whole e2e suite: the ordinary ones
 #                    named, then the *.fits.spec.ts ones named (playwright.config.ts), without the rest of the suite.
 #
+# Logs: the summary and one file per step go to a folder named after the clone with -logs added. e2e's include
+# e2e.log (Playwright), e2e-backend.log and e2e-postgres.log, whose lines line up a slow moment, each timed in UTC to
+# the millisecond like Playwright's traces. The backend (through scripts/ci_backend_watch.py) writes each request with
+# how long it took, a line when its event loop ran more than 250 ms late (while held, with every thread's innermost
+# frames) and when a database pool connection took more than 250 ms to come. The database logs statements of 500 ms
+# or more (without their values), lock waits, its autovacuum work of 250 ms or more and checkpoints.
+#
 # Differences from GitHub Actions:
 # - Every database is a new container on a loopback port, kept in memory. DATABASE_URL, FRIDGE_DATA_ROOT
 #   and the e2e URLs point at this run's database, clone and servers, and the run refuses ports that are
 #   already in use, so nothing reaches a database or server holding real data.
-# - The jobs run one after another, and the Python jobs share uv environments synced from uv.lock.
+# - The jobs run one after another, except that frontend, the build and quality run beside the backend suite's
+#   shards (they need no database). The Python jobs share uv environments synced from uv.lock.
 # - e2e serves a production build with `next start` instead of Playwright starting `next dev`, keeping idle
 #   connections for 10 minutes (Node closes them after 6 s). A Playwright request context lives for one test and
 #   reuses a kept-alive connection with no time limit of its own; a request sent just as the server closed it
@@ -41,7 +49,7 @@
 #
 # The steps follow ci.yml. When ci.yml changes, update them to match and set CI_YML_SHA256 to its
 # `sha256sum`; a run stops while the two disagree.
-CI_YML_SHA256=f957cdbb07b1512561cf0f4e6e40c5ac7e9cac2cd760ac672d0886a37c38a3bb
+CI_YML_SHA256=b1f61e5f0703a459a71eb70d900ecaf970cd3b740584ddcceac29ff41b30c988
 set -u
 
 JOBS=${2:-lint,example-tests,backend-tests,db-recovery,frontend,quality,e2e}
@@ -132,7 +140,7 @@ export FRIDGE_DB_CONTAINER=$DB FRIDGE_DB_USER=freedomridge FRIDGE_DATA_ROOT=$W/d
 export DATABASE_URL=postgres://freedomridge:password@127.0.0.1:$DBPORT/freedomridge
 IMAGE=freedomridge-ci-db:$(sha256sum Dockerfile.db | cut -c1-12)
 
-BACKEND= FRONTEND=
+BACKEND= FRONTEND= SIDE= E2E_DB_LOG=
 stop_group() { # stop_group <process group leader>
   [ -n "$1" ] || return 0
   kill -TERM -- "-$1" 2> /dev/null
@@ -140,20 +148,27 @@ stop_group() { # stop_group <process group leader>
   kill -KILL -- "-$1" 2> /dev/null
 }
 cleanup() {
+  # A stop often comes twice: `timeout` signals the script and then its whole process group. The second must not
+  # end this function, or the commands it waits for, before the containers are removed.
+  trap '' INT TERM HUP
+  stop_group "$SIDE"
   stop_group "$BACKEND"
   stop_group "$FRONTEND"
+  # The e2e database's own log, kept before its container goes.
+  [ -z "$E2E_DB_LOG" ] || docker logs "$DB" > "$E2E_DB_LOG" 2>&1
   # shellcheck disable=SC2086  # the names are split on purpose
   docker rm -fv "$DB" $SHARD_DBS > /dev/null 2>&1
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
-start_db() { # start_db [container] [port]: a fresh database from schema.sql, as each ci.yml job starts one
+start_db() { # start_db [container] [port] [server option ...]: a fresh database from schema.sql, as each ci.yml job starts one
   local name=${1:-$DB} port=${2:-$DBPORT}
+  shift $(($# < 2 ? $# : 2))
   docker rm -fv "$name" > /dev/null 2>&1
   docker run -d --name "$name" --tmpfs /var/lib/postgresql/data:rw,size=12g \
     -e POSTGRES_USER=freedomridge -e POSTGRES_PASSWORD=password -e POSTGRES_DB=freedomridge \
-    -p "127.0.0.1:$port:5432" "$IMAGE" > /dev/null &&
+    -p "127.0.0.1:$port:5432" "$IMAGE" "$@" > /dev/null &&
     timeout 90 bash -c "until docker exec -e PGPASSWORD=password $name psql -h 127.0.0.1 -U freedomridge -d freedomridge -c 'SELECT 1' >/dev/null 2>&1; do sleep 1; done" &&
     docker exec -i "$name" psql -U freedomridge -d freedomridge -v ON_ERROR_STOP=1 -q < backend/db/schema.sql
 }
@@ -173,12 +188,19 @@ still_running() { # still_running <pid> <port>
   return 1
 }
 start_backend() { # start_backend <log name> <environment bin directory> [VAR=value ...]
-  local name=$1 bin=$2
+  local name=$1 bin=$2 app=(backend.main:app)
   shift 2
+  # The e2e backend is the same app started through scripts/ci_backend_watch.py, which adds the timed lines described
+  # at the top and writes the request lines itself, so uvicorn's own are off.
+  # It keeps an idle connection for a day, longer than it lives in a run. The frontend's proxy (Next's rewrites, through
+  # httpxy's http.Agent: keepAlive, no idle timeout) keeps one until the backend closes it, and uvicorn closes one after
+  # 5 s by default: a request the proxy sent on it just then was reset, and the proxy answered 500 itself ("Failed to
+  # proxy ... ECONNRESET" in next.log). ci.yml's e2e job passes the same.
+  [ "$name" != e2e ] || app=(scripts.ci_backend_watch:create_app --factory --no-access-log --timeout-keep-alive 86400)
   port_free "$APIPORT" || return 1
   env "$@" SESSION_COOKIE_SECURE=false STORAGE_ENCRYPTION_KEY=ci-only-not-a-secret \
     ALLOWED_ORIGINS="http://localhost:$FEPORT,http://127.0.0.1:$FEPORT" \
-    setsid "$bin/python" -m backend.launch -- "$bin/python" -m uvicorn backend.main:app \
+    setsid "$bin/python" -m backend.launch -- "$bin/python" -m uvicorn "${app[@]}" \
     --host 127.0.0.1 --port "$APIPORT" > "$L/$name-backend.log" 2>&1 &
   BACKEND=$!
   timeout 60 bash -c "until curl -sf http://127.0.0.1:$APIPORT/api/datasets >/dev/null; do sleep 1; done" &&
@@ -225,6 +247,61 @@ if want example-tests; then
       "$CPU/python" -m pytest -p no:cacheprovider examples backend/tests/test_encoders.py backend/tests/test_patch_vectors.py -q) \
     > "$L/example-tests.log" 2>&1
   result example-tests $? "$(tail -1 "$L/example-tests.log")"
+fi
+
+# The steps that need no database and change no file another job reads: frontend, the build that e2e serves, and
+# quality. With the whole backend suite in the run they go beside its shards; otherwise in their place after
+# db-recovery, as in ci.yml's list.
+side_jobs() {
+  if want frontend; then
+    npm_ci
+    (cd frontend && npm audit --omit=dev --audit-level=high) > "$L/npm-audit.log" 2>&1
+    result "frontend npm audit" $?
+    (cd frontend && npx tsc --noEmit) > "$L/tsc.log" 2>&1
+    result "frontend tsc" $?
+    (cd frontend && node --test tests/*.test.cjs) > "$L/frontend-unit.log" 2>&1
+    result "frontend unit tests" $?
+    (cd launcher && node --test test/ && mkdir -p "$L/launcher-pack" && npm pack --pack-destination "$L/launcher-pack" \
+      && { out=$(npm publish --dry-run "$L"/launcher-pack/freedomridge-*.tgz 2>&1) \
+           || { echo "$out"; echo "$out" | grep -q 'cannot publish over the previously published versions'; }; }) \
+      > "$L/launcher.log" 2>&1
+    result "launcher tests and package" $?
+  fi
+  if want frontend || want e2e; then
+    npm_ci
+    # The e2e job serves this build, so it proxies the API to this run's backend.
+    (cd frontend && FRIDGE_BACKEND_URL=http://127.0.0.1:$APIPORT npm run build) > "$L/build.log" 2>&1
+    result "frontend build" $?
+  fi
+
+  if want quality; then
+    "$CPU/mypy" backend/ python/ examples/ > "$L/mypy.log" 2>&1
+    result "quality mypy" $? "$(tail -1 "$L/mypy.log")"
+    uv export --frozen --extra cpu --all-groups --no-emit-workspace --no-hashes --format requirements-txt |
+      sed 's/+cpu / /' > "$L/requirements-audit.txt"
+    # shellcheck disable=SC2046 # one word per argument
+    "$CPU/pip-audit" --strict --no-deps --disable-pip -r "$L/requirements-audit.txt" \
+      $(grep -o -- '--ignore-vuln [A-Za-z0-9-]*' .github/workflows/ci.yml) > "$L/pip-audit.log" 2>&1
+    result "quality pip-audit" $? "$(tail -1 "$L/pip-audit.log")"
+    npm_ci
+    (cd frontend && npm run lint) > "$L/eslint.log" 2>&1
+    result "quality eslint" $?
+  fi
+}
+if want backend-tests && [ -z "${BACKEND_TESTS:-}" ] && { want frontend || want quality || want e2e; }; then
+  # Each step writes its line to the summary as it ends; how many failed comes back as the exit status.
+  # Started as a process group of its own (set -m), so a run that is cut short stops the step the lane is in too
+  # (cleanup): killing the subshell alone leaves npm, the build or mypy running, holding the run's locks.
+  # With set -m a background command keeps the terminal as its input, and a step that read it would be stopped
+  # there: the lane reads nothing.
+  set -m
+  (
+    failed=0
+    side_jobs
+    exit "$failed"
+  ) < /dev/null &
+  SIDE=$!
+  set +m
 fi
 
 if want backend-tests && [ -n "${BACKEND_TESTS:-}" ]; then
@@ -334,44 +411,22 @@ if want db-recovery; then
   rm -f backend/db/migrations/9001_ci_canary.sql backend/db/migrations/9002_ci_collision.sql
 fi
 
-if want frontend; then
-  npm_ci
-  (cd frontend && npm audit --omit=dev --audit-level=high) > "$L/npm-audit.log" 2>&1
-  result "frontend npm audit" $?
-  (cd frontend && npx tsc --noEmit) > "$L/tsc.log" 2>&1
-  result "frontend tsc" $?
-  (cd frontend && node --test tests/*.test.cjs) > "$L/frontend-unit.log" 2>&1
-  result "frontend unit tests" $?
-  (cd launcher && node --test test/ && mkdir -p "$L/launcher-pack" && npm pack --pack-destination "$L/launcher-pack" \
-    && { out=$(npm publish --dry-run "$L"/launcher-pack/freedomridge-*.tgz 2>&1) \
-         || { echo "$out"; echo "$out" | grep -q 'cannot publish over the previously published versions'; }; }) \
-    > "$L/launcher.log" 2>&1
-  result "launcher tests and package" $?
-fi
-if want frontend || want e2e; then
-  npm_ci
-  # The e2e job serves this build, so it proxies the API to this run's backend.
-  (cd frontend && FRIDGE_BACKEND_URL=http://127.0.0.1:$APIPORT npm run build) > "$L/build.log" 2>&1
-  result "frontend build" $?
-fi
-
-if want quality; then
-  "$CPU/mypy" backend/ python/ examples/ > "$L/mypy.log" 2>&1
-  result "quality mypy" $? "$(tail -1 "$L/mypy.log")"
-  uv export --frozen --extra cpu --all-groups --no-emit-workspace --no-hashes --format requirements-txt |
-    sed 's/+cpu / /' > "$L/requirements-audit.txt"
-  # shellcheck disable=SC2046 # one word per argument
-  "$CPU/pip-audit" --strict --no-deps --disable-pip -r "$L/requirements-audit.txt" \
-    $(grep -o -- '--ignore-vuln [A-Za-z0-9-]*' .github/workflows/ci.yml) > "$L/pip-audit.log" 2>&1
-  result "quality pip-audit" $? "$(tail -1 "$L/pip-audit.log")"
-  npm_ci
-  (cd frontend && npm run lint) > "$L/eslint.log" 2>&1
-  result "quality eslint" $?
+if [ -n "$SIDE" ]; then
+  wait "$SIDE"
+  failed=$((failed + $?))
+  SIDE=
+else
+  side_jobs
 fi
 
 if want e2e; then
-  start_db > "$L/e2e-db.log" 2>&1
+  # Its log says when (UTC to the millisecond, the backend's clock), with lock waits, statements of 500 ms or more
+  # without their values, its own autovacuum work of 250 ms or more and checkpoints. ci.yml's e2e job passes the same.
+  start_db "$DB" "$DBPORT" -c 'log_line_prefix=%m [%p] %a: ' -c log_timezone=UTC -c log_lock_waits=on \
+    -c log_min_duration_statement=500 -c log_parameter_max_length=0 -c log_parameter_max_length_on_error=0 \
+    -c log_autovacuum_min_duration=250ms -c log_checkpoints=on > "$L/e2e-db.log" 2>&1
   result "e2e database" $?
+  E2E_DB_LOG=$L/e2e-postgres.log
   start_backend e2e "$E2EV" DEMO_MODE=true
   result "e2e backend start" $?
   cd "$W/frontend" || exit 1
@@ -386,7 +441,10 @@ if want e2e; then
   result "e2e frontend start" $?
   # Playwright finds the server on E2E_BASE_URL and reuses it instead of starting `next dev`. This run's database is
   # thrown away, so the region specs may load their boundary fixture into it (ci.yml sets the same).
-  export E2E_BASE_URL=http://localhost:$FEPORT E2E_API_URL=http://localhost:$APIPORT/api FRIDGE_E2E_LOAD_REGIONS=1
+  # FRIDGE_E2E_PRODUCTION_BUILD says the server is a production build (`next start`, not `next dev`): the specs that
+  # time the page or count its requests exactly run only then.
+  export E2E_BASE_URL=http://localhost:$FEPORT E2E_API_URL=http://localhost:$APIPORT/api FRIDGE_E2E_LOAD_REGIONS=1 \
+    FRIDGE_E2E_PRODUCTION_BUILD=1
   # Two commands, the ordinary specs then the fits (playwright.config.ts), so the fits run even when an ordinary spec
   # failed: in one command Playwright skips a project whose dependency failed. With E2E_SPECS, only the specs named
   # (a fits spec named as a plain file would first run the whole default project, its dependency).
@@ -413,7 +471,7 @@ if want e2e; then
   if [ -n "$run_fits" ]; then
     npx playwright test --project=fits --no-deps --output=test-results/fits $fits >> "$L/e2e.log" 2>&1 || status=1
   fi
-  unset E2E_BASE_URL E2E_API_URL FRIDGE_E2E_LOAD_REGIONS
+  unset E2E_BASE_URL E2E_API_URL FRIDGE_E2E_LOAD_REGIONS FRIDGE_E2E_PRODUCTION_BUILD
   # A failed test's trace (its network requests too) and page snapshot, kept with the logs, so they outlive
   # the clone; ci.yml uploads the same folder.
   if [ "$status" != 0 ] && [ -d test-results ]; then cp -r test-results "$L/e2e-test-results"; fi

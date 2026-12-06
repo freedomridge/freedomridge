@@ -474,6 +474,13 @@ class FakeS3:
         if self.events is not None:
             self.events.append('upload')
 
+    def head_object(self, *, Bucket, Key):
+        from botocore.exceptions import ClientError
+
+        if (Bucket, Key) not in self.objects:
+            raise ClientError({'Error': {'Code': '404', 'Message': 'Not Found'}}, 'HeadObject')
+        return {'ContentLength': len(self.objects[Bucket, Key][0])}
+
 
 @pytest.mark.parametrize('value', ['bucket/prefix', 's3://', 's3:///prefix', 'https://bucket.s3.amazonaws.com/key'])
 def test_media_uri_must_name_a_bucket(value):
@@ -580,6 +587,26 @@ def test_s3_upload_failure_records_nothing(backend, coco, monkeypatch, code):
     with pytest.raises(SystemExit if code == 'ExpiredToken' else ClientError, match='aws sso login|fixture'):
         run_coco(backend, coco)
     assert not backend.rows
+
+
+def test_skip_uploaded_sends_only_what_s3_lacks_or_holds_at_another_size(tmp_path):
+    sent: list[str] = []
+
+    class RecordingS3(FakeS3):
+        def put_object(self, **kwargs):
+            sent.append(kwargs['Key'])
+            super().put_object(**kwargs)
+
+    s3 = RecordingS3()
+    s3.objects['bucket', 'same.jpg'] = (b'same', 'image/jpeg')
+    s3.objects['bucket', 'changed.png'] = (b'old', 'image/png')
+    for name, body in (('same.jpg', b'same'), ('changed.png', b'redrawn'), ('new.jpg', b'new')):
+        (tmp_path / name).write_bytes(body)
+    args = types.SimpleNamespace(data_root=tmp_path, media_uri='s3://bucket', skip_uploaded=True)
+    media = common.Media(args, client=s3)
+    paths = [str(tmp_path / name) for name in ('same.jpg', 'changed.png', 'new.jpg')]
+    media.upload({media.remote(path): path for path in paths})
+    assert sorted(sent) == ['changed.png', 'new.jpg'] and s3.objects['bucket', 'changed.png'][0] == b'redrawn'
 
 
 def test_media_client_created_once_outside_the_upload_threads(tmp_path, monkeypatch):

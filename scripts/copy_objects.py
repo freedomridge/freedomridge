@@ -26,6 +26,7 @@ Usage:
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -50,12 +51,41 @@ async def _dataset_id(conn: asyncpg.Connection, name: str) -> int:
 
 
 async def copy_samples(conn: asyncpg.Connection, src: int, dest: int, batch_size: int = 5000) -> int:
-    """Copy bounded batches, registering only committed destination metadata in the same transaction."""
-    from backend.field_registry import REQUEST_FULL_REFRESH, invalidate_values, lock_field_lifecycle, register_fields
+    """Copy bounded batches, registering only committed destination metadata in the same transaction. A copy is a
+    write like any other (field_registry.judge), judged before it inserts: each batch is read, judged by the
+    destination's types, or for a field it doesn't have yet by the source's (read once, as a request names them in
+    field_types), and only what was judged is inserted. A value that converts is stored converted; one that neither
+    fits nor converts stops the copy with a ValueError naming value_does_not_fit and each field at fault, its batch
+    written not at all. A crop already in the destination isn't copied, so isn't judged."""
+    from backend.api_errors import CodedHTTPException
+    from backend.field_registry import (
+        NAMED_TYPES,
+        REQUEST_FULL_REFRESH,
+        declared_types,
+        invalidate_values,
+        judge,
+        lock_field_lifecycle,
+        refuse,
+        register_fields,
+        typed_by,
+    )
 
     last_id = 0
     written = 0
     source_limit = await conn.fetchval('SELECT COALESCE(max(id), 0) FROM samples WHERE dataset_id = $1', src)
+    source_types = {
+        row['field_name']: row['field_type']
+        for row in await conn.fetch(
+            "SELECT field_name, field_type FROM dataset_fields WHERE dataset_id = $1 AND origin = 'metadata'",
+            src,
+        )
+        if row['field_type'] in NAMED_TYPES
+    }
+    # The crops of a batch whose image is in the destination, and which the destination hasn't yet.
+    crops = """samples crop JOIN samples parent ON parent.id = (crop.metadata ->> 'parent_id')::int"""
+    batch_of = """crop.dataset_id = $1 AND crop.id = ANY($3::int[]) AND parent.dataset_id = $2
+               AND NOT EXISTS (SELECT 1 FROM samples copied
+                               WHERE copied.dataset_id = $2 AND copied.filepath = crop.filepath)"""
     while True:
         source_ids = await conn.fetch(
             'SELECT id FROM samples WHERE dataset_id = $1 AND id > $2 AND id <= $3 ORDER BY id LIMIT $4',
@@ -66,23 +96,48 @@ async def copy_samples(conn: asyncpg.Connection, src: int, dest: int, batch_size
         )
         if not source_ids:
             return written
+        ids = [row['id'] for row in source_ids]
         async with conn.transaction():
             for dataset_id in sorted({src, dest}):
                 await lock_field_lifecycle(conn, dataset_id)
+            batch = await conn.fetch(
+                f'SELECT crop.filepath, crop.metadata FROM {crops} WHERE {batch_of} ORDER BY crop.id',
+                src,
+                dest,
+                ids,
+            )
+            rows = [(row['filepath'], row['metadata'] or {}) for row in batch]
+            names = {name for _, metadata in rows for name in metadata}
+            named = {name: kind for name, kind in source_types.items() if name in names}
+            judged_by = await declared_types(conn, dest, names)
+            try:
+                refuse(judge(typed_by(judged_by, named), rows), 'filepath')
+            except CodedHTTPException as refusal:  # a script's error: its text carries the code and each field
+                raise ValueError(f'{refusal.code}: {refusal.detail} {json.dumps(refusal.body)}') from None
+            # What was judged, converted where it converts, is what is inserted.
             inserted = await conn.fetch(
-                """INSERT INTO samples (dataset_id, filepath, media_type, tags, metadata, location)
-                   SELECT $2, crop.filepath, 'object', crop.tags, crop.metadata, parent.location
-                   FROM samples crop JOIN samples parent ON parent.id = (crop.metadata ->> 'parent_id')::int
-                   WHERE crop.dataset_id = $1 AND crop.id = ANY($3::int[]) AND parent.dataset_id = $2
+                f"""INSERT INTO samples (dataset_id, filepath, media_type, tags, metadata, location)
+                   SELECT $2, crop.filepath, 'object', crop.tags, judged.metadata, parent.location
+                   FROM {crops} JOIN unnest($4::text[], $5::jsonb[]) AS judged(filepath, metadata)
+                     ON judged.filepath = crop.filepath
+                   WHERE {batch_of}
                    ORDER BY crop.id
                    ON CONFLICT ON CONSTRAINT samples_dataset_filepath_unique DO NOTHING
                    RETURNING metadata""",
                 src,
                 dest,
-                [row['id'] for row in source_ids],
+                ids,
+                [filepath for filepath, _ in rows],
+                [metadata for _, metadata in rows],
             )
             metadata = [row['metadata'] or {} for row in inserted]
-            declared = await register_fields(conn, dest, metadata)
+            try:
+                declared = await register_fields(conn, dest, metadata, judged=judged_by, named=named)
+            except CodedHTTPException as refusal:  # field_type_just_set: another write gave a field its type
+                raise ValueError(
+                    f'{refusal.code}: {refusal.detail} Run the script again: the batches before this one stay '
+                    'copied, and it copies the rest.',
+                ) from None
             if inserted:
                 await invalidate_values(conn, dest, set(declared) | {'tags', 'media_type'})
         if inserted:

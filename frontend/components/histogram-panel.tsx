@@ -11,6 +11,8 @@ import { EyeOpenIcon, EyeNoneIcon } from '@radix-ui/react-icons';
 
 interface Props {
     datasetId: number;
+    // false until the dataset's own record has answered: a failure shows as loading (lib/dataset-answer.ts)
+    datasetAnswered?: boolean;
     schema: SchemaField[];
     globalFilters: ComplexFilter;
     activeOverlayFields?: string[];
@@ -109,6 +111,7 @@ export function HistogramPreview({ data }: { data: HistogramResponse }) {
 
 export function HistogramPanel({
     datasetId,
+    datasetAnswered = true,
     schema,
     globalFilters,
     activeOverlayFields = [],
@@ -509,7 +512,7 @@ export function HistogramPanel({
     };
 
     const renderBody = () => {
-        if (error) {
+        if (error && datasetAnswered) {
             return (
                 <div className="text-sm text-red-400 flex items-center gap-2">
                     Failed to load histogram.
@@ -517,7 +520,8 @@ export function HistogramPanel({
                 </div>
             );
         }
-        if (isLoading) {
+        // A failure before the dataset's own record has answered shows as loading (lib/dataset-answer.ts).
+        if (isLoading || error) {
             if (preview?.preview?.status === 'ok' && preview.buckets.length > 0) return <HistogramPreview data={preview} />;
             return <div className="text-sm text-zinc-400">Loading histogram…</div>;
         }

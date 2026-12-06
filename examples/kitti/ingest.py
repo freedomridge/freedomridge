@@ -50,7 +50,6 @@ def build_parser():
     result = parser(__doc__, 'kitti', batch_size=32)
     result.add_argument('--source-root', type=Path, help='Read-only ZIP directory (default: --data-root)')
     result.add_argument('--split', choices=('training', 'testing'), default='training')
-    result.add_argument('--skip-embeddings', action='store_true')
     result.add_argument('--no-lidar', action='store_true', help='Omit LiDAR even if its optional ZIP exists')
     result.add_argument('--fetch-oxts-only', action='store_true', help='Populate GPS cache without API login or import')
     return result

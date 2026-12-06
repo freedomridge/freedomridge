@@ -52,6 +52,7 @@ import { useUser } from '@/contexts/UserContext';
 import { can, refusal } from '@/lib/access-level';
 import { readMediaFieldPick, rememberMediaFieldPick, shownMediaField } from '@/lib/media-field-pick';
 import { useLiveAddress } from '@/lib/runtime-config';
+import { datasetAnswered } from '@/lib/dataset-answer';
 
 import { LoadingScreen, ProtectedRoute } from '@/components/ProtectedRoute';
 import { Header } from '@/components/header';
@@ -161,7 +162,8 @@ async function encodedStages(datasetId: number, link: DatasetLink): Promise<View
         try {
             // One chip per top-level AND part, named as Add Filter names it; a concept part is the Concepts panel's chip.
             const { filters } = await retryDropped(() => parseFilterQuery(datasetId, link.q!, []));
-            const concepts = filters.some(filterHasConcept) ? conceptNames(await listConcepts(datasetId).catch(() => undefined)) : undefined;
+            // Outside retryDropped: asked again after a network error (readAgain, lib/api.ts).
+            const concepts = filters.some(filterHasConcept) ? conceptNames(await listConcepts(datasetId, {}).catch(() => undefined)) : undefined;
             return filters.map(filter => stageOfFilter(filter, concepts));
         } catch (error) {
             if (!(error instanceof FilterQueryProblem)) throw error;
@@ -187,7 +189,8 @@ async function linkQueryParts(datasetId: number, stages: ViewStage[], known: Map
         const readBack = async (at: number[]) => {
             if (!at.every(i => parts[i])) return false;
             try {
-                const { reuse } = await parseFilterQuery(datasetId, joinQueryParts(at.map(i => parts[i]!)), at.map(i => filters[i]));
+                // Asked again after a network error (readAgain, lib/api.ts).
+                const { reuse } = await parseFilterQuery(datasetId, joinQueryParts(at.map(i => parts[i]!)), at.map(i => filters[i]), {});
                 return reuse.length === at.length && reuse.every((index, j) => index === j);
             } catch (error) {
                 if (error instanceof FilterQueryProblem) return false;
@@ -393,7 +396,7 @@ function DatasetPageContent() {
     } = useFilters();
     const { addToast } = useToast();
 
-    const { data: dataset, error: datasetError, isFetchedAfterMount: datasetFetchedOnOpen } = useQuery({
+    const { data: dataset, error: datasetError, status: datasetStatus, isFetchedAfterMount: datasetFetchedOnOpen } = useQuery({
         queryKey: ['dataset', datasetId],
         queryFn: () => getDataset(datasetId!),
         enabled: !!datasetId,
@@ -403,6 +406,8 @@ function DatasetPageContent() {
         staleTime: 0,
         refetchOnWindowFocus: false,
     });
+    // Until the record has answered, a panel shows a failure of its own as loading (lib/dataset-answer.ts).
+    const answered = datasetAnswered(datasetId, datasetStatus);
     // The user's level in this dataset (backend/access.py): what it doesn't allow is disabled and says why.
     const level = dataset?.access_level;
     // Tagging takes tag: `tags`, and on a mirror its own `@local.tags` too.
@@ -694,10 +699,11 @@ function DatasetPageContent() {
         const parentId = sample.media_type === 'object' ? sample.metadata?.parent_id : null;
         if (parentId != null) {
             try {
+                // Asked again after a network error (readAgain, lib/api.ts).
                 const resp = await getSamples(datasetId!, 1, 0, {
                     logic: 'AND',
                     filters: [{ field: 'id', operator: 'in', value: [Number(parentId)] }],
-                });
+                }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, {});
                 if (resp.items?.[0]) {
                     setHighlightCuboidField(typeof sample.metadata?.cuboid_field === 'string' ? sample.metadata.cuboid_field : null);
                     setHighlightCuboidId(typeof sample.metadata?.cuboid_id === 'string' ? sample.metadata.cuboid_id : null);
@@ -747,7 +753,9 @@ function DatasetPageContent() {
         let sample: Sample | undefined;
         try {
             if (Number.isSafeInteger(id)) {
-                const found = await getSamples(datasetId!, 1, 0, { logic: 'AND', filters: [{ field: 'id', operator: 'in', value: [id] }] }, undefined, undefined, true);
+                // Asked again after a network error while this is still the sample being opened (readAgain, lib/api.ts).
+                const found = await getSamples(datasetId!, 1, 0, { logic: 'AND', filters: [{ field: 'id', operator: 'in', value: [id] }] }, undefined, undefined, true,
+                    undefined, undefined, undefined, undefined, { stillWanted: () => seq === sampleSeqRef.current });
                 sample = found.items[0];
             }
         } catch (error) {
@@ -896,6 +904,7 @@ function DatasetPageContent() {
             datasetId!, selectedIds.length, 0,
             { logic: 'AND', filters: [{ field: 'id', operator: 'in', value: [...selectedIds] }] },
             undefined, undefined, true, true, 'metadata',
+            undefined, undefined, {},  // asked again after a network error (readAgain, lib/api.ts)
         );
         const parentIds = [...new Set(
             res.items.map(s => Number(s.metadata?.parent_id)).filter(n => Number.isFinite(n)),
@@ -1318,6 +1327,7 @@ function DatasetPageContent() {
                     <GridPanel
                         datasetId={datasetId!}
                         dataset={dataset}
+                        datasetAnswered={answered}
                         filters={withGrain(stagedFilters, g.grain, g.pivot, hasObjects)}
                         filtersReady={grainKnown || !stagedFilters.filters?.length}
                         grainMode={g.grain}
@@ -1499,6 +1509,7 @@ function DatasetPageContent() {
                         )}
                         <MapPanel
                             datasetId={datasetId!}
+                            datasetAnswered={answered}
                             filters={mapDisplayFilters}
                             regions={mapRegions}
                             regionsRestored={stagesRestored}
@@ -1524,6 +1535,7 @@ function DatasetPageContent() {
                     <div className="h-full w-full overflow-hidden bg-zinc-900">
                         <HistogramPanel
                             datasetId={datasetId!}
+                            datasetAnswered={answered}
                             schema={schema || []}
                             globalFilters={imageGrainFilters}
                             activeOverlayFields={activeOverlayFields}
@@ -1540,6 +1552,7 @@ function DatasetPageContent() {
                     <div className="h-full w-full overflow-hidden bg-zinc-900">
                         <DuplicatesPanel
                             datasetId={datasetId!}
+                            datasetAnswered={answered}
                             level={level}
                             hasObjects={hasObjects}
                             selectedIds={selectedIds}
@@ -1568,6 +1581,7 @@ function DatasetPageContent() {
                     <div className="h-full w-full overflow-hidden bg-zinc-900">
                         <ConceptsPanel
                             datasetId={datasetId!}
+                            datasetAnswered={answered}
                             level={level}
                             onSampleClick={(s) => openSampleView(s, null)}
                         />
@@ -1578,6 +1592,7 @@ function DatasetPageContent() {
                     <div className="h-full w-full overflow-hidden bg-zinc-900">
                         <SparseSamplePanel
                             datasetId={datasetId!}
+                            datasetAnswered={answered}
                             filters={imageGrainFilters}
                             onSelection={(ids) => {
                                 setSelectionSource('Sparse Sample');
@@ -1911,7 +1926,7 @@ function DatasetPageContent() {
                                     ? `${appliedCount} ${hasObjects ? 'images' : 'samples'}`
                                     : isRescoringRefusal(globalCountFailure)
                                         ? 'Waiting for concept scoring…'
-                                        : globalCountError ? 'Count unavailable' : 'Counting…'}
+                                        : globalCountError && answered ? 'Count unavailable' : 'Counting…'}
                             </div>
                         }
                         activeSearchId={lastSearch?.id ?? null}
@@ -2025,7 +2040,9 @@ function DatasetPageContent() {
                                         // The view shows a snapshot of the sample: re-read it so its Properties
                                         // list the new tags (the grid refreshes via notifySamplesMutated).
                                         const id = tagSampleId;
-                                        const resp = await getSamples(datasetId, 1, 0, { field: 'id', operator: 'in', value: [id] });
+                                        // Asked again after a network error (readAgain, lib/api.ts).
+                                        const resp = await getSamples(datasetId, 1, 0, { field: 'id', operator: 'in', value: [id] },
+                                            undefined, undefined, undefined, undefined, undefined, undefined, undefined, {});
                                         const fresh = resp.items?.[0];
                                         if (fresh) setSelectedSample(cur => (cur && cur.id === id ? fresh : cur));
                                     }}

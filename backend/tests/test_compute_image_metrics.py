@@ -3,22 +3,21 @@
 The reference functions below are verbatim copies of the closures that lived inside
 Dataset.compute_metrics before the computation was made public, and of _saturation before it
 stopped converting the image to HSV. The faster code must return identical values, so stored
-metrics don't change. Needs opencv (the "metrics" extra), so the module is skipped where it is
-not installed.
+metrics don't change. The function needs numpy and Pillow only, so these tests run everywhere; the
+references call OpenCV, so the tests that compare with them run only where it is installed (the
+OpenCV numbers of a larger set are stored in test_image_metrics_opencv_values.py, which every run
+holds the function to).
 """
 
 import builtins
 import math
 from collections.abc import Callable
 
+import fridge
+import numpy as np
 import pytest
-
-cv2 = pytest.importorskip("cv2")
-
-import fridge  # noqa: E402
-import numpy as np  # noqa: E402
-from fridge.core.dataset import _exposure_clipping, compute_image_metrics  # noqa: E402
-from PIL import Image, ImageStat  # noqa: E402
+from fridge.core.dataset import _exposure_clipping, compute_image_metrics
+from PIL import Image, ImageStat
 
 KEYS = {
     "brightness",
@@ -42,11 +41,15 @@ def _brightness(img):
 
 
 def _blurriness(gray):
+    import cv2
+
     lap = cv2.Laplacian(np.array(gray), cv2.CV_64F)
     return float(lap.var())
 
 
 def _contrast(img):
+    import cv2
+
     hist, _ = np.histogram(cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR), bins=256, range=(0, 256))
     return float(np.max(np.where(hist > 0)) - np.min(np.where(hist > 0)))
 
@@ -56,6 +59,8 @@ def _entropy(img):
 
 
 def _salt_and_pepper(gray):
+    import cv2
+
     g = np.array(gray)
     salt = g >= 244
     pepper = g <= 10
@@ -170,6 +175,7 @@ def test_exact_key_set_and_float_values(name):
 
 @pytest.mark.parametrize("name", IMAGES)
 def test_values_equal_original_closures(name):
+    pytest.importorskip("cv2")
     img = IMAGES[name]()
     assert compute_image_metrics(img) == reference_metrics(img)
 
@@ -191,6 +197,7 @@ def test_known_values_on_solid_gray_and_checkerboard():
 
 @pytest.mark.parametrize("name", EDGE_IMAGES)
 def test_values_identical_to_the_reference_on_edge_cases(name):
+    pytest.importorskip("cv2")
     img = EDGE_IMAGES[name]()
     assert img.mode == (name.removeprefix("mode_") if name.startswith("mode_") else "RGB")
     _assert_identical(compute_image_metrics(img), reference_metrics(img.convert("RGB")))
@@ -199,8 +206,15 @@ def test_values_identical_to_the_reference_on_edge_cases(name):
 @pytest.mark.parametrize("mode", ["L", "RGBA"])
 def test_non_rgb_input_is_converted_to_rgb(mode):
     source = IMAGES["gradient"]().convert(mode)
-    assert compute_image_metrics(source) == reference_metrics(source.convert("RGB"))
+    assert compute_image_metrics(source) == compute_image_metrics(source.convert("RGB"))
     assert set(compute_image_metrics(source)) == KEYS
+
+
+@pytest.mark.parametrize("mode", ["L", "RGBA"])
+def test_non_rgb_input_gives_the_original_closures_numbers_of_its_rgb(mode):
+    pytest.importorskip("cv2")
+    source = IMAGES["gradient"]().convert(mode)
+    assert compute_image_metrics(source) == reference_metrics(source.convert("RGB"))
 
 
 def test_input_image_is_not_modified():
@@ -209,7 +223,7 @@ def test_input_image_is_not_modified():
     assert img.mode == "RGBA"
 
 
-def test_missing_opencv_raises_install_hint(monkeypatch):
+def test_the_metrics_need_no_opencv(monkeypatch):
     real_import = builtins.__import__
 
     def no_cv2(name, *args, **kwargs):
@@ -218,8 +232,7 @@ def test_missing_opencv_raises_install_hint(monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", no_cv2)
-    with pytest.raises(ImportError, match="opencv-python-headless"):
-        compute_image_metrics(IMAGES["solid_gray"]())
+    assert set(compute_image_metrics(IMAGES["speckled"]())) == KEYS
 
 
 def test_dataset_compute_metrics_writes_the_same_dict_in_batches(monkeypatch):
@@ -230,7 +243,7 @@ def test_dataset_compute_metrics_writes_the_same_dict_in_batches(monkeypatch):
     images = {"a": IMAGES["gradient"](), "b": IMAGES["checkerboard"](), "c": IMAGES["speckled"]()}
     samples = [
         SimpleNamespace(id=1, filepath="a", metadata={}),
-        SimpleNamespace(id=2, filepath="b", metadata={"brightness": 1.0}),  # skipped
+        SimpleNamespace(id=2, filepath="b", metadata={"brightness": 1.0}),  # lacks seven: gets those
         SimpleNamespace(id=3, filepath="c", metadata={}),
     ]
     writes = []
@@ -262,5 +275,6 @@ def test_dataset_compute_metrics_writes_the_same_dict_in_batches(monkeypatch):
 
     ds.compute_metrics(image_loader=images.__getitem__, batch_size=1)
 
-    assert writes == [{1: reference_metrics(images["a"])}, {3: reference_metrics(images["c"])}]
+    lacking = {key: value for key, value in compute_image_metrics(images["b"]).items() if key != "brightness"}
+    assert writes == [{1: compute_image_metrics(images["a"])}, {2: lacking}, {3: compute_image_metrics(images["c"])}]
     assert set(client.described) <= KEYS, client.described  # only the fields the run wrote are described

@@ -12,10 +12,12 @@ def _human(n: float) -> str:
     return f"{n:.1f}PB"
 
 
-def prune(dirs, budget) -> int:
+def prune(dirs, budget, now: float | None = None) -> int:
+    """Remove temporaries an hour old, then the least recently used files until the caches fit `budget`; `now` is the
+    clock's time.time() (a test's own clock), the wall clock's by default."""
     files = []
     total = 0
-    stale_tmp_before = time.time() - 3600
+    stale_tmp_before = (time.time() if now is None else now) - 3600
     for root in dict.fromkeys(os.path.realpath(d) for d in dirs):
         if not os.path.isdir(root):
             continue

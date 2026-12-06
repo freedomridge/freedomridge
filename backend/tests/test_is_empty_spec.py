@@ -199,11 +199,18 @@ async def plant(r: Regions) -> Planted:
     await r.dataset(EMPTY)
     samples = []
     for name, item in ROWS.items():
-        body: dict[str, Any] = {'filepath': f'{name}.jpg', 'metadata': dict(item.values), 'tags': list(item.tags)}
+        # e2's list in the text field `note` is put in by SQL below: a write that mixes a list with texts in one field
+        # is refused now; a text field holding one is what an older release's write left.
+        values = {key: value for key, value in item.values.items() if (name, key) != ('e2', 'note')}
+        body: dict[str, Any] = {'filepath': f'{name}.jpg', 'metadata': values, 'tags': list(item.tags)}
         if item.location is not None:
             body['location'] = {'type': 'Point', 'coordinates': list(item.location)}
         samples.append(body)
     await datasets.add_samples(EMPTY, {'samples': samples}, user=ADMIN_USER)
+    await r.database.execute(
+        "UPDATE samples SET metadata = metadata || '{\"note\": []}' WHERE dataset_id = $1 AND filepath = 'e2.jpg'",
+        EMPTY,
+    )
     stored = await r.database.fetch('SELECT id, filepath, metadata, tags FROM samples WHERE dataset_id = $1', EMPTY)
     ids = {item['filepath'][: -len('.jpg')]: item['id'] for item in stored}
     assert set(ids) == EVERY, sorted(ids)

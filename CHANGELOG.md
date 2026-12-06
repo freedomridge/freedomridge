@@ -4,6 +4,190 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## 3.1.0 (2026-12-06)
+
+Writes are held to each field's type: a value that doesn't fit its field is refused (422) instead of stored, and the
+upgrade makes the values already stored fit. A field can hold a list of instance masks, each with its label, drawn in
+the sample view and in the grid. Image metrics can be computed on the server, as a job started from Dataset Settings or
+the SDK. The web app asks a read again after a network error; a mirror's images count as media at its primary; the
+server's media cache no longer keeps a damaged copy of a picture; a dataset you may not open shows only its message.
+Two migrations, `0046` (with the app stopped) and `0047`, and a compose change for the job runner (Upgrade notes).
+
+### Upgrade notes
+
+- **Stored values are made to fit their types** by migration `0046_stored_values_fit.sql`, applied with
+  `scripts/apply_migrations.sh` with the app stopped (step 4 of [Upgrading](docs/UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)).
+  A value that converts is converted where it lies; a field whose values another type takes as they are takes that
+  type (a promoted one loses its index, and its display type and overlay are forgotten); a field no one type takes (a
+  list among texts) is left as it is and named. The runner prints a line a field. It reads every sample, and rewrites
+  only the rows that hold a value to convert; a read-only query in the upgrade notes lists beforehand what it will do,
+  and another finds a field's stray values. Followers fetch a primary's repair at their next sync.
+- **A third job lane** (`background`, for the image metrics job) by migration `0047_background_lane.sql`, which only
+  widens the two lane checks; apply it with `scripts/apply_migrations.sh` as usual.
+- **The job runner reads sample files now**: in `docker-compose.prod.yml` it gets the backend's storage settings
+  (`STORAGE_TYPE`, `S3_BUCKET`, `S3_REGION`, one list for both services) and a quarter of the page's CPU weight: every
+  service now says its CPU shares, 1024, and the job runner `JOB_RUNNER_CPU_SHARES` (default 170), in
+  `docker-compose.try.yml` (what `npx freedomridge` runs) too. A deployment of its
+  own that starts the job runner gives it the same storage settings as the backend, or every `s3://` sample of a
+  dataset served by them counts as not readable. A deployment that computes metrics should set
+  `JOB_RUNNER_MEMORY_LIMIT`: without it an image between the memory free and the most the runner can have waits two
+  minutes before it is counted short of memory ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#cpu-and-memory)).
+- **A primary's proxy configuration is rendered and loaded again** for a mirror's images to get the media limits
+  (below): after the upgrade, `docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate nginx` on the
+  primary ([Upgrading](docs/UPGRADING.md#primaries-and-followers)). The primary's release brings it; a follower that
+  upgrades alone gains nothing from it. A primary behind a proxy of its own gives that path
+  (`/api/follower/datasets/{id}/samples/{sid}/media`) its media limits there.
+- A rename's or a clone's job judges what each of its units copies by the target's type, so a job asked for before
+  this release whose source the upgrade gave another type fails at its next unit (that unit writes nothing; discard
+  the job).
+
+### Added
+
+- **New: a request that adds samples may name the types of its fields** (`field_types`; the SDK's
+  `add_samples(..., field_types=...)`, [SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). A field with no type
+  yet takes the one named, whatever the batch holds, so an importer's fields are typed alike in every batch, and
+  naming `number` stores a CSV column's `"4"` as 4. `add_samples_from` and
+  `python -m fridge.sync_between_instances` name the source's types with each batch, so a copy's fields have the
+  source's types in whatever order its samples are written. The iNaturalist and OSV-5M demo importers name theirs
+  with each batch, in place of retyping their fields after the import.
+- **New: one field holds a list of instance masks, each with its label**
+  ([SDK.md](docs/SDK.md#lists-of-instance-masks)), as a box field holds boxes: `[{"maskPath", "label", "id", ...}]`,
+  written with the SDK's new `InstanceMask` and `InstanceMasks`, in place of a field per mask. The field is one row
+  under Overlays with one eye, and `<field>.label` is a field of the sidebar, the filters and the query language. The
+  sample view draws every mask in its label's colour (a box's colour for that label), in one canvas of the image's
+  size, the smaller of two masks that overlap on top, and lists the masks in the properties panel, each with a dot
+  that hides it and a mark when it cannot be drawn. Masks may each be a file of their own, or packed several to an
+  8-bit gray picture, each with its `pixel_value`; the docs give a recipe for packing.
+- **New: the grid draws these masks** in its cells, the picture the sample view shows at the cell's size, once each
+  cell's image has loaded. A page asks for at most 16 mask files at once, the cells on the screen first, each file
+  once a cell; the files are decoded and painted in background workers, so loading masks makes no long pause.
+  Scrolling with masks on is heavier than with them off (each cell's masks are a canvas the browser composes): on a
+  large screen full of cells a scroll step can take up to about a tenth of a second. A cell with a
+  mask it does not draw (its file could not be loaded, its element cannot be drawn, or it is packed where the browser
+  cannot read packed pictures exactly) shows one small mark, whose hover text counts them by kind. A sample opened
+  over a grid still loading goes first: the grid waits until the sample's masks are drawn. A version's grid, the
+  version page's own included, draws the version's lists.
+- `InstanceMask` refuses (`ValueError`) an `id` that is neither text nor a whole number and a `pixel_value` that is
+  no whole number from 1 to 255: masks the app would mark as ones it cannot draw.
+- **New: a box with a mask.** `Detection(..., mask_path=...)` writes a box that names its mask's picture; the box
+  field stays a box field in everything, and the sample view draws each box's mask in its colour, under the boxes.
+- **New: `element` in the media route.** `GET /api/samples/{id}/media?field=<field>.maskPath&element=<id>` answers
+  the file of the mask of that list whose `id` is `<id>`. A mirror passes it to its primary, so a mirror shows these
+  masks only when its primary runs this release ([FOLLOWERS.md](docs/FOLLOWERS.md)).
+- **New: image metrics as a job on the server** ([DATASET_MANAGEMENT.md](docs/DATASET_MANAGEMENT.md#image-metrics),
+  [SDK.md](docs/SDK.md#image-metrics-here-or-on-the-server)). Dataset Settings > Image metrics (a new tab), `POST
+  /datasets/{id}/image-metrics` or the SDK's `compute_metrics(on_server=True)` start a run that computes the eight
+  numbers (brightness, blurriness, contrast, entropy, salt_and_pepper, saturation, pct_underexposed, pct_overexposed)
+  for the dataset's images and objects, each from its own file, read as the app shows it with the dataset's storage
+  configuration: no Python and no direct file access are needed. Progress and Cancel are in the Jobs indicator; the
+  sidebar shows the new fields with their ranges when it ends. By default a run fills in what is missing and never
+  overwrites a number that is there; "compute again for all" overwrites. Videos and audio files are never read; a file
+  that is no image, missing, refused, too large for the server or out of the server's reach is left alone and counted
+  (an image whose computing takes its process down or outlasts a step, or whose read does, is computed again alone, and
+  counted if it fails there: it never fails the run; an object whose bytes alone are more than the server's memory
+  can hold is not read at all), and the run's result names the first twenty of each. An image that needs more memory
+  than is free while the server is busy waits for it, two minutes an image (not counting while a map fit runs on the
+  server; the tab says it is waiting for memory), and is then counted as short of memory, for a later run; one whose
+  header shows it is larger than the image reader takes is counted at once, never waited for. One run a dataset at a
+  time, which
+  any user with edit level may cancel; while it is unfinished, a rename or a clear of one of the eight fields, or a
+  rename or clone onto one, is refused (409). It runs in a new job lane, `background`, so no other job of the dataset
+  waits for it, and computes at the lowest CPU priority within a memory budget. A mirror refuses it: run it on the
+  primary, and the numbers arrive with the next sync (every number written is a change the mirrors sync).
+
+### Changed
+
+- **A change in what a write accepts: a value must fit its field's type**
+  ([SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). A field keeps the type its first write gave it. A value of
+  another kind is converted where nothing is lost (into a number field, a text written as a plain decimal number:
+  `"4.50"` is stored as 4.5; into a yes/no field, `"true"` and `"false"`) and refused where something would be. A
+  refused request writes nothing and answers 422 `value_does_not_fit`, naming each field at fault with its type, how
+  many values and one sample; the SDK raises `fridge.FieldTypeError`, a `requests.HTTPError` with `.fields`.
+  **Writes that passed before are refused now.** The commonest, from CSV files: `""` sent to a datetime field was
+  stored, and is refused. Retrying won't pass: change the field's type, or clear the field, or fix the data. An
+  importer that sends batches has written the batches before the refused one. Before, such a value was stored, a
+  statistics refresh listed it, and from then on every add of the field failed with `invalid input syntax for type
+  json`; a number field's listed values now hold numbers only. Also: a value sent back as the sample stores it is
+  not judged, so a sample can still be saved; a bulk set job is judged when it is asked for, and its request gives a
+  new field its type; of two writes that first give a field a type at once, one gets a 409 that the SDK retries; a
+  rename or a clone with `overwrite` is refused (422 `overwrite_does_not_fit`) when a value the target keeps doesn't
+  fit the type it takes; a type change by hand is refused while a bulk job on the dataset is unfinished; a quality
+  score is refused into a field that exists and isn't a number field; a bulk job's units judge what they write, and
+  one that meets a field given another type meanwhile fails the job, which can only be discarded.
+- **A type change by hand converts what converts, or is refused**
+  ([SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). `set_field_type` and Dataset Settings > Fields now keep the
+  rule for what is stored: a value that converts to the new type is converted (texts like `"4"` to numbers), and a
+  value that neither fits nor converts refuses the change (422 `type_change_refused`, with the count and one sample),
+  nothing changed. Before, it changed the record and rewrote nothing, so a text field declared a number kept its
+  texts, a way into the fault above. To `unknown` it is refused while the field holds a value (clear it instead). A
+  change with values to convert on a dataset of more than 1,000 samples runs as a job that converts first and changes
+  the type last; until it
+  ends the field takes no other write (a 409 the SDK waits on), and writes of other fields go on. The settings page
+  shows the refusal's reason, and while such a job runs, that it does.
+- **A version restore ends with every stored value fitting its type**, as the upgrade leaves a database (Upgrade notes): its
+  answer adds `repaired` and `left`. A restore that would change an indexed field's type, or bring back a value its
+  index refuses, answers 409 `restore_needs_index_removed` before anything changes.
+- **Changed: with any overlay on, a grid cell's image still loads lazily and is asked for again when a load fails**,
+  as with none on. With an overlay on it loaded at once, on screen or not, and one failed load left it blank.
+- A single mask (`{"maskPath": ...}` in a field) is read, listed, coloured and drawn as before. A list of
+  `{"maskPath", "label"}` stored before this release, which was read as classifications (text badges), is now drawn as
+  masks; the dataset's fields read it as a masks list after its first write or a full statistics refresh.
+- **The SDK computes image metrics with numpy and Pillow only.** `fridge.compute_image_metrics` gives the same numbers
+  as before, bit for bit, without OpenCV; the `metrics` extra installs nothing more (it stays a valid name).
+- **`compute_metrics()` on the caller's machine follows the server's rule**: it skips a sample none of whose eight
+  keys is missing (before: any sample with `brightness`), writes only the keys a sample lacks (before: all eight, over
+  a typed `brightness`), and refuses with `fridge.FieldTypeError` before reading an image when one of the eight fields
+  exists with another type (before: it wrote numbers into a text field).
+- **Every read the web app makes is asked again after a network error.** Most of the app already asked a lost read
+  again 3 times over 7 seconds; the rest failed at once and stayed failed until a reload. Now the grid's pages, the
+  map's fits (to the selected samples, to a region, to a drawn polygon, Zoom to Data), the embeddings map's lookups,
+  the searches, a concept's step buttons, Find Duplicates, Sparse Sample, the export, the tag dialog's counts, the
+  count before a version is reverted, the Saved Views list and the stage editor's query text are asked again as the
+  rest of the app is: after no answer, a body cut short, a 5xx or a 429, up to 3 more times after 1, 2 and 4 seconds;
+  any other 4xx is an answer. A read no longer wanted (the grid's view changed, a fit's polygon deleted) is not asked
+  again, and a late answer for it is dropped: a polygon deleted while its extent was asked for never moves the map.
+  Nothing of a failure a later try mends is shown or written to the console. A long action (promoting a field, a
+  concept, a field's type) follows its job through lost polls, 5xx and 429 answers until the job ends; only the job's
+  end or another 4xx fails it, so a server restarting while its job runs no longer fails the action. The sample view's picture
+  and the duplicate and concept thumbnails are asked for again as a grid tile is (3 more times after 0.8, 2 and 5
+  seconds), and the thumbnails then show the grid's "Unavailable" tile instead of a broken picture; the heatmap, the
+  single mask and the class probabilities take the same tries. A request that writes is never asked again. This gets
+  through a few seconds without the server, not a release (about half a minute): through a release the app shows
+  errors as before and a reload mends it.
+
+### Fixed
+
+- **A mirror's images count as media at its primary** ([FOLLOWERS.md](docs/FOLLOWERS.md#reaching-the-primary)). A
+  mirror asks its primary for an image it can't read itself, and the primary's proxy counted those requests under the
+  general API limit (50 a second, 150 at once, the rest refused at once). A dense grid on a mirror asks for hundreds of
+  thumbnails within seconds: the primary refused about two thirds of them, tiles stayed blank for seconds or ended
+  "Unavailable", and the mirror's own sync was refused meanwhile. The proxy now gives those requests the
+  primary's own media limits (`ops/nginx/media.conf`: 200 a second, up to 3,000 waiting their turn, 512 connections),
+  and every other request a follower makes keeps the general limit. All of one mirror's viewers, and any other client
+  at its address, share one budget at the primary. A mirror sends at most 100 image requests at once a backend worker,
+  so with up to 5 workers it stays under the 512 connections.
+- **A mirror passes a busy primary's refusal on as a refusal.** When the primary answers an image request with 429 or
+  503, the mirror answers with the same status, `Cache-Control: no-store` and a `Retry-After`: the primary's when it
+  is a whole number of seconds from 1 to 300, otherwise 10. Before, it answered 502. It keeps nothing of the refusal,
+  as before. The SDK waits out a 429 and asks again by itself, but not a 503.
+- **A picture or a mask could be kept empty or cut short in the server's media cache**
+  ([Upgrading](docs/UPGRADING.md#the-media-caches-damaged-files-310)). When a browser left while the server was
+  sending it an image from S3 (a page closed or scrolled on, a network change), the copy the server keeps of it could
+  be saved empty (a mask, a small picture: up to 128 KiB) or cut off at a whole number of MiB (a larger picture), and
+  was served that way from then on until the cache dropped the file: a broken picture ("The source image could not
+  be decoded"), or failing thumbnails. A mirror could keep such a file from its primary. The copy is now ended by the
+  answer itself however the answer ends, and kept only when its size on disk is the object's length. An empty file
+  found in a cache is read again from storage, and a copy whose size is a whole number of MiB is checked against
+  storage's length before it is used: files already damaged heal on their first read. A stop or a restart no longer
+  leaves temporary files behind in the cache, and a browser leaving early no longer makes a later request for another
+  image fail with 502.
+- **A dataset you may not open, or one that doesn't exist, shows only its one message.** Its panels are refused too,
+  and a refusal that came back before the dataset's own showed for a moment: the grid's panel with "Access denied for
+  this dataset", a line about a job and a Retry button that could not help, the histogram's and the map's Retry, the
+  duplicates' failure, "Count unavailable" in the top bar. A panel now shows a failure of its own only once the
+  dataset itself has answered; until then it shows that it is loading. On a dataset you can open, a panel's failure
+  shows as before. The panels ask for what they need as they did, at once.
+
 ## 3.0.0 (2026-11-27)
 
 A major version: the server and the SDK must both be 3.x, and the upgrade starts from 2.14.0. Filters now read one

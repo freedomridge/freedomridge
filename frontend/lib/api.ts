@@ -73,7 +73,7 @@ export interface DatasetMirror {
 export interface ActiveDatasetJob {
     id: string;
     kind: string;
-    lane: 'user' | 'maintenance';
+    lane: 'user' | 'maintenance' | 'background';
     placement: 'server' | 'compute';
     state: 'running' | 'queued';
     started_by: string;
@@ -108,7 +108,7 @@ export interface JobRecord {
     id: string;
     kind: string;
     dataset_id: number | null;
-    lane: 'user' | 'maintenance';
+    lane: 'user' | 'maintenance' | 'background';
     placement: 'server' | 'compute';
     state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
     progress: { done: number; total: number | null; message: string | null };
@@ -548,7 +548,7 @@ export interface SchemaField {
     stats_pending?: boolean;
     name: string;
     // 'derived': an embedding / hash / location (derivedFieldNames), presence-only in the stage editor.
-    type: 'unknown' | 'list' | 'object' | 'string' | 'number' | 'boolean' | 'enum' | 'array' | 'datetime' | 'filepath' | 'heatmap' | 'class_probabilities' | 'segmentation' | 'keypoints' | 'cuboids' | 'classification' | 'detections' | 'polygons' | 'derived';
+    type: 'unknown' | 'list' | 'object' | 'string' | 'number' | 'boolean' | 'enum' | 'array' | 'datetime' | 'filepath' | 'heatmap' | 'class_probabilities' | 'segmentation' | 'masks' | 'keypoints' | 'cuboids' | 'classification' | 'detections' | 'polygons' | 'derived';
     min?: number | string;
     max?: number | string;
     values?: string[];
@@ -618,6 +618,296 @@ export interface HistogramPreviewInfo {
 
 const API_BASE = '/api';
 
+// --- Asking reads again (contract g18) ---------------------------------------------
+// Every read the page makes is asked again after a network error. The query library asks its own queries again
+// (app/providers.tsx); readAgain asks the reads made outside it, by the library's own test and waits, written once
+// here and shared by both. A read the library, RetryImg, retryDropped, the session check or a timer already asks
+// again never goes through it: two mechanisms would stack (a read failing every time asked 16 times).
+
+/** How many more times a read is asked after its first failure. */
+export const MORE_TRIES = 3;
+
+/** Whether a read that has failed `failureCount` times before this failure (0 at the first) is asked again, by its
+ * answer's status: undefined for no answer (a network error, or a body that failed in mid-read). A 5xx and a 429 are
+ * asked again (a restart looks like a 502, 503 or 504 to the page); any other 4xx is an answer. The query library's
+ * test, and this helper's. */
+export function asksAgain(failureCount: number, status: number | undefined): boolean {
+    if (status === 429) return failureCount < MORE_TRIES;
+    if (status !== undefined && status >= 400 && status < 500) return false;
+    return failureCount < MORE_TRIES;
+}
+
+/** The wait before asking again after failure number `failureCount` (from 0): 1, 2 and 4 seconds (never over 10). */
+export function askAgainDelay(failureCount: number): number {
+    return Math.min(1000 * 2 ** failureCount, 10_000);
+}
+
+/** No answer: `fetch` rejected, or the body failed in mid-read. The browser gives both as a TypeError; a request the
+ * page gave up itself is an AbortError, never asked again. */
+export function isNetworkError(error: unknown): boolean {
+    return error instanceof TypeError;
+}
+
+/** Whether an answer is a failure the library would ask again (a 5xx or a 429), not an answer to hand over. */
+function failedAnswer(status: number): boolean {
+    return status >= 500 || status === 429;
+}
+
+/** A job poll that is no news (rule 4): no answer, a 5xx, or a 429 (a poll refused for its pace says nothing about
+ * the job). The poll goes on at its own pace; any other 4xx is an answer. */
+export function pollIsNoNews(error: unknown): boolean {
+    const status = (error as { status?: unknown } | null | undefined)?.status;
+    return isNetworkError(error) || (typeof status === 'number' && (status >= 500 || status === 429));
+}
+
+interface Read {
+    /** The route, as the server names it. */
+    route: string;
+    /** Its handler on the server, by file and function. */
+    handler: string;
+    /** Why a second identical request changes nothing more than the first did and uses up nothing limited (rule 2):
+     * what the server's handler does, read with its callees. */
+    why: string;
+    /** Where the page asks it outside the query library. */
+    where: string;
+}
+
+/**
+ * The reads that go through the helper (rule 2's list, rule 3): each one a read by the bar, made outside the query
+ * library and asked again by nothing else. A call names its entry as its first argument, so a read is added here,
+ * with its reason, before it can be asked again. tests/read-again.test.cjs holds the list against the code.
+ */
+export const READS = {
+    'samples-query': {
+        route: 'POST /api/datasets/{id}/samples/query',
+        handler: 'backend/routers/datasets.py list_samples_post',
+        why: 'count and page SELECTs only: a selection token is read, never extended or used up; a concept filter starts no scoring',
+        where: "the grid's page reads, its range select and next page; the export's loop; opening an object's image, a linked sample and a selection's images; the sample read again after tagging",
+    },
+    'map-points': {
+        route: 'POST /api/datasets/{id}/map_points',
+        handler: 'backend/routers/datasets.py get_dataset_map_points_post',
+        why: 'SELECTs only (a SET LOCAL of the plan cache mode changes nothing kept)',
+        where: "the map's fit to the selected samples",
+    },
+    'map-extent': {
+        route: 'POST /api/datasets/{id}/map_extent',
+        handler: 'backend/routers/datasets.py get_dataset_map_extent',
+        why: 'one aggregate SELECT of the matching samples\' longitudes and latitudes',
+        where: "the map's Zoom to Data, and its fits to an applied region and to a drawn polygon",
+    },
+    'embeddings-lookup': {
+        route: 'POST /api/datasets/{id}/embeddings/lookup',
+        handler: 'backend/routers/embeddings.py lookup_coordinates',
+        why: 'one SELECT of the stored map coordinates of the samples named',
+        where: "the embeddings map's points for selected samples it has not drawn",
+    },
+    'embeddings-lookup-patches': {
+        route: 'POST /api/datasets/{id}/embeddings/lookup-patches',
+        handler: 'backend/routers/embeddings.py lookup_patch_coordinates',
+        why: 'one SELECT of the stored map coordinates of the patches named',
+        where: "the embeddings map's points for selected patches it has not drawn",
+    },
+    'embeddings-select-region': {
+        route: 'POST /api/datasets/{id}/embeddings/select-region',
+        handler: 'backend/routers/embeddings.py select_region',
+        why: 'a box SELECT and a polygon test in memory; it makes no selection token (its answer\'s token is always null)',
+        where: "a lasso on a patch field's embeddings map",
+    },
+    search: {
+        route: 'POST /api/search',
+        handler: 'backend/routers/search.py vector_search',
+        why: "a nearest-neighbour SELECT; a text is encoded by a model the server keeps (loaded once, the same each time)",
+        where: 'Find Similar from a sample or a selection, and the text search',
+    },
+    'search-by-image': {
+        route: 'POST /api/search/by-image',
+        handler: 'backend/routers/search.py search_by_image',
+        why: 'the image encoded, then the same nearest-neighbour SELECT; an image address is read by the server, never written',
+        where: 'the search by an uploaded image or an image address',
+    },
+    'concept-step': {
+        route: 'GET /api/datasets/{id}/concepts/{concept_id}/step',
+        handler: 'backend/routers/concepts.py concept_step',
+        why: 'a SELECT with an OFFSET',
+        where: "a concept card's step buttons",
+    },
+    'sample-duplicates': {
+        route: 'POST /api/datasets/{id}/hashes/sample-duplicates',
+        handler: 'backend/routers/hashes.py sample_duplicates',
+        why: 'one SELECT of the stored hashes equal to the sample\'s',
+        where: "Find Duplicates of the selected sample",
+    },
+    'sparse-sample': {
+        route: 'POST /api/datasets/{id}/sparse-sample',
+        handler: 'backend/routers/sampling.py sparse_sample_route',
+        why: 'one candidate SELECT and sampling in memory; its slot is held only while it runs, never used up',
+        where: 'the Sparse Sample panel',
+    },
+    'tag-counts': {
+        route: 'POST /api/datasets/{id}/samples/tag-counts',
+        handler: 'backend/routers/datasets.py get_tag_counts',
+        why: 'counts in a read-only transaction; the tag values it registers on sight are inserted only when missing, so a second request inserts nothing',
+        where: 'the tag dialog, as it opens',
+    },
+    'version-current-diff': {
+        route: 'GET /api/datasets/{id}/versions/current-diff/{version_id}',
+        handler: 'backend/routers/versions.py diff_current',
+        why: 'count SELECTs on the live tables; nothing materialised or kept',
+        where: 'the count asked before a version is reverted',
+    },
+    dataset: {
+        route: 'GET /api/datasets/{id}',
+        handler: 'backend/routers/datasets.py get_dataset',
+        why: 'an access check and SELECTs of the dataset, its default view and its map layouts',
+        where: "the default view's name asked before a version is reverted",
+    },
+    versions: {
+        route: 'GET /api/datasets/{id}/versions',
+        handler: 'backend/routers/versions.py list_versions',
+        why: 'one SELECT of the dataset\'s versions',
+        where: "the home page's latest version of each dataset",
+    },
+    'filter-query-parse': {
+        route: 'POST /api/datasets/{id}/filter_query/parse',
+        handler: 'backend/routers/filter_query.py parse_filter_query',
+        why: "SELECTs of the dataset's fields, concepts and regions; the parser itself is pure",
+        where: "the stage editor's query text, and the check that a link's query text reads back as its filters",
+    },
+    'filter-query-format': {
+        route: 'POST /api/datasets/{id}/filter_query/format',
+        handler: 'backend/routers/filter_query.py format_filter_query',
+        why: 'a SELECT of the dataset\'s concepts; the writer itself is pure',
+        where: "the stage editor's Query tab, and the address's query text",
+    },
+    'dataset-views': {
+        route: 'GET /api/datasets/{id}/views',
+        handler: 'backend/routers/views.py list_dataset_views',
+        why: 'one SELECT of the views the user may see',
+        where: 'the Saved Views list, as it opens',
+    },
+    view: {
+        route: 'GET /api/views/{slug}',
+        handler: 'backend/routers/views.py get_view',
+        why: 'a SELECT by slug and an access check; nothing is stamped',
+        where: 'Saved Views: going back to the view as it is now',
+    },
+    concepts: {
+        route: 'GET /api/datasets/{id}/concepts',
+        handler: 'backend/routers/concepts.py list_concepts',
+        why: 'one SELECT of the dataset\'s concepts and their scoring jobs',
+        where: "naming the concepts of a link's query text",
+    },
+    config: {
+        route: 'GET /api/config',
+        handler: 'backend/main.py get_config',
+        why: 'answers an environment value; no database, no session',
+        where: 'the sign-in page, whether the demo is on',
+    },
+} as const satisfies Record<string, Read>;
+
+export type ReadName = keyof typeof READS;
+
+/**
+ * Reads that pass the bar but do NOT go through the helper, and why: rule 1 (another mechanism asks them already) or a
+ * choice of this piece. The tests hold that none of them is named in a helper call.
+ */
+export const LEFT_OUT: Record<string, string> = {
+    'field-stats': "the sidebar's schema and facets: asked again only after a rescoring refusal, on purpose (retries stacking there caused lock contention and connection resets); the facets have a Retry button",
+    'query-library': "every read inside a query of the library (useQuery, useQueries, useInfiniteQuery, fetchQuery): the library asks it again, by asksAgain and askAgainDelay; among them the map's view, the embeddings map, a concept's preview and boundary, the snapshot page, the duplicates, the counts",
+    'retry-dropped': "opening a link (its view, its working view, its query text, the concepts of its saved stages) and Select All's reads: retryDropped asks them again (3 tries in all)",
+    'session-check': 'GET /api/auth/me: the session check asks again every 5 seconds until it is answered',
+    timers: 'reads the page asks again on a timer anyway (the jobs indicator, job history, schedules, the index advisor)',
+    'job-poll': "waitForJob's GET /api/jobs/{id}: polled on at its own pace until the job ends (rule 4), never by a count of tries",
+    pictures: 'pictures are asked again as a grid tile is (lib/picture-tries.ts), not by this helper',
+    autocomplete: "a value search as the user types: each keystroke asks again and supersedes the last (its own signal), and its failure is shown at once (pinned by e2e/registry-review.spec.ts)",
+    'storage-test': "the storage page's Test button: its answer is the test the user asked for, shown at once; pressing it again asks again",
+    'launcher-check': "the on-demand workers' Check button: as the storage test",
+};
+
+/** A caller's say in a further try: `stillWanted` answers false once the answer would be dropped anyway (a view
+ * that changed, a fit no longer wanted), and no further try is made. */
+export interface AskAgain {
+    stillWanted?: () => boolean;
+}
+
+/** Stand-ins for a test: the browser's fetch, and the wait (which ends with the signal's reason when it fires). */
+export interface ReadAgainEnv {
+    fetch?: typeof fetch;
+    wait?: (ms: number, signal?: AbortSignal | null) => Promise<void>;
+}
+
+function pause(ms: number, signal?: AbortSignal | null): Promise<void> {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+        }
+        const stop = () => {
+            clearTimeout(timer);
+            reject(signal?.reason);
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', stop);
+            resolve();
+        }, ms);
+        signal?.addEventListener('abort', stop, { once: true });
+    });
+}
+
+/** The answer with its body read whole: a cut body fails here (a TypeError), not later at the caller. The caller reads
+ * the bytes in its own form (json, text, arrayBuffer, blob), from memory, where a read cannot fail in mid-read. */
+async function readWhole(response: Response): Promise<Response> {
+    const status = response.status;
+    const empty = status < 200 || status === 204 || status === 205 || status === 304;
+    const body = empty ? null : await response.arrayBuffer();
+    return new Response(body, { status, statusText: response.statusText, headers: response.headers });
+}
+
+/**
+ * A read made outside the query library, asked again as the library asks its own: no answer (a network error, or a
+ * body that failed in mid-read), a 5xx or a 429, up to 3 more times after 1, 2 and 4 seconds. The same request each
+ * time (`init` unchanged). Answers the whole answer: status, headers and the body read whole. After the last try the
+ * caller sees what it sees today: the last answer (a 5xx, a 429), or the error rethrown unchanged. A fired signal ends
+ * a wait with its reason, and `stillWanted` saying no ends the asking; either way no further try is made.
+ */
+export async function readAgain(
+    read: ReadName,
+    input: string,
+    init: RequestInit = {},
+    { stillWanted }: AskAgain = {},
+    env: ReadAgainEnv = {},
+): Promise<Response> {
+    void read;  // the list's name, read at each call by tests/read-again.test.cjs
+    const ask = env.fetch ?? fetch;
+    const wait = env.wait ?? pause;
+    const signal = init.signal;
+    for (let failures = 0; ; failures++) {
+        let answer: Response | undefined;
+        let error: unknown;
+        try {
+            answer = await readWhole(await ask(input, init));
+        } catch (thrown) {
+            if (!isNetworkError(thrown) || signal?.aborted) throw thrown;
+            error = thrown;
+        }
+        if (answer && !failedAnswer(answer.status)) return answer;
+        const last = () => {
+            if (answer) return answer;
+            throw error;
+        };
+        if (!asksAgain(failures, answer?.status) || (stillWanted && !stillWanted())) return last();
+        await wait(askAgainDelay(failures), signal);
+        if (stillWanted && !stillWanted()) return last();
+    }
+}
+
+// A read whose function is called both inside the query library (which asks it again itself) and outside it: the
+// outside calls pass `again`, and only those go through the helper (contract g18, rule 1: never two mechanisms).
+function readMaybeAgain(read: ReadName, again: AskAgain | undefined, input: string, init?: RequestInit): Promise<Response> {
+    return again ? readAgain(read, input, init, again) : fetch(input, init);
+}
+
 // --- Sample-mutation signal --------------------------------------------------
 // The grid virtualizes over a manual page cache that lives OUTSIDE React Query,
 // so queryClient.invalidateQueries can't reach it. Any op that changes sample
@@ -659,11 +949,21 @@ function jobFailure(job: JobRecord, fallbackMsg: string): string {
 
 // Follows a job to its end. Leaving the page stops nothing: the job keeps running on the server.
 // `onWaiting` hears what the job waits for before it starts (another index build, say), or null once it doesn't.
+// A poll that gets no answer, a 5xx or a 429 is no news (a server restarting, a dropped connection, a poll refused for
+// its pace): it polls on at its own pace, with no count of tries, until the job ends. Only the job's end or another
+// 4xx ends the action (contract g18, rule 4).
 export async function waitForJob<T>(
     jobId: string, fallbackMsg: string, intervalMs = 1000, onWaiting?: (waitingFor: string | null) => void,
 ): Promise<T> {
     for (;;) {
-        const job = await getJob(jobId);
+        let job: JobRecord;
+        try {
+            job = await getJob(jobId);
+        } catch (error) {
+            if (!pollIsNoNews(error)) throw error;
+            await new Promise(resolve => setTimeout(resolve, intervalMs));
+            continue;
+        }
         onWaiting?.(job.waiting_for ?? null);
         if (job.state === 'succeeded') return job.result as T;
         if (job.state === 'failed' || job.state === 'cancelled') {
@@ -830,8 +1130,9 @@ export async function createView(datasetId: number, view: Partial<View> & { user
     return res.json();
 }
 
+// Asked outside the query library only (the Saved Views list): asked again after a network error (readAgain).
 export async function getDatasetViews(datasetId: number): Promise<View[]> {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/views`);
+    const res = await readAgain('dataset-views', `${API_BASE}/datasets/${datasetId}/views`);
     await ensureOk(res, 'Failed to fetch views');
     return res.json();
 }
@@ -851,8 +1152,10 @@ export async function getWorkingView(handle: string): Promise<WorkingView> {
     return res.json();
 }
 
-export async function getView(slug: string): Promise<View> {
-    const res = await fetch(`${API_BASE}/views/${encodeURIComponent(slug)}`);  // a slug from a link is any text
+// `again`: a call made outside the query library and retryDropped (readAgain).
+export async function getView(slug: string, again?: AskAgain): Promise<View> {
+    // A slug from a link is any text.
+    const res = await readMaybeAgain('view', again, `${API_BASE}/views/${encodeURIComponent(slug)}`);
     await ensureOk(res, 'Failed to fetch view');
     return res.json();
 }
@@ -1105,6 +1408,62 @@ export async function getJob(jobId: string): Promise<JobRecord> {
     return res.json();
 }
 
+// --- Image metrics computed on the server (backend/image_metrics.py) ---
+
+/** What a run would take: the samples of a run's kinds (images, objects, files of unknown kind), how many have the
+ * eight numbers and lack them, how many are video or audio (never computed), and the unfinished run. */
+export interface ImageMetricsOverview {
+    samples: number;
+    with_numbers: number;
+    without_numbers: number;
+    video_or_audio: number;
+    run: { job_id: string; recompute: boolean } | null;
+}
+
+export type ImageMetricsCause = 'missing' | 'refused' | 'remote_path' | 'not_allowed' | 'size_guard' | 'undecodable';
+
+/** A run's result, for its starter and administrators: each of its samples counted once. */
+export interface ImageMetricsResult {
+    computed: number;
+    had_numbers: number;
+    holds_something_else: number;
+    not_an_image: number;
+    too_large: number;
+    // Samples that waited the longest a sample may wait for free memory (two minutes) and were then left for a later
+    // run (contract 10.1).
+    short_of_memory: number;
+    could_not_be_read: Record<ImageMetricsCause, number>;
+    gone: number;
+    video_or_audio: number;
+    // `bytes` is null on a too-large entry whose object's length storage never gave; `needed` and `free` (bytes) are
+    // on a short-of-memory entry.
+    named: Record<'holds_something_else' | 'not_an_image' | 'too_large' | 'short_of_memory' | 'could_not_be_read',
+        { id: number; filepath: string; keys?: string[]; pixels?: number; bytes?: number | null;
+          reason?: 'memory' | 'time'; needed?: number; free?: number; cause?: ImageMetricsCause }[]>;
+    ranges: 'ready' | 'next_pass';
+}
+
+export async function getImageMetrics(datasetId: number): Promise<ImageMetricsOverview> {
+    const res = await fetch(`${API_BASE}/datasets/${datasetId}/image-metrics`, { credentials: 'include' });
+    await ensureOk(res, 'Could not read the image metrics counts');
+    return res.json();
+}
+
+/** Starts a run (needs edit), or joins the unfinished one asked with the same option; answers with its job id at once
+ * (the Jobs indicator hears of it). */
+export async function startImageMetrics(datasetId: number, recompute: boolean): Promise<string> {
+    const res = await fetch(`${API_BASE}/datasets/${datasetId}/image-metrics?wait=false`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ recompute }),
+    });
+    await ensureOk(res, 'Could not start computing image metrics');
+    const { job_id: jobId } = await res.json();
+    notifyJobSubmitted(datasetId, jobId);
+    return jobId;
+}
+
 export interface EmbeddingsResponse {
     points: Array<{ sample_id: number; x: number; y: number; [key: string]: unknown }>;
     total: number;
@@ -1173,17 +1532,20 @@ export async function getEmbeddings(
     return data;
 }
 
+// The lookups and the region selection below are asked outside the query library only: asked again after a network
+// error (readAgain); `again` carries the caller's "still wanted" check.
 export async function lookupEmbeddingCoordinates(
     datasetId: number,
     field: string,
     sampleIds: number[],
     includeFields?: string[],
+    again?: AskAgain,
 ): Promise<{ points: Array<{ sample_id: number; x: number; y: number; [key: string]: unknown }> }> {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/embeddings/lookup`, {
+    const res = await readAgain('embeddings-lookup', `${API_BASE}/datasets/${datasetId}/embeddings/lookup`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ field, sample_ids: sampleIds, include_fields: includeFields || undefined }),
-    });
+    }, again);
     await ensureOk(res, 'Failed to lookup coordinates');
     return res.json();
 }
@@ -1191,12 +1553,13 @@ export async function lookupEmbeddingCoordinates(
 export async function lookupPatchCoordinates(
     datasetId: number,
     patches: Array<{ sample_id: number; field_name: string }>,
+    again?: AskAgain,
 ): Promise<{ points: Array<{ sample_id: number; x: number; y: number; field_name: string; patch_position?: string }> }> {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/embeddings/lookup-patches`, {
+    const res = await readAgain('embeddings-lookup-patches', `${API_BASE}/datasets/${datasetId}/embeddings/lookup-patches`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ patches }),
-    });
+    }, again);
     await ensureOk(res, 'Failed to lookup patch coordinates');
     return res.json();
 }
@@ -1207,7 +1570,7 @@ export async function selectEmbeddingRegion(
     polygon: [number, number][],
     filters?: ComplexFilter,
 ): Promise<{ token: string | null; total: number; patches?: Array<{ sample_id: number; field_name: string }> }> {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/embeddings/select-region`, {
+    const res = await readAgain('embeddings-select-region', `${API_BASE}/datasets/${datasetId}/embeddings/select-region`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ field, filters, polygon }),
@@ -1233,12 +1596,15 @@ export async function createSelectionToken(
     return res.json();
 }
 
+// The map's view asks this inside the query library; `again`: a call made outside it, the fit to the selected samples
+// (readAgain).
 export async function getMapPoints(
     datasetId: number,
     filters?: ComplexFilter,
     opts?: { zoom?: number; bbox?: [number, number, number, number]; points?: boolean },
+    again?: AskAgain,
 ) {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/map_points`, {
+    const res = await readMaybeAgain('map-points', again, `${API_BASE}/datasets/${datasetId}/map_points`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filters, zoom: opts?.zoom, bbox: opts?.bbox, points: opts?.points }),
@@ -1270,9 +1636,12 @@ export interface ParsedFilterQuery {
     reuse: (number | null)[];  // the index in `current` of an equal filter, to keep its chip
 }
 
-/** Text to filters, checked against the dataset's fields. Throws FilterQueryProblem for a mistake. */
-export async function parseFilterQuery(datasetId: number, query: string, current: ComplexFilter[]): Promise<ParsedFilterQuery> {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/filter_query/parse`, {
+/** Text to filters, checked against the dataset's fields. Throws FilterQueryProblem for a mistake. `again`: a call made
+ * outside the query library and retryDropped (readAgain). */
+export async function parseFilterQuery(
+    datasetId: number, query: string, current: ComplexFilter[], again?: AskAgain,
+): Promise<ParsedFilterQuery> {
+    const res = await readMaybeAgain('filter-query-parse', again, `${API_BASE}/datasets/${datasetId}/filter_query/parse`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query, current }),
@@ -1286,9 +1655,10 @@ export async function parseFilterQuery(datasetId: number, query: string, current
     return res.json();
 }
 
-/** Each filter as text, or null where the language can't express it (concepts, regions, selections). */
+/** Each filter as text, or null where the language can't express it (concepts, regions, selections). Asked outside the
+ * query library only: asked again after a network error (readAgain). */
 export async function formatFilterQuery(datasetId: number, filters: ComplexFilter[]): Promise<{ parts: (string | null)[] }> {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/filter_query/format`, {
+    const res = await readAgain('filter-query-format', `${API_BASE}/datasets/${datasetId}/filter_query/format`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filters }),
@@ -1299,15 +1669,18 @@ export async function formatFilterQuery(datasetId: number, filters: ComplexFilte
 
 // True data extent for the current filters, used by "Zoom to Data". When the located samples fit in half the globe
 // across the antimeridian, the box crosses it and `w` is greater than `e` (lib/map-bounds.ts extentCorners).
+// Asked outside the query library only: asked again after a network error (readAgain); `again` carries the
+// fit's "still wanted" check.
 export async function getMapExtent(
     datasetId: number,
     filters?: ComplexFilter,
+    again?: AskAgain,
 ): Promise<{ w?: number; s?: number; e?: number; n?: number; count: number }> {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/map_extent`, {
+    const res = await readAgain('map-extent', `${API_BASE}/datasets/${datasetId}/map_extent`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filters }),
-    });
+    }, again);
     await ensureOk(res, 'Failed to fetch map extent');
     return res.json();
 }
@@ -1788,8 +2161,9 @@ export interface Concept {
     score_job?: { id: string; state: JobRecord['state'] } | null;
 }
 
-export async function listConcepts(datasetId: number): Promise<Concept[]> {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/concepts`);
+// `again`: a call made outside the query library and retryDropped (readAgain).
+export async function listConcepts(datasetId: number, again?: AskAgain): Promise<Concept[]> {
+    const res = await readMaybeAgain('concepts', again, `${API_BASE}/datasets/${datasetId}/concepts`);
     await ensureOk(res, 'Failed to list concepts');
     return res.json();
 }
@@ -1852,7 +2226,9 @@ export async function conceptStep(
     direction: 'up' | 'down',
     n = 8,
 ): Promise<{ threshold: number }> {
-    const res = await fetch(
+    // Asked outside the query library only (a button): asked again after a network error (readAgain).
+    const res = await readAgain(
+        'concept-step',
         `${API_BASE}/datasets/${datasetId}/concepts/${conceptId}/step?threshold=${threshold}&direction=${direction}&n=${n}`,
     );
     await ensureOk(res, 'Failed to step threshold');
@@ -1931,8 +2307,9 @@ export async function deleteConcept(datasetId: number, conceptId: number): Promi
 
 // Exact duplicates of a single sample. fieldName: a specific hash field,
 // '_any' (match on >=1 of the sample's hash fields), or '_all' (every field).
+// Asked outside the query library only: asked again after a network error (readAgain).
 export async function sampleDuplicates(datasetId: number, sampleId: number, fieldName: string = '_any'): Promise<{sample_ids: number[], field_name: string}> {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/hashes/sample-duplicates`, {
+    const res = await readAgain('sample-duplicates', `${API_BASE}/datasets/${datasetId}/hashes/sample-duplicates`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sample_id: sampleId, field_name: fieldName }),
@@ -1977,7 +2354,14 @@ export async function setClassRule(datasetId: number, fieldName: string, rule: C
     await ensureOk(res, 'Saving the rule failed');
 }
 
-export async function setFieldType(datasetId: number, fieldName: string, fieldType: DeclaredFieldType): Promise<void> {
+export type FieldTypeChange = { status: string; field_name: string; field_type: DeclaredFieldType; converted: number };
+
+/** A metadata field's type changed (needs edit). What converts to the new type is converted, and a stored value that
+ * neither fits nor converts refuses the change (422; its detail says how many, and one sample). A change with many
+ * values to convert is a job: `onRunning` hears its id once there is one, and the promise resolves when it ends. */
+export async function setFieldType(
+    datasetId: number, fieldName: string, fieldType: DeclaredFieldType, onRunning?: (jobId: string) => void,
+): Promise<FieldTypeChange> {
     const res = await fetch(`${API_BASE}/datasets/${datasetId}/fields/${encodeURIComponent(fieldName)}/type`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -1985,6 +2369,11 @@ export async function setFieldType(datasetId: number, fieldName: string, fieldTy
         body: JSON.stringify({ field_type: fieldType }),
     });
     await ensureOk(res, 'Failed to change field type');
+    if (res.status !== 202) return res.json();
+    const { job_id: jobId } = await res.json();
+    notifyJobSubmitted(datasetId, jobId);
+    onRunning?.(jobId);
+    return waitForJob<FieldTypeChange>(jobId, 'Failed to change field type');
 }
 
 /** A field's description and unit (needs edit): only the keys given change, and "" clears one. Answers the field's
@@ -2033,6 +2422,9 @@ export async function getSamples(
     fields?: string,
     orderByIds?: number[],
     orderByParent?: boolean,
+    // A call made outside the query library and retryDropped (the grid's pages, opening a sample, ...): asked again after
+    // a network error with the caller's "still wanted" check (readAgain).
+    again?: AskAgain,
 ): Promise<{ items: Sample[], total: number }> {
     const body: {
         limit: number;
@@ -2082,7 +2474,7 @@ export async function getSamples(
         }
     }
 
-    const res = await fetch(`${API_BASE}/datasets/${id}/samples/query`, {
+    const res = await readMaybeAgain('samples-query', again, `${API_BASE}/datasets/${id}/samples/query`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
@@ -2112,7 +2504,8 @@ export async function searchSimilar(params: {
     limit: number;
     filters?: ComplexFilter;
 }): Promise<SearchResults> {
-    const res = await fetch(`${API_BASE}/search`, {
+    // Asked outside the query library only: asked again after a network error (readAgain).
+    const res = await readAgain('search', `${API_BASE}/search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2140,7 +2533,8 @@ export async function searchByImage(params: {
     limit: number;
     filters?: ComplexFilter;
 }): Promise<SearchResults> {
-    const res = await fetch(`${API_BASE}/search/by-image`, {
+    // Asked outside the query library only: asked again after a network error (readAgain).
+    const res = await readAgain('search-by-image', `${API_BASE}/search/by-image`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2359,7 +2753,9 @@ export async function sparseSample(
     fields: string[],
     opts: { count?: number; percentage?: number; weights?: Record<string, number>; filters?: ComplexFilter }
 ): Promise<SparseSampleResult> {
-    const res = await fetch(`${API_BASE}/datasets/${datasetId}/sparse-sample`, {
+    // Asked from a mutation, which the query library never asks again: asked again after a network error here
+    // (readAgain).
+    const res = await readAgain('sparse-sample', `${API_BASE}/datasets/${datasetId}/sparse-sample`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',

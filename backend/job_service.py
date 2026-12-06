@@ -18,8 +18,10 @@ from . import (
     dataset_schedules,
     duplicate_jobs,
     field_kinds,
+    field_types,
     follower_search,
     follower_sync,
+    image_metrics,
     index_actions,
     index_advisor,
     index_jobs,
@@ -286,6 +288,12 @@ async def run_service(dsn=DATABASE_URL):
     async def handle_list_field(job):
         return await list_fields.handler(pool)(job)
 
+    async def handle_field_type(job):
+        return await field_types.handler(pool)(job)
+
+    async def handle_image_metrics(job):
+        return await image_metrics.handler(pool)(job)
+
     dispatch_after = 0
 
     async def dispatch_concepts():
@@ -324,6 +332,8 @@ async def run_service(dsn=DATABASE_URL):
         index_actions.DROP_KIND: handle_index_drop,
         index_actions.RESTORE_KIND: handle_index_restore,
         list_fields.KIND: handle_list_field,
+        field_types.KIND: handle_field_type,
+        image_metrics.KIND: handle_image_metrics,
     }
     try:
         async with local_runner(
@@ -351,6 +361,8 @@ async def run_service(dsn=DATABASE_URL):
                 index_actions.DROP_KIND: index_actions.POLICY,
                 index_actions.RESTORE_KIND: index_actions.POLICY,
                 list_fields.KIND: list_fields.POLICY,
+                field_types.KIND: field_types.POLICY,
+                image_metrics.KIND: image_metrics.POLICY,
             },
         ) as runner:
             pool = runner.workers[0].pool

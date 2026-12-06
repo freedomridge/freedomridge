@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import AwareDatetime, BaseModel
 
 from ..access import require_dataset_access, require_level
+from ..api_errors import CodedHTTPException
 from ..database import db
 from ..diskspace import estimate_snapshot_bytes, require_free_space
 from ..field_registry import (
@@ -32,6 +33,7 @@ from .datasets import (
     _SAFE_COLUMN_RE,
     AggregationSpec,
     _derived_field,
+    _promoted_index_name,
     _validate_field_name,
     build_sample_query_parts,
     get_dataset_array_columns,
@@ -271,29 +273,37 @@ async def _restore_field_registry(conn, dataset_id: int, version):
         await forget_definitions(conn, dataset_id, [row['field_name'] for row in unheld])
     if snapshot is None or snapshot.get('field_registry_version') != 1:
         await conn.execute(
-            """INSERT INTO dataset_fields (dataset_id, field_name, field_type, origin)
-               SELECT $1, key,
+            f"""INSERT INTO dataset_fields (dataset_id, field_name, field_type, origin)
+               SELECT $2, field_name, field_type, 'metadata' FROM ({_INFERRED_VERSION_TYPES}) inferred
+               ORDER BY field_name
+               ON CONFLICT (dataset_id, field_name) DO UPDATE SET field_type = EXCLUDED.field_type, origin = 'metadata'
+               WHERE dataset_fields.origin = 'system'""",
+            version['id'],
+            dataset_id,
+        )
+
+
+# The type of each key of a version's samples, as its values call for it ($1: the version): what a version saved before
+# field records were kept (no field_registry_version) has in place of its own. A restore registers them, and the
+# version's answer shows them when asked (get_version's inferred_types), which a copy of the version names
+# (field_types).
+_INFERRED_VERSION_TYPES = """SELECT key AS field_name,
                    CASE WHEN count(DISTINCT jsonb_typeof(value)) FILTER (WHERE value <> 'null'::jsonb) > 1
                             THEN 'string'
                         WHEN bool_and(jsonb_typeof(value) = 'string'
                             AND metadata_instant_v1(value #>> '{}') IS NOT NULL)
                             FILTER (WHERE value <> 'null'::jsonb) THEN 'datetime'
-                        ELSE field_type_canonical(min(jsonb_typeof(value)) FILTER (WHERE value <> 'null'::jsonb)) END,
-                   'metadata'
+                        ELSE field_type_canonical(min(jsonb_typeof(value)) FILTER (WHERE value <> 'null'::jsonb))
+                   END AS field_type
                FROM version_snapshots snapshot CROSS JOIN LATERAL jsonb_each(snapshot.metadata)
-               WHERE snapshot.version_id = $2
+               WHERE snapshot.version_id = $1
                  AND key NOT IN ('tags', 'media_type', 'id', 'dataset_id', 'filepath', 'created_at', 'last_modified_at',
                      'detections.label', 'ground_truth.label',
                      'predictions.label', 'polygons.label', 'segmentation.labels', '__heatmap_fields__',
                      '__probability_fields__', '__mask_overlay_fields__', '__keypoint_fields__', '__cuboid_fields__',
                      '__classification_fields__',
                      '__detection_fields__', '__polyline_fields__')
-               GROUP BY key ORDER BY key
-               ON CONFLICT (dataset_id, field_name) DO UPDATE SET field_type = EXCLUDED.field_type, origin = 'metadata'
-               WHERE dataset_fields.origin = 'system'""",
-            dataset_id,
-            version['id'],
-        )
+               GROUP BY key"""
 
 
 # The dataset columns a revert can restore from a version's dataset_snapshot, and the cast each one's value takes.
@@ -958,8 +968,11 @@ async def _create_version(id: int, request: CreateVersionRequest, made_by: Optio
 
 
 @router.get("/{version_id}")
-async def get_version(id: int, version_id: int):
-    """Get details of a specific version."""
+async def get_version(id: int, version_id: int, inferred_types: bool = False):
+    """Get details of a specific version. `inferred_types` (asked for by the SDK's copy of a version, nothing else): a
+    version saved before field records were kept has no type for most of its fields; its dataset_snapshot's fields
+    then also list each other key with the type the server infers from the version's samples, as a restore registers
+    it. That reads every sample of the version, so only when asked: the queries on a version call this too."""
     row = await db.fetchrow(
         """
         SELECT id, name, description, sample_count, include_metadata, created_at, snapshot_format, dataset_snapshot,
@@ -978,8 +991,18 @@ async def get_version(id: int, version_id: int):
         snapshot['fields'] = [
             {key: value for key, value in field.items() if key != 'is_promoted'} for field in snapshot.get('fields', [])
         ]
+        if inferred_types and snapshot.get('field_registry_version') != 1:
+            snapshot['fields'] += await _inferred_version_fields(version_id, snapshot['fields'])
         result['dataset_snapshot'] = snapshot
     return result
+
+
+async def _inferred_version_fields(version_id: int, fields: list) -> list:
+    """The keys of a version saved before field records were kept that its fields don't list, each with the type the
+    server infers from the version's samples, as a restore registers it. Reads every sample of the version."""
+    named = {field.get('field_name') for field in fields}
+    inferred = await db.fetch(f'SELECT field_name, field_type FROM ({_INFERRED_VERSION_TYPES}) inferred', version_id)
+    return [{**dict(row), 'origin': 'metadata'} for row in inferred if row['field_name'] not in named]
 
 
 @router.get("/{version_id}/views")
@@ -1673,6 +1696,52 @@ async def _diff_current(conn, id: int, version_id: int):
 _RESTORE_RETRY_DELAYS = (0.1, 0.2)
 
 
+# The SQLSTATE repair_stored_values raises where it would change a promoted field's type and may not drop its index.
+_INDEX_IN_THE_WAY = 'FR046'
+
+
+def _index_in_the_way(dataset_id: int, field: str, count: int) -> CodedHTTPException:
+    """The restore refused (rule 2.2): it neither builds nor drops an index, and dropping one inside it would lock
+    samples for every dataset until it commits."""
+    return CodedHTTPException(
+        409,
+        f"Nothing was restored: '{field}' is indexed ({_promoted_index_name(dataset_id, field)}), and {count} "
+        "value(s) of it after the restore wouldn't fit its type. Remove the field's index first (Dataset Settings > "
+        'Indexes), then restore again.',
+        'restore_needs_index_removed',
+        body={'field': field, 'count': count},
+    )
+
+
+async def _refuse_unindexable(conn, dataset_id: int, version_id: int) -> None:
+    """Before the restore's first write: a value of the version that a promoted number field's index refuses (its
+    float cast, index_jobs.field_index_expression) would fail the restore on the index's own error."""
+    found = await conn.fetchrow(
+        f"""SELECT f.field_name, count(*) AS count
+            FROM dataset_fields f JOIN version_snapshots v ON v.version_id = $2
+            WHERE f.dataset_id = $1 AND f.origin = 'metadata' AND f.is_promoted AND f.field_type = 'number'
+              AND jsonb_typeof({RESTORED_METADATA} -> f.field_name) <> 'null'
+              AND NOT pg_input_is_valid({RESTORED_METADATA} ->> f.field_name, 'float8')
+            GROUP BY f.field_name ORDER BY f.field_name LIMIT 1""",
+        dataset_id,
+        version_id,
+    )
+    if found is not None:
+        raise _index_in_the_way(dataset_id, found['field_name'], found['count'])
+
+
+async def _repair_restored(conn, dataset_id: int) -> dict:
+    """The repair of rule 2.1 for the restored dataset, in the restore's transaction (repair_stored_values, quiet, no
+    index dropped): a version saved before this release brings back its own values and types, and newer samples
+    the restore keeps may hold values of another type than a restored field's."""
+    try:
+        return await conn.fetchval('SELECT repair_stored_values($1, TRUE, FALSE)', dataset_id)
+    except asyncpg.PostgresError as error:
+        if getattr(error, 'sqlstate', None) == _INDEX_IN_THE_WAY:
+            raise _index_in_the_way(dataset_id, str(error.message), int(error.detail or 0)) from None
+        raise
+
+
 @router.post("/{version_id}/revert")
 async def revert_to_version(
     id: int,
@@ -1783,6 +1852,7 @@ async def _restore_version(
             )
             if locked_version is None:
                 raise HTTPException(status_code=404, detail="Version not found")
+            await _refuse_unindexable(conn, id, version_id)
             from datetime import datetime
 
             current_count = await conn.fetchval("SELECT count(*) FROM samples WHERE dataset_id = $1", id)
@@ -1953,9 +2023,11 @@ async def _restore_version(
             if restore_settings:
                 await _restore_dataset_settings(conn, id, version['dataset_snapshot'])
                 await _restore_default_view(conn, id, version_id)
+            repair = await _repair_restored(conn, id)
             definitions_after = {tuple(row) for row in await conn.fetch(definitions_query, id)}
             if affected is not None:
                 affected |= {row[0] for row in definitions_before ^ definitions_after}
+                affected |= {entry['field'] for entry in repair['repaired']}
             await conn.execute(
                 REQUEST_FULL_REFRESH,
                 id,
@@ -1976,6 +2048,13 @@ async def _restore_version(
         "views_restored": views_restored,
         "views_removed": views_removed,
         "settings_restored": restore_settings,
+        # Rule 2.2: the dataset ends as the upgrade's repair leaves one. Each field it repaired (the values it
+        # converted, or the type its values call for), and each it left, holding what no one type takes.
+        "repaired": [
+            {key: entry[key] for key in ('field', 'type_before', 'type_after', 'converted')}
+            for entry in repair['repaired']
+        ],
+        "left": repair['left'],
     }
 
 

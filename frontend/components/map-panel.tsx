@@ -64,6 +64,8 @@ interface MapPanelConfig {
 
 interface Props {
     datasetId: number;
+    // false until the dataset's own record has answered: a failure shows as loading (lib/dataset-answer.ts)
+    datasetAnswered?: boolean;
     filters?: ComplexFilter;
     onSelection: (ids: number[], polygon?: Feature | null) => void;
     selectedIds: number[];
@@ -78,6 +80,7 @@ interface Props {
 
 export function MapPanel({
     datasetId,
+    datasetAnswered = true,
     filters,
     onSelection,
     selectedIds,
@@ -274,15 +277,23 @@ export function MapPanel({
         map.flyTo({ center: camera?.center ?? coords, zoom, duration: 500 });
     }, []);
 
+    const filtersRef = useRef(filters);
+    useEffect(() => { filtersRef.current = filters; }, [filters]);
     const zoomToData = useCallback(async () => {
         if (!mapRef.current) return;
         // Fit to the TRUE data extent (min/max lon/lat) for the CURRENT filters — coarse
         // cluster centroids collapse to a point for small/polygon selections and make
         // fitBounds over-zoom. Respects filters (incl. the polygon), no stale state.
         // Across the antimeridian the extent's west is greater than its east (extentCorners).
+        // The extent is asked again after a network error (readAgain, lib/api.ts) while the filters are still those it was
+        // asked for; the indicator stays on through the asks. A fit no longer wanted is not asked again, and a late
+        // answer for one is dropped.
         setZooming(true);
+        const asked = JSON.stringify(filters ?? null);
+        const stillWanted = () => JSON.stringify(filtersRef.current ?? null) === asked;
         try {
-            const ext = await getMapExtent(datasetId, filters);
+            const ext = await getMapExtent(datasetId, filters, { stillWanted });
+            if (!stillWanted() || !mapRef.current) return;
             if (!ext.count || ext.w == null || ext.e == null || ext.s == null || ext.n == null) return;
             mapRef.current.fitBounds(extentCorners(ext as { w: number; s: number; e: number; n: number }), { padding: 60, maxZoom: 16, duration: 600 });
         } catch { /* ignore */ } finally { setZooming(false); }
@@ -317,7 +328,10 @@ export function MapPanel({
         let cancelled = false;
         (async () => {
             try {
-                const r: { items?: MapPointItem[] } = await getMapPoints(datasetId, { field: 'id', operator: 'in', value: selectedIds }, { points: true });
+                // Asked again after a network error while this selection is still the one (readAgain, lib/api.ts).
+                const r: { items?: MapPointItem[] } = await getMapPoints(
+                    datasetId, { field: 'id', operator: 'in', value: selectedIds }, { points: true }, { stillWanted: () => !cancelled },
+                );
                 if (cancelled || !mapRef.current) return;
                 const pts: MapPointItem[] = (r?.items || []).filter((p) => typeof p.lon === 'number' && typeof p.lat === 'number');
                 if (!pts.length) return;
@@ -364,8 +378,6 @@ export function MapPanel({
     // arrive, don't move it, as a polygon brought back doesn't: a slow dataset answer applies the default view after the
     // map is up.
     const queryClient = useQueryClient();
-    const filtersRef = useRef(filters);
-    useEffect(() => { filtersRef.current = filters; }, [filters]);
     const appliedRegionsRef = useRef(regions);
     useEffect(() => {
         const applied = regionsRestored ? [] : newlyIncluded(appliedRegionsRef.current, regions);
@@ -374,13 +386,15 @@ export function MapPanel({
         let cancelled = false;
         (async () => {
             try {
-                const ext = await getMapExtent(datasetId, filtersRef.current);
+                // Asked again after a network error while these regions are still the ones (readAgain, lib/api.ts).
+                const ext = await getMapExtent(datasetId, filtersRef.current, { stillWanted: () => !cancelled });
                 if (cancelled) return;
                 if (mapRef.current && ext.count && ext.w != null && ext.e != null && ext.s != null && ext.n != null) {
                     mapRef.current.fitBounds(extentCorners(ext as { w: number; s: number; e: number; n: number }), { padding: 60, maxZoom: 17, duration: 800 });
                     return;
                 }
             } catch { /* fall back to the region */ }
+            if (cancelled) return;
             try {
                 const region = await queryClient.fetchQuery({
                     queryKey: ['region', applied[0]], queryFn: () => getRegion(applied[0]), meta: { errorHandledLocally: true },
@@ -496,7 +510,24 @@ export function MapPanel({
     // clustering behavior where lassoing zoomed INTO the data (a loose lasso around a tight
     // cluster zooms to the cluster, not the empty area you circled). Falls back to the shape
     // if the region has no data or the lookup fails.
+    // The extent is asked again after a network error (readAgain, lib/api.ts) while the polygon is still the one drawn: one
+    // deleted or drawn again meanwhile is no longer wanted (docs/MAP_REQUIREMENTS.md #8: deleting a polygon never moves
+    // the map), so it is not asked again, and neither a late extent nor the fall back to the shape moves the map.
+    const drawnPolygonRef = useRef<{ coords: number[][]; seen: boolean } | null>(null);
+    useEffect(() => {
+        const drawn = drawnPolygonRef.current;
+        if (!drawn) return;
+        const wanted = JSON.stringify(drawn.coords);
+        const holds = (f: ComplexFilter | undefined): boolean => !!f && (
+            (f.operator === 'geo_polygon' && JSON.stringify(f.value) === wanted) || (f.filters ?? []).some(holds));
+        // Once the filters have held the drawn polygon, their losing it is its deletion.
+        if (holds(filters)) drawn.seen = true;
+        else if (drawn.seen) drawnPolygonRef.current = null;
+    }, [filters]);
     const fitToDataInPolygon = useCallback(async (coords: number[][]) => {
+        const drawn = { coords, seen: false };
+        drawnPolygonRef.current = drawn;
+        const stillWanted = () => drawnPolygonRef.current === drawn;
         try {
             const base = (filters?.filters || []).filter(
                 (f) => f?.operator !== 'geo_polygon' && f?.operator !== 'geo_polygon_exclude'
@@ -505,13 +536,14 @@ export function MapPanel({
                 logic: 'AND',
                 filters: [...base, { field: 'location', operator: 'geo_polygon', value: coords }],
             };
-            const ext = await getMapExtent(datasetId, combined);
+            const ext = await getMapExtent(datasetId, combined, { stillWanted });
+            if (!stillWanted()) return;
             if (mapRef.current && ext.count && ext.w != null && ext.e != null && ext.s != null && ext.n != null) {
                 mapRef.current.fitBounds(extentCorners(ext as { w: number; s: number; e: number; n: number }), { padding: 60, maxZoom: 17, duration: 800 });
                 return;
             }
         } catch { /* fall back to the drawn shape */ }
-        fitToPolygon(coords);
+        if (stillWanted()) fitToPolygon(coords);
     }, [datasetId, filters, fitToPolygon]);
 
     useEffect(() => {
@@ -641,9 +673,11 @@ export function MapPanel({
 
     if (!mounted) return <div className="h-full w-full bg-zinc-950" />;
 
+    // A failure before the dataset's own record has answered shows as loading (lib/dataset-answer.ts).
+    const failed = isError && datasetAnswered;
     return (
         <div ref={containerRef} className="h-full w-full min-h-0 relative group">
-            {!resp && isError && (
+            {!resp && failed && (
                 <div className="absolute inset-0 flex items-center justify-center bg-zinc-900/80 backdrop-blur-sm z-40">
                     <div className="text-center">
                         <p className="text-red-300 font-medium mb-3">Failed to load map data</p>
@@ -656,7 +690,7 @@ export function MapPanel({
                     </div>
                 </div>
             )}
-            {!resp && !isError && (
+            {!resp && !failed && (
                 <div className="absolute inset-0 flex items-center justify-center bg-zinc-900/80 backdrop-blur-sm z-40">
                     <div className="text-center">
                         <div className="w-12 h-12 border-4 border-cyan-500 border-t-transparent rounded-full animate-spin mx-auto mb-3"></div>

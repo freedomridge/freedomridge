@@ -109,7 +109,7 @@ test.describe('dataset job indicator', () => {
         await expect(page.getByTestId('dataset-jobs')).toContainText('Waiting to retry');
         unavailable = true;
         await expect(page.getByTestId('dataset-jobs-unavailable')).toBeVisible({ timeout: 12_000 });
-        await expect(page.getByText(/Couldn't load data/)).toHaveCount(0);
+        await expect(page.getByText(/Couldn't load data/)).toHaveCount(0, { timeout: 5_000 });
         unavailable = false;
         await page.getByTestId('dataset-jobs-unavailable').getByRole('button', { name: 'Retry' }).click();
         await expect(page.getByTestId('dataset-jobs')).toBeVisible();

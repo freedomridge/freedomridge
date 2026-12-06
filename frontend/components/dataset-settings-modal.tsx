@@ -4,7 +4,7 @@ import { segmentationLabelChoices } from '@/lib/labels';
 
 import * as Dialog from '@radix-ui/react-dialog';
 import { useId, useState, useMemo, type ReactNode } from 'react';
-import { Dataset, updateDataset, getDatasetSchema, promoteField, demoteField, setFieldDescription, setFieldDisplayType, setFieldType, SegmentationConfig, saveOverlayConfig, notifySamplesMutated, noticeLevelRefusal, getDatasetAccess, getAccessCandidates, grantDatasetAccess, revokeDatasetAccess, type DatasetMirror, type SchemaField, type DeclaredFieldType } from '@/lib/api';
+import { Dataset, updateDataset, getDatasetSchema, promoteField, demoteField, setFieldDescription, setFieldDisplayType, setFieldType, SegmentationConfig, saveOverlayConfig, notifySamplesMutated, noticeLevelRefusal, getDatasetAccess, getAccessCandidates, grantDatasetAccess, revokeDatasetAccess, readAgain, type DatasetMirror, type SchemaField, type DeclaredFieldType } from '@/lib/api';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { SAMPLE_COUNT_KEY } from '@/hooks/useSampleCount';
 import { SegmentationSettingsPanel } from './SegmentationSettingsPanel';
@@ -12,6 +12,7 @@ import { Rocket } from 'lucide-react';
 import Link from 'next/link';
 import { useUser } from '@/contexts/UserContext';
 import { IndexAdvisor } from './index-advisor';
+import { ImageMetricsPanel } from './image-metrics-panel';
 import { primaryHost } from './mirror-badge';
 import { revertQuestion, versionMaker, type ViewChanges } from '@/lib/version-revert';
 import { EVERYONE_LEVELS, LEVELS, can, levelLabel, needsLevel, refusal, type AccessLevel } from '@/lib/access-level';
@@ -147,8 +148,8 @@ function MaskFieldRow({ datasetId, field, readOnly, onSaved }: {
 function MaskOverlayConfig({ datasetId, schema, readOnly, onSaved }: {
     datasetId: number; schema: SchemaField[]; readOnly?: boolean; onSaved: () => void;
 }) {
-    // Class-probability fields take an opacity too (ClassProbabilityRenderer).
-    const masks = schema.filter(f => f.type === 'segmentation' || f.type === 'class_probabilities');
+    // Class-probability fields and masks lists take an opacity too (ClassProbabilityRenderer, MasksRenderer).
+    const masks = schema.filter(f => f.type === 'segmentation' || f.type === 'masks' || f.type === 'class_probabilities');
     if (masks.length === 0) return null;
     return (
         <div className="space-y-3">
@@ -279,8 +280,9 @@ function VersionsPanel({ datasetId, mirror, level, onViewSamples }: { datasetId:
         let question: string;
         try {
             const [diffRes, datasetRes] = await Promise.all([
-                fetch(`${API_BASE}/datasets/${datasetId}/versions/current-diff/${v.id}`, { credentials: 'include' }),
-                fetch(`${API_BASE}/datasets/${datasetId}`, { credentials: 'include' }),
+                // Asked again after a network error (readAgain, lib/api.ts).
+                readAgain('version-current-diff', `${API_BASE}/datasets/${datasetId}/versions/current-diff/${v.id}`, { credentials: 'include' }),
+                readAgain('dataset', `${API_BASE}/datasets/${datasetId}`, { credentials: 'include' }),
             ]);
             const failed = [diffRes, datasetRes].find(res => !res.ok);
             if (failed) {
@@ -878,6 +880,9 @@ function FieldTypeRow({ datasetId, field, readOnly, mirrored, onSaved }: {
     const [fieldType, setType] = useState<DeclaredFieldType>(field.declared_type || 'unknown');
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    // A change with many values to convert runs as a job: the type it goes to while it runs. When it ends the schema
+    // is read again, and the row shows the new type.
+    const [converting, setConverting] = useState<DeclaredFieldType | null>(null);
     const disabled = readOnly || saving || field.is_promoted;
     const typed = field.origin === 'metadata' && !!field.declared_type;
 
@@ -885,12 +890,14 @@ function FieldTypeRow({ datasetId, field, readOnly, mirrored, onSaved }: {
         setSaving(true);
         setError(null);
         try {
-            await setFieldType(datasetId, field.name, fieldType);
+            await setFieldType(datasetId, field.name, fieldType, () => setConverting(fieldType));
             await onSaved();
         } catch (failure) {
+            // A refusal says how many stored values neither fit the new type nor convert to it, and one sample.
             setError(failure instanceof Error ? failure.message : 'Could not change the field type');
         } finally {
             setSaving(false);
+            setConverting(null);
         }
     };
 
@@ -909,11 +916,15 @@ function FieldTypeRow({ datasetId, field, readOnly, mirrored, onSaved }: {
                         disabled={disabled || fieldType === field.declared_type}
                         title={readOnly ? needsLevel('edit') : undefined}
                         className="px-3 py-1 text-sm bg-cyan-700 hover:bg-cyan-600 rounded text-white disabled:opacity-40">
-                        {saving ? 'Saving…' : 'Save'}
+                        {converting ? 'Converting…' : saving ? 'Saving…' : 'Save'}
                     </button>
                 </>}
             </div>
             {typed && field.is_promoted && <p className="text-xs text-zinc-500">Remove this field&apos;s index in the Indexes tab before changing its type.</p>}
+            {converting && <p role="status" className="text-xs text-cyan-300">
+                Changing to {converting}: its values are being converted (a job, in Jobs). The field takes no other write
+                until it ends, and shows its new type then.
+            </p>}
             {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
             <FieldDescriptionEditor key={`${field.description}:${field.unit}:${field.description_source}`}
                 datasetId={datasetId} field={field} readOnly={readOnly} mirrored={mirrored} onSaved={onSaved} />
@@ -922,7 +933,7 @@ function FieldTypeRow({ datasetId, field, readOnly, mirrored, onSaved }: {
     );
 }
 
-type SettingsTab = 'general' | 'fields' | 'indexes' | 'versions' | 'segmentation';
+type SettingsTab = 'general' | 'fields' | 'indexes' | 'versions' | 'segmentation' | 'metrics';
 
 export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props) {
     const queryClient = useQueryClient();
@@ -968,7 +979,7 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
     ) || [];
 
     const labelFields = useMemo(() => (schema || [])
-        .filter(field => field.type === 'detections' || field.type === 'polygons')
+        .filter(field => field.type === 'detections' || field.type === 'polygons' || field.type === 'masks')
         .map(field => ({ name: field.name, labels: schema?.find(f => f.name === `${field.name}.label`)?.values || [] })), [schema]);
     const segmentationLabels = segmentationLabelChoices(
         schema?.find(f => f.name === 'segmentation.labels')?.values || [], segmentationConfig);
@@ -1107,6 +1118,15 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
                         >
                             Visualization
                         </button>
+                        <button
+                            onClick={() => setActiveTab('metrics')}
+                            className={`px-4 py-2 text-sm font-medium rounded-t transition-colors ${activeTab === 'metrics'
+                                ? 'bg-zinc-800 text-white border-b-2 border-cyan-500'
+                                : 'text-zinc-400 hover:text-white hover:bg-zinc-800/50'
+                                }`}
+                        >
+                            Image metrics
+                        </button>
                     </div>
 
                     {/* Tab Content */}
@@ -1114,7 +1134,9 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
                         {activeTab === 'fields' && (
                             <div className="space-y-3">
                                 <p className="text-sm text-zinc-400">
-                                    Correct how metadata fields are interpreted. This does not convert or rewrite sample values.
+                                    Change a metadata field&apos;s type: stored values that convert to it are converted (a text
+                                    written as a plain number to a number, &quot;true&quot; and &quot;false&quot; to yes/no), and
+                                    one that neither fits nor converts refuses the change.
                                     Display overrides and cached statistics are reset; statistics refresh separately.
                                     Native and system fields have fixed types.
                                 </p>
@@ -1423,6 +1445,10 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
                             </div>
                         )}
 
+                        {activeTab === 'metrics' && (
+                            <ImageMetricsPanel datasetId={dataset.id} readOnly={readOnly} editRefusal={editRefusal} />
+                        )}
+
                         {activeTab === 'versions' && (
                             <VersionsPanel datasetId={dataset.id} mirror={dataset.mirror} level={level} onViewSamples={onViewSamples} />
                         )}
@@ -1472,7 +1498,7 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
                             onClick={onClose}
                             className="px-4 py-2 text-zinc-400 hover:text-white transition-colors"
                         >
-                            {(activeTab === 'versions' || activeTab === 'indexes' || readOnly) ? 'Close' : 'Cancel'}
+                            {(activeTab === 'versions' || activeTab === 'indexes' || activeTab === 'metrics' || readOnly) ? 'Close' : 'Cancel'}
                         </button>
                         {(activeTab === 'general' || activeTab === 'segmentation') && (
                             <button

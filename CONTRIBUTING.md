@@ -208,6 +208,15 @@ kill "$BACKEND"
 Use a fresh database for every run: demo mode limits guest accounts per IP address per hour, and
 the suite creates guest accounts.
 
+CI starts this backend as `python -m uvicorn scripts.ci_backend_watch:create_app --factory --no-access-log`
+in place of `backend.main:app`: the same app, with each request's UTC time and duration in the log and a
+line when the event loop or a database pool connection was more than 250 ms late. Its database logs
+slow statements, lock waits, autovacuum and checkpoints with UTC times (the `-c` settings in `ci.yml`'s
+e2e job). Start them the same way when you want those lines. CI also gives uvicorn
+`--timeout-keep-alive 86400`: the frontend's proxy keeps idle connections to the backend with no time
+limit, and one the backend closed after its default 5 seconds failed the request sent on it (`Failed to
+proxy ... ECONNRESET`).
+
 ## Database migrations
 
 To change the schema:

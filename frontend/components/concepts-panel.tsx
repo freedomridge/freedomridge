@@ -23,12 +23,15 @@ import {
     type ViewStage,
 } from '@/lib/api';
 import { getSampleMediaUrl } from '@/lib/media-utils';
+import { RetryImg } from './retry-img';
 import { useFilters } from '@/contexts/FilterContext';
 import { conceptStage } from '@/lib/filter-query';
 import { refusal, type AccessLevel } from '@/lib/access-level';
 
 interface Props {
     datasetId: number;
+    // false until the dataset's own record has answered: a failure shows as loading (lib/dataset-answer.ts)
+    datasetAnswered?: boolean;
     onSampleClick?: (sample: Sample) => void;
     level?: AccessLevel | null;  // the user's level in the dataset: making and changing concepts takes edit
 }
@@ -36,7 +39,7 @@ interface Props {
 // "Concepts": exclude / rank by "images like this". A concept is a saved direction in an
 // embedding field → a calibrated [0,1] score per sample. You point at examples (a selection),
 // the slider chooses the cut, and Apply adds a reversible concept_exclude stage to the view.
-export function ConceptsPanel({ datasetId, onSampleClick, level = null }: Props) {
+export function ConceptsPanel({ datasetId, datasetAnswered = true, onSampleClick, level = null }: Props) {
     const qc = useQueryClient();
     // Below edit, what makes or changes a concept is disabled and says why; using one in the view is open to all.
     const editRefusal = refusal(level, 'edit');
@@ -93,13 +96,15 @@ export function ConceptsPanel({ datasetId, onSampleClick, level = null }: Props)
         if (!field) setField(fields[0]);
     }, [fields, field, fieldTouched, seedGrain]);
 
-    const { data: concepts = [], isLoading } = useQuery({
+    const { data: concepts = [], isLoading: listLoading, isError } = useQuery({
         queryKey: ['concepts', datasetId],
         queryFn: () => listConcepts(datasetId),
         enabled: !!datasetId,
         staleTime: 30_000,
         refetchOnWindowFocus: false,
     });
+    // A failure before the dataset's own record has answered shows as loading (lib/dataset-answer.ts).
+    const isLoading = listLoading || (isError && !datasetAnswered);
 
     // A long concept action answered 202: show its card as "Scoring…" now, not after the wait.
     useEffect(() => {
@@ -848,12 +853,14 @@ function ConceptCard({
                                             onClick={() => onSampleClick?.(b.sample)}
                                             title={`score ${b.score.toFixed(3)} — ${b.cut ? 'currently hidden' : 'currently kept'}`}
                                         >
-                                            {/* eslint-disable-next-line @next/next/no-img-element -- authenticated media proxy, next/image not applicable */}
-                                            <img
+                                            {/* Asked for again as a grid tile is; after the last try, the grid's tile for media
+                                                that could not be loaded, and a session check (contract g18, rule 5). */}
+                                            <RetryImg
                                                 src={getSampleMediaUrl(b.sample.id, b.sample.metadata?.thumbnail_path ? 'thumbnail_path' : 'filepath')}
                                                 alt=""
                                                 className="w-full h-full object-cover"
                                                 loading="lazy"
+                                                onError={() => window.dispatchEvent(new Event('fridge:check-session'))}
                                             />
                                         </div>
                                         <div className="flex gap-0.5">

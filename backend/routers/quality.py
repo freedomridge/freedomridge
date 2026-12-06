@@ -21,11 +21,14 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
 
-from .. import job_queue, job_wait
+from .. import field_types, job_queue, job_wait
 from ..access import require_dataset_access, require_level
+from ..api_errors import CodedHTTPException
 from ..database import db
 from ..field_registry import (
     REQUEST_FULL_REFRESH,
+    declared_types,
+    forget_definitions,
     invalidate_values,
     lock_field_lifecycle,
     prune_fields,
@@ -39,6 +42,23 @@ def _written_key(name: str) -> str:
     """The metadata key a score or a group id is written under: not a sample's own field's name (field_registry)."""
     refuse_column_keys([name])
     return name
+
+
+async def _number_field(conn, id: int, field: str) -> dict:
+    """A score is a number, so the field it goes into is a number field, or one with no type yet, which it makes one.
+    A field of another type refuses the first chunk, before anything is written; nothing is converted. Returns the
+    types read, which register_fields checks against what it registers (another write typing the field meanwhile)."""
+    declared = await declared_types(conn, id, [field])
+    field_type = declared.get(field, 'unknown')
+    if field_type not in ('number', 'unknown'):
+        raise CodedHTTPException(
+            422,
+            f"Nothing was written: '{field}' is a {field_type} field, and the scores are numbers. Change the field's "
+            "type, or clear the field. Retrying won't pass.",
+            'value_does_not_fit',
+            body={'fields': [{'field': field, 'type': field_type}]},
+        )
+    return declared
 
 
 router = APIRouter(
@@ -180,9 +200,10 @@ async def uniqueness_compute(id: int, request: UniquenessRequest, user: dict = D
             await conn.execute(f"SET LOCAL hnsw.ef_search = {_clamp_ef(request.ef_search)}")
             await conn.execute("SET LOCAL plan_cache_mode = force_custom_plan")
             await lock_field_lifecycle(conn, id)
+            declared = await _number_field(conn, id, request.metadata_field)
             row = await conn.fetchrow(sql, request.field, id, request.after_id, chunk, k, request.metadata_field)
             if row['written']:
-                await register_fields(conn, id, [{request.metadata_field: 0.0}])
+                await register_fields(conn, id, [{request.metadata_field: 0.0}], judged=declared)
                 await invalidate_values(conn, id, [request.metadata_field])
     if row.get('written', row['processed']):
         await db.execute(
@@ -265,6 +286,7 @@ async def representativeness_compute(
     async with db.pool.acquire() as conn:
         async with conn.transaction():
             await lock_field_lifecycle(conn, id)
+            declared = await _number_field(conn, id, request.metadata_field)
             row = await conn.fetchrow(
                 sql,
                 request.field,
@@ -275,7 +297,7 @@ async def representativeness_compute(
                 request.metadata_field,
             )
             if row['written']:
-                await register_fields(conn, id, [{request.metadata_field: 0.0}])
+                await register_fields(conn, id, [{request.metadata_field: 0.0}], judged=declared)
                 await invalidate_values(conn, id, [request.metadata_field])
     if row.get('written', row['processed']):
         await db.execute(
@@ -342,9 +364,10 @@ async def normalize(id: int, request: NormalizeRequest, user: dict = Depends(req
     async with db.pool.acquire() as conn:
         async with conn.transaction():
             await lock_field_lifecycle(conn, id)
+            declared = await _number_field(conn, id, request.metadata_field)
             row = await conn.fetchrow(sql, *params)
             if row['processed']:
-                await register_fields(conn, id, [{request.metadata_field: 0.0}])
+                await register_fields(conn, id, [{request.metadata_field: 0.0}], judged=declared)
                 await invalidate_values(conn, id, [request.metadata_field])
     if row.get('written', row['processed']):
         await db.execute(
@@ -478,11 +501,30 @@ async def duplicates_finalize(
         async with conn.transaction():
             # Clear any prior grouping for this field, then write the new ids.
             await lock_field_lifecycle(conn, id, exclusive=True, wait=False)
+            # A field whose type change by hand is still converting takes no other write (rule 1.12).
+            await field_types.refuse_while_converting(conn, id, [request.group_field])
+            previous = await conn.fetchrow(
+                "SELECT is_promoted FROM dataset_fields WHERE dataset_id = $1 AND field_name = $2 "
+                "AND origin = 'metadata' AND field_type NOT IN ('number', 'unknown')",
+                id,
+                request.group_field,
+            )
+            if previous is not None and previous['is_promoted']:
+                raise HTTPException(status_code=409, detail='Remove the field index before changing its type')
             await conn.execute(
                 "UPDATE samples SET metadata = metadata - $2::text WHERE dataset_id = $1 AND metadata ? $2",
                 id,
                 request.group_field,
             )
+            if previous is not None:
+                # Every value of the field is gone: its definition goes with them, as a clear's does, so the group
+                # ids, numbers, make it a number field (a definition's type never changes by a write).
+                await forget_definitions(conn, id, [request.group_field])
+                await conn.execute(
+                    'DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2',
+                    id,
+                    request.group_field,
+                )
             for i in range(0, len(updates), 5000):
                 batch = updates[i : i + 5000]
                 await conn.execute(

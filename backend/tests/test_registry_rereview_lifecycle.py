@@ -290,7 +290,16 @@ def test_existing_native_array_registration_preserves_cache_identity(registry_da
 def test_numeric_histogram_uses_json_type_without_per_row_regex(registry_database, monkeypatch):
     async def scenario(database):
         await ingest([{'score': 1}, {'score': 2}])
-        await ingest([{'score': '0347677e05719710'}, {'score': '3'}, {'score': None}], prefix='later')
+        # Texts in the number field, put in by SQL as an older release's writes left them: a write refuses the first
+        # now, and stores the second as the number 3.
+        await ingest([{}, {}, {'score': None}], prefix='later')
+        for filepath, text in (('later-0.jpg', '0347677e05719710'), ('later-1.jpg', '3')):
+            await database.execute(
+                "UPDATE samples SET metadata = jsonb_build_object('score', $2::text) "
+                'WHERE dataset_id = 1 AND filepath = $1',
+                filepath,
+                text,
+            )
         queries: list[str] = []
         original_fetchrow = asyncpg.Connection.fetchrow
         original_fetch = asyncpg.Connection.fetch
@@ -496,7 +505,12 @@ def test_field_presentation_changes_preserve_unchanged_derived_caches(registry_d
             names,
         )
         if operation == 'type':
-            await datasets.set_field_type(1, 'detections', datasets.SetFieldTypeRequest(field_type='string'), USER)
+            # A list field changes type only where its values fit the new one (rule 1.12 of "a write keeps a field's
+            # type"): its record planted as text, as a type change by hand left one before, and changed back to list.
+            await database.execute(
+                "UPDATE dataset_fields SET field_type = 'string' WHERE dataset_id = 1 AND field_name = 'detections'",
+            )
+            await datasets.set_field_type(1, 'detections', datasets.SetFieldTypeRequest(field_type='list'), USER)
         else:
             await datasets.set_field_display_type(
                 1,

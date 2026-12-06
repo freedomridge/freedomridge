@@ -149,7 +149,9 @@ def test_inline_batches_resume_and_duplicate_modes(coco, monkeypatch):
     monkeypatch.setattr(common, "check_media", lambda client, sample_id, media=None: None)
     root, _ = coco
     samples = list(inat.iter_samples(root, 0, "all", Counter()))
-    stored, calls = {}, []
+    stored: dict[str, dict] = {}
+    calls: list[int] = []
+    sent_types = []
 
     class Client:
         def login(self, *args):
@@ -167,17 +169,15 @@ def test_inline_batches_resume_and_duplicate_modes(coco, monkeypatch):
         def __init__(self, *args, **kwargs):
             pass
 
-        def add_samples(self, batch, on_duplicate):
+        def add_samples(self, batch, on_duplicate, field_types=None):
             calls.append(len(batch))
+            sent_types.append(field_types)
             for sample in batch:
                 assert sample.location is not None
-                assert sample.embeddings == {"clip": [1.0, 2.0]}
+                assert sample.embeddings == ({} if args.skip_embeddings else {"clip": [1.0, 2.0]})
                 assert sample.metadata["species"]["label"]
                 stored[sample.filepath] = sample.to_dict()
             return {"ids": list(range(len(batch)))}
-
-        def get_schema(self):
-            return []
 
         def refresh_stats(self):
             pass
@@ -190,8 +190,9 @@ def test_inline_batches_resume_and_duplicate_modes(coco, monkeypatch):
     def encoder_factory(args):
         return lambda images: [[1.0, 2.0] for _ in images]
 
-    result = common.ingest(args, samples, {}, "test", encoder_factory=encoder_factory)
-    assert result["written"] == 2 and calls == [1, 1]
+    result = common.ingest(args, samples, inat.FIELD_TYPES, "test", encoder_factory=encoder_factory)
+    # Every batch names the fields' types, so a field's type never depends on what its first batch holds.
+    assert result["written"] == 2 and calls == [1, 1] and sent_types == [inat.FIELD_TYPES] * 2
 
     def no_encoder(args):
         pytest.fail("A completed rerun must not load CLIP")
@@ -203,6 +204,11 @@ def test_inline_batches_resume_and_duplicate_modes(coco, monkeypatch):
         common.ingest(args, samples, {}, "test", encoder_factory=no_encoder)
     args.on_duplicate = "update"
     assert common.ingest(args, samples, {}, "test", encoder_factory=encoder_factory)["written"] == 2
+    # An update with --skip-embeddings rewrites the samples, sends no vectors and never loads CLIP.
+    args.skip_embeddings = True
+    fresh = list(inat.iter_samples(root, 0, "all", Counter()))
+    assert common.ingest(args, fresh, {}, "test", encoder_factory=no_encoder)["written"] == 2
+    args.skip_embeddings = False
     # Partial/corrupt images are counted and can be retried after the writer finishes.
     stored.clear()
     path = Path(samples[0].filepath)

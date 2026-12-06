@@ -47,18 +47,25 @@ from backend.field_descriptions import (
 )
 from backend.field_registry import (
     LOCAL_PREFIX,
+    NAMED_TYPES,
     REQUEST_FULL_REFRESH,
     RESERVED_METADATA_KEYS,
+    SYSTEM_FIELDS,
     cached_distinct_values,
+    declared_types,
     field_stats,
+    fits,
     forget_definitions,
     invalidate_values,
+    judge,
     leftover_row_sql,
     lock_field_lifecycle,
     presentation_type,
     prune_fields,
+    refuse,
     refuse_column_keys,
     register_fields,
+    sent_back,
     unchanged_column_keys,
     validate_metadata,
 )
@@ -80,8 +87,10 @@ from .. import (
     class_rules,
     dataset_deletion,
     field_kinds,
+    field_types,
     field_usage,
     grain_reading,
+    image_metrics,
     job_queue,
     job_wait,
     list_fields,
@@ -105,6 +114,7 @@ from ..access import (
     require_dataset_access,
     require_level,
 )
+from ..api_errors import CodedHTTPException
 from ..assistant import guard as assistant_guard
 from ..assistant.rule import NEW_DATASET_CLOSED_SQL
 from ..database import db
@@ -2256,8 +2266,15 @@ async def _get_dataset_field_stats_impl(
     keypoint_fields = by_type['keypoints']
     heatmap_fields = by_type['heatmap']
     probability_fields = by_type['class_probabilities']
-    mask_overlay_fields = by_type['segmentation']
-    classification_fields = [name for name in by_type['classification'] if name not in cuboid_fields]
+    # The mask cache holds single masks and masks lists, told apart by the registered type (LIST_ONLY_CACHES). A field
+    # in the mask cache is no classification, whatever its type: a list stored before masks lists were read is still
+    # in the classification cache, which only grows on writes, until a full statistics refresh.
+    registered_lists = {stat['field_name'] for stat in stats if stat['field_type'] == 'list'}
+    masks_fields = [name for name in by_type['segmentation'] if name in registered_lists]
+    mask_overlay_fields = [name for name in by_type['segmentation'] if name not in registered_lists]
+    classification_fields = [
+        name for name in by_type['classification'] if name not in cuboid_fields and name not in by_type['segmentation']
+    ]
     classification_lists = {
         stat['field_name']
         for stat in stats
@@ -2270,6 +2287,7 @@ async def _get_dataset_field_stats_impl(
         | set(polyline_fields)
         | set(keypoint_fields)
         | classification_lists
+        | set(masks_fields)
         if f'{name}.label' not in registered_names
     )
     cached_labels = await asyncio.gather(
@@ -2282,6 +2300,7 @@ async def _get_dataset_field_stats_impl(
     heatmap_fields = [name for name in heatmap_fields if name in registered_names]
     probability_fields = [name for name in probability_fields if name in registered_names]
     mask_overlay_fields = [name for name in mask_overlay_fields if name in registered_names]
+    masks_fields = [name for name in masks_fields if name in registered_names]
     cuboid_fields = [name for name in cuboid_fields if name in registered_names]
     keypoint_fields = [name for name in keypoint_fields if name in registered_names]
     detection_fields = [name for name in detection_fields if name in registered_names]
@@ -2409,6 +2428,17 @@ async def _get_dataset_field_stats_impl(
             },
         )
 
+    # Masks lists: a list of {maskPath, label, id, ...}, one Overlays entry each, with the opacity a single mask's
+    # field has (its overlay config). Its labels are `<field>.label`, above.
+    for masks_field in masks_fields:
+        schema.append(
+            {
+                "name": masks_field,
+                "type": "masks",
+                "config": _overlay_cfgs.get(masks_field),
+            },
+        )
+
     # Classification overlay fields — named metadata keys holding {"label": ...}
     # objects (single Classification or a Classifications list). Emitted as
     # type="classification" so the sidebar Overlays section renders a toggle row;
@@ -2446,7 +2476,7 @@ async def _get_dataset_field_stats_impl(
     field_schemas: Dict[str, Dict[str, Any]] = {}  # field_name -> field_schema
 
     heatmap_field_set = set(heatmap_fields)
-    mask_overlay_field_set = set(mask_overlay_fields)
+    mask_overlay_field_set = set(mask_overlay_fields) | set(masks_fields)
     keypoint_field_set = set(keypoint_fields)
     classification_field_set = set(classification_fields)
 
@@ -2691,7 +2721,7 @@ async def _get_dataset_field_stats_impl(
         if stat['field_name'] in heatmap_field_set or stat['field_name'] in probability_fields:
             continue  # Already emitted above as an overlay; would otherwise appear as "string"
         if stat['field_name'] in mask_overlay_field_set:
-            continue  # Already emitted above as a segmentation overlay; would otherwise appear as "dict"
+            continue  # Already emitted above as a segmentation or masks overlay; would otherwise appear as "dict"
         if stat['field_name'] in classification_field_set and not stat['is_promoted']:
             continue  # Emitted above as a classification overlay (promoted → kept as a normal field)
         if stat['field_name'] in dataset_media_fields:
@@ -3356,10 +3386,18 @@ async def set_field_type(
     field_name: str,
     request: SetFieldTypeRequest,
     user: dict = Depends(require_level('edit')),
+    wait: bool = True,
 ):
-    """Explicitly change a metadata declaration without rewriting stored values or indexes."""
+    """Change a metadata field's type (rule 1.12, backend/field_types.py): a stored value that fits the new type stays,
+    one that converts to it is converted, and the change is refused (422 type_change_refused) while one does neither.
+    Done in the request when it converts nothing or its dataset is small (field_types.small); a larger one is a job,
+    answered as the app's other jobs are: its result within five seconds, or 202 {job_id, state}."""
+    from .. import bulk_jobs
+
     _validate_field_name(field_name)
+    started = _time.monotonic()
     assert db.pool is not None
+    job = None
     async with db.pool.acquire() as conn:
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
@@ -3369,26 +3407,30 @@ async def set_field_type(
             if current['origin'] != 'metadata':
                 raise HTTPException(status_code=400, detail='Only metadata field types can be changed')
             if current['field_type'] == request.field_type:
-                return {'status': 'ok', 'field_name': field_name, 'field_type': request.field_type}
+                return field_types.answered(field_name, request.field_type, 0)
             if current['is_promoted']:
                 raise HTTPException(status_code=409, detail='Remove the field index before changing its type')
-            await conn.execute(
-                'UPDATE dataset_fields SET field_type = $3, display_type = NULL, overlay_config = NULL '
-                'WHERE dataset_id = $1 AND field_name = $2',
-                id,
-                field_name,
-                request.field_type,
-            )
-            await conn.execute(
-                'DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2',
-                id,
-                field_name,
-            )
-            await conn.execute(
-                REQUEST_FULL_REFRESH,
-                id,
-            )
-    return {'status': 'ok', 'field_name': field_name, 'field_type': request.field_type}
+            # As a version restore: a bulk job's values were judged by the type the field had when it was asked
+            # for, a stopped one's too, so the type stays until it is done or discarded; a type change of another
+            # field still converting counts too.
+            await bulk_jobs.require_no_pending_bulk(conn, id)
+            converting = await field_types.judge(conn, id, field_name, current['field_type'], request.field_type)
+            if not converting or await field_types.small(conn, id):
+                converted = await field_types.convert(conn, id, field_name, request.field_type) if converting else 0
+                await field_types.change_record(conn, id, field_name, request.field_type)
+            else:
+                job = await field_types.submit(
+                    conn,
+                    id,
+                    user['id'],
+                    field_name,
+                    current['field_type'],
+                    request.field_type,
+                    converting,
+                )
+    if job is None:
+        return field_types.answered(field_name, request.field_type, converted)
+    return await job_wait.answer(db.pool, job, started, user=user, wait=wait)
 
 
 class SetDisplayTypeRequest(BaseModel):
@@ -4050,6 +4092,11 @@ async def get_dataset_schema(
         for stat in cached_stats:
             if stat['field_name'] == cache:
                 vector_types.update({name: DISCOVERY_TYPES[cache] for name in stat['unique_values'] or []})
+    # A masks list: a member of the mask cache registered `list`, as the sidebar's fields give it.
+    registered_lists = {stat['field_name'] for stat in cached_stats if stat['field_type'] == 'list'}
+    for stat in cached_stats:
+        if stat['field_name'] == '__mask_overlay_fields__':
+            vector_types.update({name: 'masks' for name in stat['unique_values'] or [] if name in registered_lists})
 
     # Track which field names are already in schema to avoid duplicates
     schema_names = {f['name'] for f in schema}
@@ -8737,6 +8784,10 @@ def _validate_hash_hex(field_name: str, hash_hex: str) -> None:
         raise HTTPException(status_code=422, detail=f"hashes['{field_name}'] must be a non-empty hex string")
 
 
+# A number as a number field's listed values hold it: JSON's text of it as PostgreSQL writes it, with no exponent.
+_LISTED_NUMBER = re.compile(r'-?(0|[1-9][0-9]*)(\.[0-9]+)?')
+
+
 def _merge_batch_field_stats(stats: Dict[str, Any], current: Optional[Any]) -> tuple:
     """Merge measurements using the registry's declared type, never inferring a new type.
 
@@ -8770,8 +8821,10 @@ def _merge_batch_field_stats(stats: Dict[str, Any], current: Optional[Any]) -> t
         # Calculate new unique values (limit to 100 to prevent bloat)
         uniques_list = list(stats['unique_values'])
         if current and current['unique_values']:
-            # Combine and deduplicate
-            combined = set(current['unique_values'])
+            # Combine and deduplicate. A number field lists numbers only: a kept item that is no number (a text an
+            # older refresh listed) is left out, never read as one (the upsert casts only this write's own values).
+            kept = current['unique_values']
+            combined = set(kept if field_type != 'number' else filter(_LISTED_NUMBER.fullmatch, kept))
             combined.update(stats['unique_values'])
             uniques_list = list(combined)
 
@@ -8788,6 +8841,30 @@ def _merge_batch_field_stats(stats: Dict[str, Any], current: Optional[Any]) -> t
             new_uniques = None
 
     return field_type, new_min, new_max, new_uniques
+
+
+def _named_field_types(payload: Any, list_columns: Collection[str]) -> Dict[str, str]:
+    """The types a request that adds samples names for its fields (`field_types`: field name to a type), which a field
+    with no type yet takes (field_registry.register_fields). Anything else there is a malformed request (422, nothing
+    written). A name that is no metadata field (a sample's own, a derived one, a list column, a mirror's own) is passed
+    over, so one map can go with every batch."""
+    named = payload.get('field_types') if isinstance(payload, dict) else None
+    if named is None:
+        return {}
+    if not isinstance(named, dict) or not all(isinstance(kind, str) and kind in NAMED_TYPES for kind in named.values()):
+        raise HTTPException(
+            status_code=422,
+            detail='field_types names a type for each field it lists: an object of field name to one of '
+            f"{', '.join(sorted(NAMED_TYPES))}",
+        )
+    return {
+        name: kind
+        for name, kind in named.items()
+        if name not in list_columns
+        and name not in SYSTEM_FIELDS
+        and name not in RESERVED_METADATA_KEYS
+        and not name.startswith(LOCAL_PREFIX)
+    }
 
 
 @router.post("/datasets/{id}/samples", dependencies=[Depends(require_dataset_access)])
@@ -8851,6 +8928,7 @@ async def add_samples(id: int, payload: Any = Body(...), user: dict = Depends(re
     batch_array_fields = sorted(
         {name for sample in samples for name in (sample.array_fields or {}) if name in valid_array_cols},
     )
+    field_types = _named_field_types(payload, valid_array_cols)
     for sample in samples:
         for name, value in (sample.hashes or {}).items():
             _validate_hash_hex(name, value)
@@ -8885,6 +8963,7 @@ async def add_samples(id: int, payload: Any = Body(...), user: dict = Depends(re
                 on_duplicate,
                 batch_array_fields,
                 replace_tags,
+                field_types,
             )
             measured = await conn.fetchval('SELECT initialized FROM dataset_stats_state WHERE dataset_id = $1', id)
 
@@ -8952,14 +9031,16 @@ async def add_samples(id: int, payload: Any = Body(...), user: dict = Depends(re
                     current = existing_map.get(key)
                     upsert_type, new_min, new_max, new_uniques = _merge_batch_field_stats(stats, current)
 
-                    # Perform Upsert
+                    # Perform Upsert. A number field's own values ($9, written by json.dumps) are cast to be listed
+                    # as the refresh lists them; a kept item never is (_merge_batch_field_stats).
                     await conn.execute(
                         """
                         INSERT INTO dataset_field_stats (dataset_id, field_name, field_type, sample_count,
                                                          min_value, max_value, unique_values, values_complete)
                         VALUES ($1, $2, $3::varchar, $4, $5, $6,
                                 CASE WHEN $3::varchar = 'number' AND $7::text[] IS NOT NULL THEN
-                                    ARRAY(SELECT DISTINCT value::jsonb #>> '{}'
+                                    ARRAY(SELECT DISTINCT CASE WHEN value = ANY($9::text[])
+                                                               THEN value::jsonb #>> '{}' ELSE value END
                                           FROM unnest($7::text[]) value ORDER BY 1)
                                     ELSE $7::text[] END, $8)
                         ON CONFLICT (dataset_id, field_name)
@@ -8984,6 +9065,7 @@ async def add_samples(id: int, payload: Any = Body(...), user: dict = Depends(re
                             and stats['compatible']
                             and new_uniques is not None,
                         ),
+                        sorted(stats['unique_values']),
                     )
 
     if on_duplicate == 'error' and existing_ids:
@@ -9196,6 +9278,15 @@ async def update_sample(
                         detail=[{'type': 'value_error', 'loc': ['body', 'metadata'], 'msg': f'Value error, {error}'}],
                     ) from None
                 metadata = {key: value for key, value in metadata.items() if key not in kept}
+                # A write keeps a field's type (field_registry.judge); a value sent back as stored isn't judged.
+                declared = await declared_types(conn, id, metadata)
+                refuse(
+                    sent_back(
+                        judge(declared, [(sample_id, metadata)]),
+                        {(sample_id, key): value for key, value in (existing['metadata'] or {}).items()},
+                    ),
+                    'id',
+                )
 
             # Build update query dynamically
             updates = []
@@ -9264,6 +9355,8 @@ async def update_sample(
                             if key not in (request.remove_metadata_keys or [])
                         },
                     ],
+                    None,
+                    declared,  # judged
                 )
             if metadata is not None or request.remove_metadata_keys:
                 await append_discovery(conn, id, [merged_metadata])
@@ -9305,6 +9398,8 @@ async def _update_local_fields(
         )
         if not found:
             raise HTTPException(status_code=404, detail="Sample not found")
+        declared = await local_writes.declared_types(conn, id, values)
+        refuse(judge(declared, [(sample_id, values)], local=True), 'id')
         await conn.execute(
             """UPDATE samples SET local_metadata = (local_metadata || $3::jsonb) - $4::text[],
                                   local_tags = COALESCE($5::text[], local_tags)
@@ -9316,7 +9411,7 @@ async def _update_local_fields(
             tags,
         )
         written = {name: value for name, value in values.items() if name not in remove}
-        await local_writes.register(conn, id, [written])
+        await local_writes.register(conn, id, [written], judged=declared)
         if tags is not None:
             await local_writes.register_tags(conn, id, tags, user['id'])
         await local_writes.finish(conn, id, [*written, *(['tags'] if tags is not None else [])], remove)
@@ -9819,6 +9914,10 @@ async def bulk_set_metadata(id: int, request: BulkSetRequest, user: dict = Depen
                 id,
                 sample_ids,
             )
+            # A write keeps a field's type (field_registry.judge); one value set on many counts once a sample named.
+            sent: List[tuple] = list(patches.items()) if patches is not None else [(sample_ids[0], request.metadata)]
+            declared = await declared_types(conn, id, {name for _, patch in sent for name in patch})
+            refuse(judge(declared, sent), 'id', each=1 if patches is not None else len(set(sample_ids)))
             if patches is None:
                 status = await conn.execute(
                     """UPDATE samples
@@ -9845,7 +9944,7 @@ async def bulk_set_metadata(id: int, request: BulkSetRequest, user: dict = Depen
                 updated = len(written)
                 written_metadata = [patches[row['id']] for row in written]
             if updated:
-                await register_fields(conn, id, written_metadata)
+                await register_fields(conn, id, written_metadata, None, declared)  # judged by `declared`
                 await append_discovery(conn, id, written_metadata)
                 await invalidate_values(
                     conn,
@@ -9909,6 +10008,11 @@ async def _bulk_set_local(id: int, request: BulkSetRequest, user: dict) -> Any:
             id,
             sample_ids,
         )
+        sent: List[tuple] = (
+            list(patches.items()) if patches is not None else [(first, values) for first in sample_ids[:1]]
+        )
+        declared = await local_writes.declared_types(conn, id, {name for _, patch in sent for name in patch})
+        refuse(judge(declared, sent, local=True), 'id', each=1 if patches is not None else len(set(sample_ids)))
         if patches is None:
             status = await conn.execute(
                 """UPDATE samples SET local_metadata = (local_metadata || $1::jsonb) - $2::text[]
@@ -9933,7 +10037,7 @@ async def _bulk_set_local(id: int, request: BulkSetRequest, user: dict) -> Any:
             updated = len(rows)
             written = [patches[row['id']] for row in rows]
         if updated:
-            await local_writes.register(conn, id, written)
+            await local_writes.register(conn, id, written, judged=declared)
         await local_writes.finish(conn, id, {name for patch in written for name in patch}, remove)
         await local_writes.prune(conn, id, remove)
     return {"updated_count": updated, "message": f"Updated this server's own fields for {updated} samples"}
@@ -10038,8 +10142,11 @@ async def _check_field_target(
         raise HTTPException(status_code=400, detail=str(error)) from None
     if new_name == field_name:
         raise HTTPException(status_code=400, detail="new_name is the field's current name")
+    # Called with a connection, it holds the gate: only then are the target's kept values judged, which refuses before
+    # anything is made. The unlocked pre-checks before it don't scan them.
+    gated = connection is not None
     connection = connection or db
-    source = await _definition(connection, dataset_id, field_name, 'origin')
+    source = await _definition(connection, dataset_id, field_name, 'origin, field_type')
     if source is None:
         raise HTTPException(status_code=404, detail=f"Field '{field_name}' is not registered")
     if source['origin'] != 'metadata':
@@ -10074,7 +10181,74 @@ async def _check_field_target(
         # Its index casts the OLD values' type (e.g. ::float); writing the new values through it
         # can fail half-way. Demoting first makes the overwrite a plain data change.
         raise HTTPException(status_code=409, detail=f"Field '{new_name}' is promoted (indexed); demote it first")
+    if taken and gated:
+        await _refuse_kept_misfits(connection, dataset_id, field_name, new_name, source['field_type'])
     return _FieldTarget(bool(taken), target if target_origin == 'system' else None)
+
+
+# The values a rename or clone's target keeps that don't fit the type it takes (field_registry.fits), decided in SQL
+# by their JSON kind; null fits every type. A datetime is a text SQL's instant rule reads, but at either end of the
+# years Python's rule (datetimes.py, the one a write uses) may read none where SQL reads one: those few texts are
+# decided by fits.
+_DOES_NOT_FIT = {
+    'number': "jsonb_typeof(value) NOT IN ('number', 'null')",
+    'boolean': "jsonb_typeof(value) NOT IN ('boolean', 'null')",
+    'string': "jsonb_typeof(value) IN ('array', 'object')",
+    'list': "jsonb_typeof(value) NOT IN ('array', 'null')",
+    'object': "jsonb_typeof(value) NOT IN ('object', 'null')",
+    'datetime': "jsonb_typeof(value) <> 'null' "
+    "AND (jsonb_typeof(value) <> 'string' OR metadata_instant_v1(value #>> '{}') IS NULL)",
+}
+_DATETIME_EDGE = (
+    "jsonb_typeof(value) = 'string' AND metadata_instant_v1(value #>> '{}') IS NOT NULL "
+    "AND (value #>> '{}') ~ '^(0001|9999)-'"
+)
+
+
+async def _refuse_kept_misfits(connection, dataset_id: int, field_name: str, new_name: str, field_type: str) -> None:
+    """A rename or a clone with overwrite: the samples without the field keep their values of new_name, which takes
+    the field's type. One of them that doesn't fit it refuses the operation (422, overwrite_does_not_fit). Nothing is
+    converted: the way through is to clear new_name first, or not to overwrite. One statement counts them and names
+    the first, in the database; only a datetime's texts at the ends of the years are read here, and judged."""
+    if field_type not in _DOES_NOT_FIT:
+        return  # unknown: no value of the field yet, and the target takes no type
+    kept = (
+        'SELECT id, filepath, metadata->$2 AS value FROM samples '
+        'WHERE dataset_id = $1 AND metadata ? $2 AND NOT metadata ? $3'
+    )
+    found = await connection.fetchrow(
+        f'SELECT count(*) OVER () AS count, id, filepath FROM ({kept}) kept WHERE {_DOES_NOT_FIT[field_type]} '
+        'ORDER BY id LIMIT 1',
+        dataset_id,
+        new_name,
+        field_name,
+    )
+    count, first = (found['count'], (found['id'], found['filepath'])) if found is not None else (0, None)
+    if field_type == 'datetime':
+        edge = await connection.fetch(
+            f'SELECT id, filepath, value FROM ({kept}) kept WHERE {_DATETIME_EDGE}',
+            dataset_id,
+            new_name,
+            field_name,
+        )
+        misfits = [(row['id'], row['filepath']) for row in edge if not fits(field_type, row['value'])]
+        count += len(misfits)
+        first = min([first, *misfits] if first is not None else misfits, default=None)
+    if count and first is not None:
+        sample_id, filepath = first
+        raise CodedHTTPException(
+            422,
+            f"Nothing was changed: '{new_name}' would keep {count} value{'s' if count != 1 else ''} that "
+            f"{'does' if count == 1 else 'do'} not fit {field_type}, the type it takes from '{field_name}', e.g. "
+            f"sample '{filepath}' (id {sample_id}). Clear '{new_name}' first, or don't pass overwrite.",
+            'overwrite_does_not_fit',
+            body={
+                'field': new_name,
+                'type': field_type,
+                'count': count,
+                'sample': {'id': sample_id, 'filepath': filepath},
+            },
+        )
 
 
 async def _land_on_placeholder(connection, dataset_id: int, name: str, placeholder) -> None:
@@ -10179,6 +10353,10 @@ async def rename_field(
     async with db.pool.acquire() as conn, _field_index_operation(conn, id, index_ddl=promoted or rebuilding):
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
+            await field_types.refuse_while_converting(conn, id, [field_name, request.new_name])  # rule 1.12
+            # Not while image metrics are computed into one of the names (backend/image_metrics.py, rule 2.6).
+            await image_metrics.refuse_while_running(conn, id, 'rename', field_name, request.new_name)
+            await image_metrics.pause_point(image_metrics.FIELD_OPERATION)
             target_had_values, placeholder = await _check_field_target(
                 id,
                 field_name,
@@ -10275,6 +10453,10 @@ async def clone_field(
     async with db.pool.acquire() as conn:
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True, wait=False)
+            await field_types.refuse_while_converting(conn, id, [field_name, request.new_name])  # rule 1.12
+            # Not while image metrics are computed into the new name (backend/image_metrics.py, rule 2.6).
+            await image_metrics.refuse_while_running(conn, id, 'clone', field_name, request.new_name)
+            await image_metrics.pause_point(image_metrics.FIELD_OPERATION)
             target_had_values, placeholder = await _check_field_target(
                 id,
                 field_name,
@@ -10361,6 +10543,10 @@ async def clear_field(
     async with db.pool.acquire() as conn, _field_index_operation(conn, id, index_ddl=promoted or rebuilding):
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
+            await field_types.refuse_while_converting(conn, id, [field_name])  # rule 1.12
+            # Not while image metrics are computed into it (backend/image_metrics.py, rule 2.6).
+            await image_metrics.refuse_while_running(conn, id, 'clear', field_name)
+            await image_metrics.pause_point(image_metrics.FIELD_OPERATION)
             registration = await _definition(conn, id, field_name, 'origin, is_promoted')
             if registration is not None and registration['is_promoted'] and not promoted:
                 raise HTTPException(status_code=409, detail='The field was just indexed; retry')

@@ -73,6 +73,13 @@ its own migrations, and they talk only through the follower API. So:
   have it.
   From 2.11.0 a datetime filter can count differently on each side until both run it
   ([Upgrading to 2.11.0](#upgrading-to-2110)).
+- **A mirror's images under the primary's media limits come with the PRIMARY's release**
+  ([Followers](FOLLOWERS.md#reaching-the-primary)): its proxy gives a follower's image requests those limits once the
+  primary runs a release that has them and its proxy configuration is rendered and loaded again. A changed
+  `nginx.conf` is rendered only when nginx starts, so after the upgrade run
+  `docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate nginx`. A follower that upgrades alone
+  gains nothing from it. A follower passing a primary's refusal on as a refusal (429 or 503 with a `Retry-After`,
+  where it answered 502) comes with the follower's own release.
 - **Lassos across 2.11.** A lasso drawn on 2.11 records its map's layout (`layout_id`) and, until 2.12, its model
   (`model_id`) beside it, so a follower on 2.10.x or earlier, which refuses a whole-image lasso without a model on a
   map its primary re-fitted, still accepts it in a relayed search. 2.12 stops writing `model_id`: upgrade followers
@@ -105,6 +112,183 @@ with the same reason in `pending_migrations`. Upgrade in two steps, each with th
 
 The launcher upgrades a folder from 2.14.0 only, and otherwise says to run `npx freedomridge@2.14.0` first.
 A backup taken before 2.14.0 is restored the same way: restore it with the 2.14.0 checkout, then upgrade.
+
+## Stored values made to fit their types (migration 0046)
+
+From this release a value that does not fit its field's type is refused at the write
+([SDK.md](SDK.md#a-value-must-fit-its-fields-type)). A database from before it may hold such values: a text in a number
+field, a list field whose values are texts. Once, when the database comes to this release, migration
+`0046_stored_values_fit.sql` makes them fit, for every registered metadata field of every dataset (on a follower, its
+mirrors' own `@local.` fields; the rest of a mirror is its primary's, and comes from the primary's repair by the sync).
+It decides each field on its values as stored, and only then changes anything:
+
+1. **Every value fits the field's type or converts to it** (a text written as a plain decimal number in a number
+   field, `"true"` and `"false"` in a yes/no field): the type stays, and each value that converts is converted where it
+   lies, as a write stores it (`"4.50"` becomes 4.5). A field whose values all fit is not touched.
+2. **Else one type takes every value as stored:** the field takes that type and no sample is touched, a `"4"` among
+   texts included. The type is the one a first write of those values would give: the kind they share, or `string` for
+   single values of more than one kind (`"CC BY 2.0"` among numbers, `""` among dates); `list` where every value is a
+   list. As a type change by hand: the field's display type, map overlay and statistics are forgotten, and a promoted
+   field loses its index (Dataset Settings > Indexes builds it again).
+3. **Else no type takes them all** (a list or an object beside values of another sort): the field is left as it is,
+   its type and every value, and named. No write fails because of it. A copy of the dataset (`add_samples_from`, the
+   instance sync) is refused while the field holds such values: a copy writes them again, and a write is judged. The
+   way out is the field's owner's: clear the field, or write its values again as one sort.
+
+The runner prints a line a field it changes or leaves, and a total:
+
+```
+Applying 0046_stored_values_fit.sql...
+  dataset 3 (coco), field license: number becomes string, no value converted
+  dataset 3 (coco), field n: stays number; values converted: 2
+  dataset 3 (coco), field note: left as string (no one type takes its values), holds list 1, string 41619
+  datasets read: 4; fields repaired: 2 (rows rewritten: 2); fields left as they are: 1
+```
+
+A dataset it changed is asked a full statistics refresh, which runs once the app is up. Run again (the migration is
+recorded once, but the same function runs in every version restore), it finds nothing to do. A backup taken before
+this release and restored onto it is repaired by the same step 4.
+
+- **How long:** it reads every sample of every dataset, about 70 microseconds a sample of 50 fields, and rewrites
+  only the rows that hold a value to convert, about 0.2 ms a row; a dataset with a field that changes type or is left
+  is read a second time for that field. Measured on 200,000 samples of 50 fields (about 1 KB of metadata a sample):
+  14 s when nothing is at fault, 68 s when every row holds texts to convert and one field changes type. It grows in
+  step with the rows: a million samples take five times as long.
+- **Disk:** each rewritten row is a new row version, as any edit of its metadata: about 1.7 KB more in `samples` and
+  its indexes a row (338 MB for the 200,000 rows above), and about 14 KB of WAL a row (2.8 GB), kept until the next
+  checkpoint (longer if WAL is archived or a replica lags). VACUUM reuses the space later; plain VACUUM gives none back
+  to the disk.
+- **WAL when there is nothing to repair:** with data checksums on (PostgreSQL 18's default for a new database), reading
+  a row for the first time since it was written also writes its page to WAL. On a database loaded or changed since its
+  last VACUUM, the migration can write up to the size of `samples` in WAL even when it repairs nothing:
+  `SELECT pg_size_pretty(pg_table_size('samples'))` gives the most. Measured: a run with nothing to repair right after
+  200,000 rows were rewritten wrote 456 MB (about those rows' pages), and the next run wrote less than 1 MB, as on a
+  long-lived database whose rows have been read or vacuumed since they were written. With checksums off and
+  `wal_log_hints` off it writes none.
+- **With the app stopped** (step 4): a promoted field that changes type has its index dropped there and then, which
+  needs `samples` to itself for a moment. It gives up after 2 s waiting for a lock; nothing has changed then: run step
+  4 again.
+- **Followers:** a primary's repair is in the feed its followers read, as any edit is: each follower fetches the
+  changed samples and field types at its next sync.
+
+Before the upgrade, this read-only query lists what it will do: each field it changes or leaves, with how many rows it
+rewrites and the kinds of value the field holds. Run it in `psql` against the database (step 2's backup is a good
+place):
+
+```sql
+-- What migration 0046 will do: each field it changes or leaves. Read-only.
+WITH fields AS (
+    SELECT f.dataset_id, f.field_name, f.field_type, m.dataset_id IS NOT NULL AS mirrored,
+           CASE WHEN m.dataset_id IS NOT NULL THEN substr(f.field_name, 8) ELSE f.field_name END AS field_key
+    FROM dataset_fields f
+    JOIN datasets d ON d.id = f.dataset_id AND NOT d.deleting
+    LEFT JOIN mirrors m ON m.dataset_id = f.dataset_id
+    WHERE CASE WHEN m.dataset_id IS NOT NULL THEN f.origin = 'local' AND f.field_name LIKE '@local.%'
+               ELSE f.origin = 'metadata' AND f.field_name NOT LIKE '@local.%'
+                    AND f.field_name <> ALL (ARRAY['__classification_fields__', '__cuboid_fields__',
+                        '__detection_fields__', '__heatmap_fields__', '__keypoint_fields__', '__mask_overlay_fields__',
+                        '__polyline_fields__', '__probability_fields__', 'created_at', 'dataset_id', 'detections.label',
+                        'filepath', 'ground_truth.label', 'id', 'last_modified_at', 'media_type', 'polygons.label',
+                        'predictions.label', 'segmentation.labels', 'tags']) END
+), stored AS (
+    SELECT fl.dataset_id, fl.field_name, fl.field_type,
+           (CASE WHEN fl.mirrored THEN s.local_metadata ELSE s.metadata END) -> fl.field_key AS value
+    FROM fields fl JOIN samples s ON s.dataset_id = fl.dataset_id
+), judged AS (
+    SELECT dataset_id, field_name, field_type, kind,
+           CASE WHEN kind = 'number out of range' THEN FALSE
+                WHEN field_type = 'unknown' THEN TRUE
+                WHEN field_type = 'string' THEN kind IN ('string', 'datetime', 'number', 'boolean')
+                ELSE kind = field_type END AS fits,
+           CASE WHEN field_type = 'boolean' THEN text IN ('true', 'false')
+                WHEN field_type <> 'number' OR kind <> 'string' THEN FALSE
+                WHEN text !~ '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$' THEN FALSE
+                WHEN pg_input_is_valid(text, 'float8') THEN TRUE
+                ELSE strpos(text, '.') > 0 AND abs(text::NUMERIC) < 1 END AS converts
+    FROM (SELECT dataset_id, field_name, field_type,
+                 CASE jsonb_typeof(value)
+                     WHEN 'number' THEN CASE WHEN abs(value::NUMERIC) < 1e308
+                                                  OR pg_input_is_valid(value::NUMERIC::TEXT, 'float8')
+                                             THEN 'number' ELSE 'number out of range' END
+                     WHEN 'boolean' THEN 'boolean'
+                     WHEN 'string' THEN CASE WHEN metadata_instant_v1(value #>> '{}') BETWEEN
+                                                  '0001-01-01 00:00:00+00' AND '9999-12-31 23:59:59.999999+00'
+                                             THEN 'datetime' ELSE 'string' END
+                     WHEN 'array' THEN 'list'
+                     WHEN 'object' THEN 'object'
+                 END AS kind,
+                 CASE WHEN jsonb_typeof(value) = 'string' THEN value #>> '{}' END AS text
+          FROM stored WHERE jsonb_typeof(value) <> 'null') v
+), counted AS (
+    SELECT dataset_id, field_name, field_type,
+           count(*) FILTER (WHERE NOT fits AND converts) AS converting,
+           count(*) FILTER (WHERE NOT fits AND NOT converts) AS refused,
+           array_agg(DISTINCT kind ORDER BY kind) AS kinds
+    FROM judged GROUP BY dataset_id, field_name, field_type
+)
+SELECT dataset_id, field_name, field_type,
+       CASE WHEN field_type <> 'unknown' AND refused = 0 THEN 'stays ' || field_type
+            WHEN kinds <@ ARRAY['list'] THEN 'becomes list'
+            WHEN kinds <@ ARRAY['object'] THEN 'becomes object'
+            WHEN kinds <@ ARRAY['boolean', 'datetime', 'number', 'string'] THEN
+                'becomes ' || CASE WHEN cardinality(kinds) = 1 THEN kinds[1] ELSE 'string' END
+            ELSE 'left as it is' END AS repair,
+       CASE WHEN field_type <> 'unknown' AND refused = 0 THEN converting ELSE 0 END AS rows_rewritten,
+       kinds
+FROM counted
+WHERE converting > 0 OR refused > 0 OR field_type = 'unknown'
+ORDER BY dataset_id, field_name;
+```
+
+A row is a field: `stays number` with its rows rewritten (a row holding two such fields is rewritten once, so the
+upgrade's own total can be lower), `becomes string`, or `left as it is`. No row: nothing to do.
+
+To find the values a field holds of another sort than the one it should hold, before or after the upgrade (the
+`"CC BY 2.0"` that will make a number field a text field, or what a field the upgrade left holds), this read-only query
+lists each sample that holds one, by id and filepath. It reads a value as the repair does: a datetime is a text the
+datetime rule reads as an instant within years 1 to 9999, a number no 64-bit float holds is of no sort, and a mirror's
+own field is named with its `@local.` prefix. Set the dataset's id, the field and the sort (`number`, `string`,
+`boolean`, `datetime`, `list` or `object`) first:
+
+```sql
+\set dataset 3
+\set field 'license'
+\set sort 'number'
+-- Each sample of the dataset whose value of the field is not of that sort. Read-only.
+SELECT s.id, s.filepath, v.value
+FROM samples s
+CROSS JOIN LATERAL (SELECT CASE WHEN starts_with(:'field', '@local.') THEN s.local_metadata -> substr(:'field', 8)
+                                ELSE s.metadata -> :'field' END AS value) v
+WHERE s.dataset_id = :dataset
+  AND jsonb_typeof(v.value) <> 'null'
+  AND NOT COALESCE(CASE jsonb_typeof(v.value)
+      WHEN 'number' THEN :'sort' IN ('number', 'string')
+                         AND (abs(v.value::NUMERIC) < 1e308 OR pg_input_is_valid(v.value::NUMERIC::TEXT, 'float8'))
+      WHEN 'string' THEN :'sort' = 'string'
+                         OR (:'sort' = 'datetime'
+                             AND COALESCE(metadata_instant_v1(v.value #>> '{}') BETWEEN
+                                 '0001-01-01 00:00:00+00' AND '9999-12-31 23:59:59.999999+00', FALSE))
+      WHEN 'boolean' THEN :'sort' IN ('boolean', 'string')
+      WHEN 'array' THEN :'sort' = 'list'
+      WHEN 'object' THEN :'sort' = 'object'
+  END, FALSE)
+ORDER BY s.id;
+```
+
+Fix them in the app or with the SDK (`set_values_per_sample`), or clear them, then change the field's type: a type
+change converts what converts and refuses what does not ([SDK.md](SDK.md#a-value-must-fit-its-fields-type)).
+
+## The media cache's damaged files (3.1.0)
+
+Before 3.1.0 a file in the server's media cache could be saved empty, or cut off at a whole number of MiB, when a
+browser left in the middle of the image ([CHANGELOG](../CHANGELOG.md), Fixed). There is nothing for an operator to do:
+nobody searches the cache or deletes anything by hand. An empty file is read again from storage on its first request
+and replaced by the whole one; a file whose size is a whole number of MiB is checked against storage's length (a
+one-byte read) before it is served or made into a thumbnail, and read again when the two differ. Where storage does not
+answer that question, the file is served as before and nothing made from it is kept. A browser that already holds a
+bad answer keeps it for up to an hour; a reload mends it. A mirror checks its copies of its primary's files the same
+way, asking the primary; a mirror upgraded before its primary keeps a short file the two agree on until the primary is
+upgraded too.
 
 ## Upgrading to 2.11.0
 

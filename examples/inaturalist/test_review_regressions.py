@@ -70,7 +70,6 @@ def backend(monkeypatch, tmp_path):
     dataset = Mock(_id=7)
     dataset.compute_visualization.return_value = {'fit_sample_size': 2, 'reduced': 2}
     dataset.add_samples.side_effect = [{"ids": [101]}, {"ids": [102]}]
-    dataset.get_schema.return_value = []
     dataset.lookup_samples.side_effect = lambda field, paths: client.lookup_samples(7, field, paths)
     import fridge
 

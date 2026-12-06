@@ -20,7 +20,7 @@ pip install -e "python/[all]"
 | `huggingface-embeddings` | `compute_embeddings(model_source="huggingface")`: Transformers image models such as DINOv3 |
 | `patch-embeddings` | `compute_patch_embeddings` |
 | `hashes` | `compute_hashes` |
-| `metrics` | `compute_metrics` |
+| `metrics` | nothing more: `compute_metrics` needs numpy and Pillow, both in the base install (the extra stays, so `pip install "freedomridge[metrics]"` keeps working) |
 | `quality` | scikit-learn, for `compute_visualization(method="pca"` or `"tsne")` (`embeddings` already pulls it in) |
 | `all` | all of the above |
 
@@ -185,7 +185,7 @@ dataset.created_at     # Creation timestamp (ISO-8601 string)
 
 #### Dataset Methods
 
-##### `add_samples(samples: list[Sample], on_duplicate="error", *, replace_tags=False) -> dict`
+##### `add_samples(samples: list[Sample], on_duplicate="error", *, replace_tags=False, field_types=None) -> dict`
 
 Add samples to the dataset. Always takes a **list** (there is no `add_sample`
 singular — wrap a single sample in a list). Returns a dict including the created
@@ -196,6 +196,13 @@ leaves out is kept ([list fields](#list-fields-in-a-column-of-their-own)), and `
 **merged** (union) — re-ingesting a sample never erases tags added in the app. Use a sample `save()` or bulk-set to
 deliberately clear tags, or pass `replace_tags=True` with `on_duplicate="update"` to make
 an existing sample's tags exactly the ones sent, removing any others (tags added in the app too).
+Each value must fit its field's type, or convert to it without loss; a request holding one that doesn't writes
+nothing and raises `fridge.FieldTypeError` ([A value must fit its field's type](#a-value-must-fit-its-fields-type)).
+`field_types` names the type of fields, `{"plot_id": "number", "notes": "string"}`, one of `number`, `string`,
+`boolean`, `datetime`, `list` and `object`: a field the dataset has no type for yet takes the one named, whatever the
+batch holds (all null too), and its values are judged by it. So an importer whose first batch happens to hold only
+texts in a CSV column still makes it a number field, and naming `number` stores the column's `"4"` as 4. A field that
+has a type keeps it, a name that is no metadata field is passed over, and the same map can go with every batch.
 
 ```python
 from fridge import Sample
@@ -847,6 +854,85 @@ build), so it matches the data the same machine wrote; so is a `datetime` anywhe
 `lookup_samples` values. The server compares a datetime field's values as moments, whatever offset each was
 written with, and sorts the samples without one last ([Dataset management](DATASET_MANAGEMENT.md#dates-and-times)).
 
+#### A value must fit its field's type
+
+A field (a top-level metadata key) takes its type from the first write that carries it: the kind its values share,
+or `string` when they are of more than one kind. Every later write keeps that type. A value that fits it is stored
+as sent; a value of another kind is converted where nothing is lost, and refused where something would be:
+
+| field's type | fits | converted (and stored, counted and listed as) | refused, for example |
+|---|---|---|---|
+| `number` | a number (not true or false) | a text written as a plain decimal number: `"4"`, `"-3.5"`, `"4.0"`, `"4.50"`, `"-0"` become the number that same text sent as a JSON number is stored as (`4`, `-3.5`, `4.0`, `4.5`, `0`) | `"07"`, `" 4"`, `"+4"`, `"4."`, `".5"`, `"1e3"`, `"NaN"`, `""`, `true` |
+| `boolean` | true, false | exactly the texts `"true"` and `"false"` | `"True"`, `"yes"`, `1` |
+| `string` | any single value: a text, a number, true or false, each as sent | | a list, an object |
+| `datetime` | a text in the [datetime form](#dates-and-times) | | `""`, `"soon"`, a number |
+| `list` | a list | | anything else: no list is made from one value |
+| `object` | an object | | anything else |
+
+`null` is no value: it fits every type and unsets as before. Values inside a list or an object are not judged. A
+field with no type yet never converts, and a first write that mixes a list or an object with other kinds is refused
+(one that mixes single values makes a `string` field, each value as sent).
+
+A refused write writes **nothing** of its request: no sample, no field, no tag, no vector. The SDK raises
+`fridge.FieldTypeError`, a `requests.HTTPError` whose `fields` lists each field at fault, in name order: its
+`field` (a mirror's own with its `@local.` prefix), `type`, `count` (how many of the request's values don't fit), one
+`sample` (`{"filepath"}` when adding, `{"id"}` otherwise) and the `value` that sample sent (a longer one cut to the
+first 200 characters of its JSON text, as a text, with `value_shortened`). A value set on samples a filter finds has
+no `count` or `sample`; a first write's mix is `{"field", "type": None, "kinds"}`. Retrying won't pass: change the
+field's type, or clear the field, or fix the data.
+
+```python
+try:
+    dataset.add_samples(batch)
+except fridge.FieldTypeError as error:
+    for field in error.fields:
+        print(field["field"], field["type"], field.get("count"), field.get("sample"), field.get("value"))
+```
+
+- `add_samples` sends one request per call: an importer that sends batches has written the batches before the
+  refused one. A sample not written, being a duplicate (`"skip"`, `"error"`), is not judged.
+- A value sent back as the sample stores it is not judged (`save()` sends the whole metadata, `"update"` sends the
+  whole sample), so a sample holding a value from before this rule can still be saved with another field changed.
+- `set_values`, `set_values_per_sample` and `set_values_per_sample_multi` are judged when asked for, before any
+  sample is written; a value set on many samples counts once a sample named. Their request gives a new field its
+  type, in the schema at once, and a write before the job's first unit is judged by it; one that no sample holds
+  when the job ends, or when it is discarded, is forgotten again. Each unit judges what it writes by the field's type
+  then: a field cleared, or forgotten, and given another type by another write meanwhile fails the job with the 422's
+  answer in its error (that unit wrote nothing, those before it stay), and such a job can only be discarded. A
+  rename's or a clone's job fails the same way when its target has lost the type it took.
+- `add_samples_from` adds through `add_samples` and names, with each batch, the source's types of that batch's
+  fields: a view's are its dataset's, a version's its own. They are read once, at the start: a source field whose
+  type is changed while the copy runs is copied by the type read. So copied into a dataset that has none of its
+  fields, a source whose values fit their types is never refused, in whatever order and batches it is written, and
+  the copy's fields have the source's types. Into a dataset that has a field of another type, that type judges, and a
+  value that doesn't fit refuses its batch (the batches before it are written). A source that still holds a value
+  its own field doesn't take (one from before this rule, a mirror of an older primary, or a field the upgrade left) is
+  refused the same way, naming the field: fix it in the source. `python -m fridge.sync_between_instances` names the source's types the
+  same way.
+- Two writes that first give one field a type at once: one wins, and the other gets a 409 that the SDK retries; the
+  retry is judged by the type the field took.
+- A rename or a clone with `overwrite` onto a field that has values is refused (422, `overwrite_does_not_fit`, with
+  the count and one sample) when a value the target keeps does not fit the type it takes from the source; nothing
+  is converted there: clear the target first, change its type first (which converts), or don't overwrite.
+- A type change by hand (`set_field_type`, Dataset Settings > Fields) keeps the same rule for what is stored: a stored
+  value that fits the new type stays, one that converts to it is converted (texts to numbers, `"true"` and `"false"`
+  to yes/no), and if one does neither the change is refused (422 `type_change_refused`, with `field`, `from`, `to`,
+  `count` and one `sample` `{id, filepath}`; no stored value is shown) and nothing changes. So text to number passes
+  when every value is a number or a text that converts, and number to text, or list to text with no list stored,
+  rewrites nothing. To `unknown` it is refused while the field holds a value: clear the field instead. It can't be
+  done while a bulk job on the dataset is unfinished, a stopped one too (until it is discarded), nor on an indexed
+  field. A change with values to convert on a dataset of more than 1,000 samples runs as a job (the SDK waits for
+  it; `wait=False` returns the Job): until it ends the field takes no other write (a write of it gets a 409 the SDK retries until the job
+  ends), and writes of the dataset's other fields go on. It converts first and changes the field's type last, so a
+  job stopped half way leaves a text field holding the numbers it made; it is not resumed, but asked for again.
+- When a database comes to this release, its stored values are made to fit once ([Upgrading](UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)):
+  what converts is converted, a field whose values another type takes as they are takes that type, and a field no
+  one type takes (a list among texts) is left and named; a copy of its dataset is refused until it is fixed. A version restore ends the same way: its answer lists the
+  fields it `repaired` and the fields it `left`.
+- The quality scores (`compute_uniqueness`, `compute_representativeness`, and normalizing them) are numbers: a
+  `metadata_field` that exists and is not a number field, a text field too, is refused at the first chunk, with the
+  field and its type only.
+
 #### Location
 
 Location is a GeoJSON Point or a `(longitude, latitude)` pair:
@@ -1128,7 +1214,7 @@ upload exactly like dicts with `add_samples`, no conversion needed.
 ```python
 from fridge import (Sample, Detection, Detections, Classification, Classifications,
                     Polyline, Polygon, Polylines, Keypoint, Keypoints,
-                    Segmentation, Heatmap)
+                    Segmentation, InstanceMask, InstanceMasks, Heatmap)
 
 sample = Sample("/img.jpg")
 
@@ -1149,6 +1235,9 @@ sample.regions = [Polygon("field", points=[[0, 0], [1, 0], [1, 1], [0, 1]])]
 sample.pose = Keypoints([Keypoint(points=[[0.5, 0.2], [0.5, 0.5]], label="spine")])
 sample.seg = Segmentation("s3://bucket/mask.png", labels=["road", "car"])
 sample.prob = Heatmap("s3://bucket/heat.png", range=(0, 255), colormap="viridis")
+
+# Instance masks, each with its label, in one field (see "Lists of instance masks")
+sample.instances = InstanceMasks([InstanceMask("s3://bucket/masks/1.png", "car", confidence=0.9)])
 
 dataset.add_samples([sample])
 ```
@@ -1253,6 +1342,169 @@ A prediction field is a value in each predicted sample's metadata. Predicting th
 images you will review (a view of thousands) is cheap; writing a field for every
 model version across millions of samples rewrites all those rows and grows the
 metadata indexes each time.
+
+### Lists of instance masks
+
+When an image has many objects, each with its own mask, one field holds them all: a list of masks, each with its
+label, as a box field holds boxes. Use it in place of a field per mask (`instance_mask_000`, `instance_mask_001`,
+...). A mask that belongs to a box is written on the box itself (a *box with a mask*).
+
+| Form | Value | Drawn in | Use it for |
+|---|---|---|---|
+| A single mask | `{"maskPath": ...}` (`Segmentation`) | the class colours of `segmentation_config` (above) | one picture of class numbers: semantic segmentation |
+| A masks list | `[{"maskPath", "label", "id", ...}, ...]` (`InstanceMasks`) | the colour of each mask's label | instance masks without boxes |
+| Boxes with masks | `[{"label", "bbox", "maskPath", ...}, ...]` (`Detection(..., mask_path=...)`) | each box's colour, under its box | detections with masks: still a box field in everything (objects, export, patches) |
+
+```python
+from fridge import InstanceMask, InstanceMasks, Detection, Detections
+
+sample.instances = InstanceMasks([
+    InstanceMask("s3://bucket/masks/a-1.png", "cake", id=1),
+    InstanceMask("s3://bucket/masks/a-2.png", "strawberry", id=2, confidence=0.81, detection_id="box-7"),
+])
+sample.boxes = Detections([Detection("cake", bbox=[0.1, 0.2, 0.6, 0.5], id="box-7", mask_path="s3://bucket/masks/a-1.png")])
+dataset.add_samples([sample])
+```
+
+A mask has a `maskPath` (one picture, addressed as any media path), a `label`, and an `id`, text or a whole number,
+different for every element of the list (`InstanceMask` makes one when none is given); optionally `confidence`,
+`detection_id` (the `id` of a box in a box field of the same sample), `pixel_value` (below) and other attributes. The
+picture is of the whole image, at any size: it is stretched to the image, as a single mask is, also for a box with a
+mask (a `bbox` never says what part of the image the picture covers). A list is a masks list when its first element
+has a `maskPath` and no `bbox`; with a `bbox` it is a box field. `InstanceMask` refuses (`ValueError`) what the app
+could not draw: an `id` that is neither text nor a whole number (`True`, `7.5`, a list), and a `pixel_value` that is
+no whole number from 1 to 255 (`"3"`, `0`, `2.5`, `True`; `3.0` is 3). It does not check that the ids of a list
+differ, nor that a number `id` is within 2^53, which the app marks.
+
+- **Listed:** the field is one row under **Overlays**, with one eye. `<field>.label` is a field of the sidebar, of the
+  filters and of the query language (`instances.label = "car"`), and its eye switches the masks too. The Overlays
+  row's filter is "has the field" or "has not", where an empty list and a null count as having it, as for every
+  overlay row; `instances is not empty` finds the samples with at least one mask.
+- **Drawn in the sample view and in the grid's cells.** Every mask is drawn in its label's colour, which is the
+  colour a box with that label gets: set in **Dataset Settings > Visualization**
+  (`segmentation_config.color_scheme.fields.<field>.valueColors.<label>`), else the built-in colour of the label. The
+  opacity is the field's Mask Overlays setting there (0.6 when none is set). A box's mask is drawn in its box's
+  colour, under the boxes; **Hide Labels** hides the boxes and their text and leaves their masks. A masks list draws
+  no text: hovering a mask in the sample view names its label and its confidence.
+- **In the grid** a cell draws its image's masks once its image has loaded, the picture the sample view shows at the
+  cell's size, laid on the image as a single mask is. It asks for each distinct file of its list once, under the same
+  address as the sample view (so the browser's kept answer serves both), and nothing when its image has no mask of a
+  field that is on. A page asks for at most 16 mask files at once across its cells, the cells on the screen first;
+  a refused request (429 or 503) is asked for again after the wait it names, up to 3 times, and a network error
+  once; any other answer counts as failed at once. A cell draws the masks it can and shows one small mark when any
+  of its masks is not drawn: its file could not be loaded (after its last try), its element cannot be drawn (the
+  reasons the properties panel gives, below), or it is packed and this browser cannot read packed pictures exactly.
+  Hovering the mark counts them by kind, for example "2 masks not drawn: 1 could not be loaded, 1 cannot be drawn.
+  Open the sample to see why."; the sample view marks each in its list. The files are decoded and painted in the
+  page's background workers, and the page itself only puts each painted piece on its cell's canvas, so loading masks
+  makes no long pause. Scrolling with masks on costs the browser more than with them off: each cell's masks are a
+  canvas the browser composes as a layer of its own, and on a large screen full of cells some scroll steps take up
+  to about a tenth of a second (against about a fortieth with masks off). A sample opened over a grid that is still
+  loading goes first: the grid starts no further mask request until the sample's masks are drawn or have failed (or
+  it is closed), then goes on where it was. A version's grid draws the version's lists.
+- **The properties panel** lists the masks as a box field's boxes are listed, each with a dot that hides it (a box
+  with a mask: the box and its mask together; what was under it shows). A mask that cannot be drawn is marked there
+  with why, and the others are drawn: no `id`; an `id` another element of the list has; an `id` that is a number past
+  2^53 (a browser cannot hold it exactly) or is neither text nor a whole number; a `pixel_value` that is no whole
+  number from 1 to 255 (a text `"3"` is not one); a file that could not be loaded.
+- **Where masks lie over each other, a view shows the one on top: the smaller.** A mask's size is counted on one grid
+  of 256 by 256 over the image (each picture taken to it by the nearest pixel, never blended); of two masks with the
+  same count, the one with the smaller share of its own picture inside is on top, and of two with the same share
+  too, the later in the list. So a part is never hidden by its whole, whichever is listed first.
+- **Inside**, for a mask without `pixel_value`: every pixel of its picture that is not fully transparent and has a
+  colour channel that is not zero. The number does not matter, so a picture made for a numbered field (painted with
+  its class number) is a mask as it is. A single index mask reads red only: the two differ only for a colour picture
+  with pixels whose red is 0 and green or blue is not. Masks should use full or no transparency: a partly
+  transparent pixel's colour is what the browser's canvas gives back.
+- **A version's** sample view draws the version's list; a version saved without metadata has none.
+- **A list stored before this release** reads as classifications in the dataset's fields until the first write that
+  holds the field, or a full statistics refresh: its Overlays row is typed as a classification (its eye draws the
+  masks, and `<field>.label` works with the values it had), and the opacity and colour editors don't list it yet.
+  The sample view draws its masks from the start. A field that holds classification lists and masks lists, at once or
+  one after the other, reads as a masks list until a full refresh, and `<field>.label` holds both lists' labels; each
+  value is drawn by its own form.
+- **A list named `segmentation`** is a masks list like any other (`segmentation.label`); the class settings of that
+  name are a single mask's.
+- **A mirror** shows these masks only when its primary runs this release too ([FOLLOWERS.md](FOLLOWERS.md)).
+
+**The file of one mask** is `GET /api/samples/{id}/media?field=<field>.maskPath&element=<id>` (with `version_id` for
+a version's list): the file of the element of that list whose `id` is `<id>`, for a masks list and a box field
+alike. The element is found by its `id`, never by its place in the list. An `id` stored as a number is found by its
+whole number's text (`7` finds `7` and `7.0`); any other `element` is matched as text only (`07` finds the text
+`"07"`, never the number 7). No element with that `id`, two of them, or one whose `maskPath` is missing or no text
+answers 404, as a field with no value does; `element` on any other path, on a field that holds no list, or holding a
+NUL character, answers 400.
+
+#### Two forms: a file a mask, or packed
+
+- **One file a mask:** each element names a picture that is that mask alone, the form Open Images ships and every
+  tool and model writes.
+- **Packed:** several elements name one picture, and each says which number in it is its own, `pixel_value` (1 to
+  255): the mask is the pixels of that number. A pixel holds one number, so masks that overlap go to different
+  pictures. The page asks for each distinct picture once and reads all its masks from it, so packing is worth it with
+  many masks an image: each file is a request, in each cell of the grid as in the sample view, and the media route
+  paces a browser at 200 files a second (a page of 200 cells with 50 masks each, a file each, takes 49 seconds or
+  more; packed, about 9). An element
+  without `pixel_value` that names a packed picture takes all its pixels that are not zero. One list may hold both
+  forms, element by element.
+
+A packed picture must be one whose numbers a browser reads exactly: **a PNG of bit depth 8 exactly, in gray** (or an
+RGB or RGBA PNG with the number in red and every pixel fully opaque or fully transparent). A fully transparent pixel
+has no number, and a number no element names draws nothing. Pictures other tools make mostly are not packed pictures,
+and are read so:
+
+- a 1-bit picture (what PIL writes for a true/false array): its 1 reads as 255;
+- a palette picture (Pascal VOC's): a pixel reads as its colour's red, never its index;
+- a 16-bit picture (Cityscapes'): a pixel reads as its top byte;
+- COCO panoptic's pictures spread a number over three colours: only the red is read.
+
+The page checks once that the browser reads a picture's numbers exactly. Where it does not, packed masks are marked
+"cannot be read exactly in this browser" and not drawn; masks that are a file of their own are drawn as ever.
+
+#### Packing masks into shared pictures
+
+`pack_masks` packs true/false masks of one image (arrays of one shape) into as few 8-bit gray pictures as their
+overlaps allow: a mask goes to the first picture it does not overlap, and a picture holds at most 255 masks.
+
+```python
+import numpy as np
+from PIL import Image
+
+
+def pack_masks(masks):
+    """Pack true/false masks of one shape into 8-bit pictures. Returns (pictures, placements):
+    mask i is the pixels of pictures[placements[i][0]] equal to placements[i][1], its pixel_value."""
+    pictures, used, placements = [], [], []
+    for mask in masks:
+        mask = np.asarray(mask, dtype=bool)
+        index = next((i for i, picture in enumerate(pictures) if used[i] < 255 and not picture[mask].any()), None)
+        if index is None:  # it overlaps every picture so far, or they are full: start another
+            pictures.append(np.zeros(mask.shape, dtype=np.uint8))
+            used.append(0)
+            index = len(pictures) - 1
+        used[index] += 1
+        pictures[index][mask] = used[index]
+        placements.append((index, used[index]))
+    return pictures, placements
+
+
+def save_picture(picture, path):
+    """An 8-bit gray PNG (mode L). Never save a true/false array: PIL writes it with 1 bit, whose 1 reads as 255."""
+    Image.fromarray(picture.astype(np.uint8)).save(path)
+```
+
+Then each picture is saved and each mask names its picture and number:
+
+```python
+pictures, placements = pack_masks([found["mask"] for found in objects])   # objects: your masks and labels
+paths = [f"/data/masks/{stem}-{i}.png" for i in range(len(pictures))]
+for picture, path in zip(pictures, paths):
+    save_picture(picture, path)
+sample.instances = InstanceMasks([
+    InstanceMask(paths[index], found["label"], id=n, pixel_value=value)
+    for n, (found, (index, value)) in enumerate(zip(objects, placements))
+])
+```
 
 ### Class probabilities
 
@@ -1723,6 +1975,61 @@ ds.compute_metrics()   # brightness / blurriness / contrast / entropy / salt_and
 Both also describe the fields they write, where nobody has, in a run that skipped no sample
 ([field descriptions](#field-descriptions)).
 
+### Image metrics: here or on the server
+
+`compute_metrics(image_loader=None, batch_size=100, skip_existing=True, on_server=False, wait=True)` writes the eight
+numbers of `fridge.compute_image_metrics` (brightness, blurriness, contrast, entropy, salt_and_pepper, saturation,
+pct_underexposed, pct_overexposed) to each sample's metadata. One rule holds both ways:
+
+- **It fills in what is missing.** A sample none of whose eight keys is missing (absent or null) is skipped without
+  its image being read, and for the others only the keys a sample lacks are written: a `brightness` someone typed
+  stays, and the other seven are computed. `skip_existing=False` is "compute again for all": every sample gets all
+  eight, whatever it holds, numbers someone typed included (nothing records where a stored number came from).
+- **The eight fields are number fields.** Before anything is read, one of the eight that exists with another type
+  (a text field, a list column) refuses the run: `fridge.FieldTypeError` (the server's 422 `value_does_not_fit`,
+  naming each such field and its type), and nothing is written. Change the field's type to number, or rename or
+  clear that field: the eight names are fixed.
+
+**Here** (`on_server=False`, the default), the SDK reads each image with `image_loader` (by default: `s3://` with the
+machine's own AWS credentials, anything else as a local path, a relative one under `FRIDGE_DATA_ROOT`), computes,
+and writes the numbers in batches of `batch_size`.
+
+**On the server** (`on_server=True`), the dataset's job runner computes, as a job with progress and Cancel in the
+dataset's Jobs (Dataset Settings > Image metrics starts the same run). It reads each file as the app shows it, with
+the dataset's storage configuration, so nothing is downloaded to the caller and no AWS credentials are needed there.
+It computes the images and objects of the dataset (each object from its own file) and samples of unknown kind that
+turn out to be images; videos and audio files are never read. `skip_existing=False` is the run's "compute again for
+all"; `batch_size` has no meaning there, and an `image_loader` is a `ValueError`.
+
+```python
+result = ds.compute_metrics(on_server=True)               # waits for the run's end
+job = ds.compute_metrics(on_server=True, wait=False)      # the Job: job.status(), job.wait(), job.cancel()
+ds.client.image_metrics(ds.id)                            # {"samples", "with_numbers", "without_numbers",
+                                                          #  "video_or_audio", "run": {"job_id", "recompute"} | None}
+```
+
+With `wait`, it returns the run's result: `computed`, `had_numbers`, `holds_something_else` (a key held a text or
+other value that is no number: that key is left as it is, and the sample counted on every run until someone clears
+it), `not_an_image`, `too_large` (more pixels than the most memory the server's job runner can have, or an image
+whose computing, done alone, ran out of the server's memory or time), `short_of_memory` (it needed more memory than
+was free while the server was busy, and its wait for memory, at most two minutes an image, ran out: a later run may
+take it when the server is less busy or the job runner has more memory), `could_not_be_read` (an object of counts by cause:
+`missing`, `refused`, `remote_path` (an `http(s)://` path, which the server never fetches), `not_allowed` (a path the
+media route refuses: outside the data root, or a bucket no storage configuration of the dataset covers),
+`size_guard` (larger than the image reader takes), `undecodable`), `gone` (deleted while the run went on, net of
+samples a version restore brought back), `video_or_audio`, `named` (the twenty lowest ids of each kind left alone,
+with their `filepath` and `keys`; `pixels` or `bytes` (`null` where storage never gave an object's length) with a
+`reason` (`memory` or `time`); `needed` and `free` with `pixels` or `bytes`, for `short_of_memory`; or `cause`) and `ranges`
+(`"ready"`, or `"next_pass"` when the filters show the new ranges only after the next statistics pass). The samples it could not compute are the
+ones that lack `brightness` afterwards.
+
+One run a dataset at a time: asked for while one is unfinished, by anyone, with the same `skip_existing` it joins
+that run (a run you didn't start returns None: its result is for its starter and administrators; you can follow and
+cancel it), and with the other it is refused (409 `image_metrics_running`). It is also refused on a mirror (compute
+on the primary: the numbers arrive with the next sync) and while a field job renames, clears or clones onto one of
+the eight fields (409 `field_job_unfinished`). A cancelled run keeps what it wrote; started again, it goes on where it
+stopped. Each field a run makes gets the same description and unit as the SDK gives it.
+
 ### Lassos drawn on an earlier map layout
 
 A view or filter made in the app can hold a lasso: a polygon on one embeddings map (`embedding_polygon`), which
@@ -1803,7 +2110,8 @@ because the index would reject the vectors on insert; the message names the inde
 
 To compute the same metrics for one PIL image yourself (for example before upload), use
 `fridge.compute_image_metrics(img)`. It returns the dict of eight floats that `compute_metrics()`
-stores per sample, and needs the same optional dependencies (`pip install "freedomridge[all]"`).
+stores per sample, and needs numpy and Pillow only, both in the base install. Its numbers are, bit for bit, those of
+its earlier OpenCV version (no OpenCV is needed any more), and the server's run computes with it too.
 
 ## List Fields in a Column of Their Own
 
@@ -2193,6 +2501,15 @@ writer finishes. The returned `auto_snapshot_id` can be restored with
 `exact_membership=True` to undo membership changes; deleted embeddings/hashes still
 require backfilling.
 
+A revert ends with the dataset's stored values fitting their types, as the upgrade leaves a database
+([Upgrading](UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)): a version saved before a value had
+to fit brings back its own values, and samples added since may hold another type than a restored field's. What
+converts is converted, a field whose values another type takes as they are takes that type, and a field no one type
+takes is left. The result says so: `repaired`, a list of `{"field", "type_before", "type_after", "converted"}`, and
+`left`, a list of `{"field", "type", "kinds"}`. A revert that would change an indexed field's type, or bring back a
+value its index can't hold, is refused (HTTP 409, `restore_needs_index_removed`, with `field` and `count`) before
+anything changes: remove the field's index first.
+
 ### Check Current Status
 
 ```python
@@ -2541,7 +2858,8 @@ class Dataset:
     access_level: str | None  # your level here: "view", "tag", "edit" or "manage" (asks the server)
 
     # Sample operations
-    def add_samples(samples: list[Sample], on_duplicate="error", *, replace_tags=False) -> dict  # {"ids": [...]}
+    def add_samples(samples: list[Sample], on_duplicate="error", *, replace_tags=False,
+                    field_types=None) -> dict  # {"ids": [...]}
     def count() -> int                               # also len(dataset)
     def iter_samples(selected_fields=None, progress=False, batch_size=1000, filters=None) -> Iterator[Sample]
     def delete_sample(sample_id: int) -> dict     # an image's objects with it: {"objects_deleted": n, ...}

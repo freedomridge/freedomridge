@@ -4,11 +4,14 @@ import { useState, useRef, useEffect, useMemo } from 'react';
 import { useQuery, useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { getHashStats, findDuplicates, getSamples, getDuplicateCount, refreshDuplicates, notifySamplesMutated, type Sample, type ComplexFilter, type ViewStage } from '@/lib/api';
 import { getSampleMediaUrl } from '@/lib/media-utils';
+import { RetryImg } from './retry-img';
 import { useFilters, withGrain } from '@/contexts/FilterContext';
 import { refusal, type AccessLevel } from '@/lib/access-level';
 
 interface Props {
     datasetId: number;
+    // false until the dataset's own record has answered: a failure shows as loading (lib/dataset-answer.ts)
+    datasetAnswered?: boolean;
     onSelection: (ids: number[]) => void;
     onSampleClick: (sample: Sample) => void;
      onToggleSelection?: (id: number) => void;
@@ -19,7 +22,7 @@ interface Props {
 
 const PAGE_SIZE = 20;
 
-export function DuplicatesPanel({ datasetId, onSelection, onSampleClick, onToggleSelection, selectedIds = [], hasObjects = false, level = null }: Props) {
+export function DuplicatesPanel({ datasetId, datasetAnswered = true, onSelection, onSampleClick, onToggleSelection, selectedIds = [], hasObjects = false, level = null }: Props) {
     const [hashField, setHashField] = useState('');
     const queryClient = useQueryClient();
     const [rebuilding, setRebuilding] = useState(false);
@@ -138,8 +141,8 @@ export function DuplicatesPanel({ datasetId, onSelection, onSampleClick, onToggl
         return () => observer.disconnect();
     }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
 
-    // Loading stats
-    if (statsLoading) {
+    // Loading stats (a failure before the dataset's own record has answered shows as loading: lib/dataset-answer.ts)
+    if (statsLoading || (statsError && !datasetAnswered)) {
         return (
             <div className="h-full flex items-center justify-center text-zinc-500">
                 <div className="text-center">
@@ -360,8 +363,9 @@ function DuplicateGroup({ datasetId, sampleIds, size, onSelection, onSampleClick
                             }`}
                             onClick={() => onSampleClick(sample)}
                         >
-                            {/* eslint-disable-next-line @next/next/no-img-element -- authenticated media proxy, next/image not applicable */}
-                            <img
+                            {/* Asked for again as a grid tile is; after the last try, the grid's tile for media that could
+                                not be loaded, and a session check (contract g18, rule 5). */}
+                            <RetryImg
                                 src={getSampleMediaUrl(
                                     sample.id,
                                     sample.metadata?.thumbnail_path ? 'thumbnail_path' : 'filepath',
@@ -369,6 +373,7 @@ function DuplicateGroup({ datasetId, sampleIds, size, onSelection, onSampleClick
                                 alt=""
                                 className="w-full h-full object-cover"
                                 loading="lazy"
+                                onError={() => window.dispatchEvent(new Event('fridge:check-session'))}
                             />
                             {onToggleSelection && (
                                 <div

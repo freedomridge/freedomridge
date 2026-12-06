@@ -117,20 +117,25 @@ def test_what_someone_wrote_is_kept_and_each_of_description_and_unit_is_filled_o
 def test_a_run_that_wrote_nothing_describes_nothing(monkeypatch):
     metrics(monkeypatch)
     client = Client()
-    ds, stored = a_dataset(monkeypatch, client, [SimpleNamespace(id=1, filepath='a', metadata={'brightness': 0.4})])
+    # Every key there (the user's own values): the run skips the sample (contract g14, 3.3: a sample is skipped when
+    # none of the eight is missing, not when it has brightness). Its one schema read is the fields' types, before it
+    # starts (9.5).
+    ds, stored = a_dataset(monkeypatch, client, [SimpleNamespace(id=1, filepath='a', metadata=dict(METRICS))])
     ds.compute_metrics(image_loader=lambda path: Image.new('RGB', (4, 4)))
-    assert stored == [] and client.reads == 0 and client.writes == []
+    assert stored == [] and client.reads == 1 and client.writes == []
 
 
 def test_a_run_that_skipped_a_sample_with_its_values_describes_nothing(monkeypatch):
     metrics(monkeypatch)
-    for compute, own in (('compute_metrics', {'brightness': 0.4}), ('compute_metadata', {'width': 1})):
+    # compute_metrics skips a sample none of whose eight keys is missing (contract g14, 3.3), and reads the fields'
+    # types once before it starts (9.5).
+    for compute, own, reads in (('compute_metrics', dict(METRICS), 1), ('compute_metadata', {'width': 1}, 0)):
         client = Client()
         samples = [SimpleNamespace(id=1, filepath='a', metadata=own), SimpleNamespace(id=2, filepath='b', metadata={})]
         ds, stored = a_dataset(monkeypatch, client, samples)
         getattr(ds, compute)(image_loader=lambda path: Image.new('RGB', (4, 4)))
         assert [list(batch) for batch in stored] == [[2]], compute  # the other sample is written
-        assert client.reads == 0 and client.writes == [], compute
+        assert client.reads == reads and client.writes == [], compute
 
 
 def test_an_unreadable_image_is_no_such_skip(monkeypatch):
@@ -219,8 +224,28 @@ def test_a_refusal_keeps_the_values_and_warns_once_naming_the_fields(monkeypatch
 @pytest.mark.parametrize('failure', [requests.ConnectionError('refused'), requests.HTTPError('404 Not Found')])
 def test_a_failed_schema_read_warns_too(monkeypatch, failure):
     metrics(monkeypatch)
-    client = Client(unreadable=failure)
+
+    class DescriptionsUnreadable(Client):
+        # The first read, of the fields' types before the run (contract g14, 9.5), answers; the description's fails.
+        def get_schema(self, dataset_id, filters=None):
+            self.reads += 1
+            if self.reads > 1:
+                raise failure
+            return []
+
+    client = DescriptionsUnreadable()
     ds, _ = a_dataset(monkeypatch, client, [SimpleNamespace(id=1, filepath='a', metadata={})])
     with pytest.warns(UserWarning, match='could not describe brightness'):
         ds.compute_metrics(image_loader=lambda path: Image.new('RGB', (4, 4)))
     assert client.writes == []
+
+
+@pytest.mark.parametrize('failure', [requests.ConnectionError('refused'), requests.HTTPError('404 Not Found')])
+def test_a_run_that_cannot_read_the_fields_types_writes_nothing(monkeypatch, failure):
+    # The run checks the eight fields' types before it reads an image (contract g14, 3.3, 9.5): unread, it stops there.
+    metrics(monkeypatch)
+    client = Client(unreadable=failure)
+    ds, stored = a_dataset(monkeypatch, client, [SimpleNamespace(id=1, filepath='a', metadata={})])
+    with pytest.raises(type(failure)):
+        ds.compute_metrics(image_loader=lambda path: Image.new('RGB', (4, 4)))
+    assert stored == [] and client.writes == []

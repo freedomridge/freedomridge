@@ -197,7 +197,8 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         if (uniqueMissing.length === 0) return;
 
         const lookupFields = colorField && colorField !== 'patch_position' ? [colorField] : undefined;
-        lookupEmbeddingCoordinates(datasetId, embeddingField, uniqueMissing, lookupFields)
+        // Asked again after a network error while these points are still wanted (readAgain, lib/api.ts).
+        lookupEmbeddingCoordinates(datasetId, embeddingField, uniqueMissing, lookupFields, { stillWanted: () => !cancelled })
             .then(data => {
                 if (cancelled) return;
                 if (data.points.length > 0) {
@@ -253,7 +254,8 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         if (missing.length === 0) return;
 
         let cancelled = false;
-        lookupPatchCoordinates(datasetId, missing)
+        // Asked again after a network error while these patches are still wanted (readAgain, lib/api.ts).
+        lookupPatchCoordinates(datasetId, missing, { stillWanted: () => !cancelled })
             .then(data => {
                 if (cancelled) return;
                 if (data.points.length > 0) {

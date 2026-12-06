@@ -269,13 +269,16 @@ async def plant(r: Regions, dataset_id: int = PLAIN) -> Planted:
                 ids[name],
                 item.score,
             )
-    typed = await r.call(
-        ADMIN,
-        'PATCH',
-        f'/api/datasets/{dataset_id}/fields/seen_at/type',
-        json={'field_type': 'datetime'},
+    # A declared type its stored values don't all have, as the type route set one before rule 1.12 of "a write keeps a
+    # field's type" (which now converts what converts and refuses the rest): the record, its display type and statistics
+    # forgotten, and a full refresh asked, as that route did.
+    await r.database.execute(
+        "UPDATE dataset_fields SET field_type = 'datetime', display_type = NULL, overlay_config = NULL "
+        f"WHERE dataset_id = {dataset_id} AND field_name = 'seen_at'; "
+        f"DELETE FROM dataset_field_stats WHERE dataset_id = {dataset_id} AND field_name = 'seen_at'; "
+        f'UPDATE datasets SET stats_need_refresh = TRUE, stats_full_refreshed_at = NULL, '
+        f'stats_full_requests = stats_full_requests + 1 WHERE id = {dataset_id}',
     )
-    assert typed.status_code == 200, typed.text
     await loaded(r)
     return Planted(dataset_id, ids, concept)
 
@@ -1751,11 +1754,23 @@ def test_rule_1_4_a_not_around_an_element_match_needs_a_list_empty_or_not_none_o
         samples = [
             {
                 'filepath': f'{name}.jpg',
-                'metadata': {'plot': name, **({} if name == 'm-none' else {'detections': held})},
+                'metadata': {'plot': name, **({} if name in ('m-none', 'm-text') else {'detections': held})},
             }
             for name, held in [*ELEMENT_HOLDS.items(), ('m-none', None)]
         ]
         await datasets.add_samples(MATCHED, {'samples': samples}, user=ADMIN_USER)
+        # m-text's text where the others hold lists is put in by SQL, and the field made text, as an older release's
+        # first write of them made it: a write that mixes a list with a text in one field is refused now.
+        await r.database.execute(
+            "UPDATE samples SET metadata = metadata || jsonb_build_object('detections', $2::text) "
+            "WHERE dataset_id = $1 AND filepath = 'm-text.jpg'",
+            MATCHED,
+            ELEMENT_HOLDS['m-text'],
+        )
+        await r.database.execute(
+            "UPDATE dataset_fields SET field_type = 'string' WHERE dataset_id = $1 AND field_name = 'detections'",
+            MATCHED,
+        )
         stored = await r.database.fetch('SELECT id, filepath, metadata FROM samples WHERE dataset_id = $1', MATCHED)
         for row_ in stored:
             metadata = row_['metadata'] if isinstance(row_['metadata'], dict) else json.loads(row_['metadata'])

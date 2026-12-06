@@ -6,15 +6,29 @@ x-logging: &default-logging
     max-size: "50m"
     max-file: "5"
 
+# Where media is read from: the backend serves it, and the job runner reads the same files to compute image metrics
+# (backend/image_metrics.py), so both get these settings from this one list. Add a storage setting here, not to one
+# service. Unset, only local media under FRIDGE_DATA_ROOT is read.
+x-storage-environment: &storage-environment
+  # Media in S3 (s3:// sample paths): the bucket the backend may read, with the instance role.
+  STORAGE_TYPE: ${STORAGE_TYPE:-local}
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_REGION: ${S3_REGION:-us-east-1}
+
 # Each release's images are on ghcr.io (.github/workflows/images.yml), so an upgrade pulls them:
 # `docker compose -f docker-compose.prod.yml pull`. The tags name this checkout's VERSION (the release
 # pull request moves them). `build:` stays, so `docker compose -f docker-compose.prod.yml build --pull`
 # builds them from this checkout instead, for a revision that isn't a release.
+#
+# Every service says its CPU shares, 1024, and the job runner a quarter of the page's weight (JOB_RUNNER_CPU_SHARES,
+# 170): no one number on the runner alone gives that under both of docker's conversions of shares into a cgroup v2
+# weight (docs/DOCKER_DEPLOYMENT.md, "CPU and memory").
 services:
   # PostgreSQL Database with PostGIS and pgvector
   db:
     logging: *default-logging
-    image: ghcr.io/freedomridge/db:3.0.0
+    cpu_shares: 1024
+    image: ghcr.io/freedomridge/db:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.db
@@ -52,7 +66,8 @@ services:
   # Backend API (FastAPI)
   backend:
     logging: *default-logging
-    image: ghcr.io/freedomridge/backend:3.0.0
+    cpu_shares: 1024
+    image: ghcr.io/freedomridge/backend:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.backend
@@ -73,11 +88,7 @@ services:
       # heatmap composites survive restarts instead of refilling the container's
       # ephemeral / and eventually ENOSPC'ing the root fs.
       S3_LOCAL_CACHE_PATH: /cache/s3
-      # Media in S3 (s3:// sample paths): the bucket the backend may read, with the instance role.
-      # Unset, only local media under FRIDGE_DATA_ROOT is served.
-      STORAGE_TYPE: ${STORAGE_TYPE:-local}
-      S3_BUCKET: ${S3_BUCKET:-}
-      S3_REGION: ${S3_REGION:-us-east-1}
+      <<: *storage-environment
       FRIDGE_COMPOSITE_CACHE_PATH: /cache/composite
       # On-the-fly crop/thumbnail JPEGs (the grid requests a width per tile). Without this it
       # defaults to /tmp on the ephemeral container layer, OUTSIDE the pruned freedomridge_cache volume,
@@ -133,7 +144,8 @@ services:
   # Database upkeep runs in job-runner. Shares the cache volume with the backend.
   worker:
     logging: *default-logging
-    image: ghcr.io/freedomridge/worker:3.0.0
+    cpu_shares: 1024
+    image: ghcr.io/freedomridge/worker:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.worker
@@ -154,7 +166,7 @@ services:
 
   job-runner:
     logging: *default-logging
-    image: ghcr.io/freedomridge/worker:3.0.0
+    image: ghcr.io/freedomridge/worker:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.worker
@@ -171,8 +183,15 @@ services:
       FRIDGE_UMAP_MODEL_DIR: /models
       # 'server' leaves compute work (map re-fits' fits) to compute workers (python -m fridge.worker).
       JOB_RUNNER_PLACEMENTS: ${JOB_RUNNER_PLACEMENTS:-server,compute}
-      # Decrypts a storage configuration's S3 secret: the patch-vector import reads its files itself.
+      # Decrypts a storage configuration's S3 secret: the patch-vector import and the image metrics job read files
+      # themselves.
       STORAGE_ENCRYPTION_KEY: "${STORAGE_ENCRYPTION_KEY:?STORAGE_ENCRYPTION_KEY must be set in production}"
+      # The backend's storage settings, so the image metrics job reads every sample file the media route serves.
+      <<: *storage-environment
+    # A quarter of the CPU weight of the page's services (each says 1024 shares), felt only when the CPUs are fought
+    # over: what the runner computes itself (image metrics, map fits) yields to the page, and it still renews its
+    # leases and finishes the writes it holds locks for. docs/DOCKER_DEPLOYMENT.md, "CPU and memory".
+    cpu_shares: ${JOB_RUNNER_CPU_SHARES:-170}
     # There is no systemd in this container, so a map re-fit runs within the container's own memory limit,
     # which every job here shares. Unset (the default), there is no limit and re-fits are skipped. The swap
     # limit is the same value, so a fit is stopped at the limit instead of swapping.
@@ -194,7 +213,8 @@ services:
   # instance role for off-box copies. The application Backups card is separate.
   backup:
     logging: *default-logging
-    image: ghcr.io/freedomridge/backup:3.0.0
+    cpu_shares: 1024
+    image: ghcr.io/freedomridge/backup:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.backup
@@ -218,7 +238,8 @@ services:
     # Frontend (Next.js)
   frontend:
     logging: *default-logging
-    image: ghcr.io/freedomridge/frontend:3.0.0
+    cpu_shares: 1024
+    image: ghcr.io/freedomridge/frontend:3.1.0
     build:
       context: .
       dockerfile: Dockerfile.frontend
@@ -242,6 +263,7 @@ services:
     # Nginx Reverse Proxy
   nginx:
     logging: *default-logging
+    cpu_shares: 1024
     image: nginx:1.31.9-alpine@sha256:90b6bd2aec278b16b98221d64deb1d6d35d164567f507ab0716e6053878315aa
     ulimits:
       nofile:
@@ -270,6 +292,7 @@ services:
 
   certbot:
     logging: *default-logging
+    cpu_shares: 1024
     image: certbot/certbot:v5.9.0@sha256:bc93cb710b413e6b456d622f9b0133b3e109c0a78c2ed9976af43d209b0a1805
     profiles: ["tls"]
     environment:

@@ -161,6 +161,25 @@ can reach one:
 While a primary's machine is asleep or offline, its followers keep their mirrors, read-only as always, and catch
 up from the change log when it's back. Images the primary serves (**Serve images**) don't load meanwhile.
 
+A primary behind the shipped proxy (`nginx.conf`) serves a follower's images under the limits of its own media
+route (`ops/nginx/media.conf`). A follower's requests for images (`/api/follower/datasets/{id}/samples/{sid}/media`)
+get 200 a second and up to 3,000 beyond that, the first 400 of those at once and the rest waiting their turn rather
+than refused, with 512 connections at once. Every other request a follower makes keeps the general API limit. The
+proxy counts by client, and the client is the follower's address: all the viewers of one follower's mirrors share
+one budget there, and so does any other client at that address (a browser on the same network, say), unless the
+address is on the primary's allow list (`FRIDGE_DEMO_IP_ALLOWLIST`), where a signed-in browser counts apart, by its
+session. A primary behind a proxy of its own should give that path its media limits too: under a general limit, a
+grid of many thumbnails on a mirror can be refused there.
+
+A follower sends at most 100 image requests at once to a primary from each backend worker (the Docker image runs 4),
+so one follower never has more than workers × 100 waiting at the primary, far under the 3,000. With up to 5 workers
+it also stays under the 512 connections; with more than 5, some of its requests can be refused there.
+
+When the primary refuses an image (429 or 503), the follower answers with the same status, `Cache-Control: no-store`
+and a `Retry-After`: the primary's, when it is a whole number of seconds from 1 to 300, and otherwise 10 seconds. It
+keeps nothing of the refusal, so the next view asks the primary again. The SDK waits that long and asks again by
+itself after a 429, but not after a 503.
+
 ### What a mirror holds
 
 - **The primary's, read-only here:** its samples (metadata, tags, array fields, location), the field registry, the
@@ -203,6 +222,13 @@ up from the change log when it's back. Images the primary serves (**Serve images
   has the dataset's `images` option on, it asks the primary for the image, thumbnail, crop or overlay and keeps
   the answer in its media cache (`S3_LOCAL_CACHE_PATH`, pruned with it). With the option off, those images don't
   load. Patch vectors never need them.
+- **Masks of a list** ([Lists of instance masks](SDK.md#lists-of-instance-masks)) are asked for by their `id`
+  (`element`), which the mirror passes on to its primary with the rest of the request. So a mirror shows them only
+  when its primary runs a release that knows masks lists too: a primary from before answers 404 for each, and the
+  mirror's sample view shows the image without them, each marked as a file that could not be loaded; a cell of its
+  grid shows its image without them and a mark that masks are missing. A grid page asks for many files (each cell's
+  masks, at most 16 at once): the primary counts them under its media limits, and a refusal comes back to the
+  mirror's browser as a refusal with its wait, which the page asks again after.
 
 ### Patch scales of its own
 

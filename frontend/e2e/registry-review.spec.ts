@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { adminLogin, apiFetch, promoteField } from './api';
 import { AUTH_STATE, expectTotal, expandField, fulfillFieldStats } from './helpers';
+import { plantMetadata } from './stored-values';
 
 test.use({ storageState: AUTH_STATE, viewport: { width: 1600, height: 1100 } });
 
@@ -251,11 +252,11 @@ test('embedding colors keep digit-only string identifiers categorical while numb
         await expect(panel.getByText('4.00', { exact: true })).toBeVisible();
         await expect(panel.getByText('0.00', { exact: true })).toBeVisible();
         for (const scores of [['N/A', 'Infinity', '', null, true], [0, 'N/A', 4, 'Infinity', '']]) {
-            for (const [index, sampleId] of sampleIds.entries()) {
-                await apiFetch(cookie, `/datasets/${datasetId}/samples/${sampleId}`, {
-                    method: 'PATCH', body: JSON.stringify({ metadata: { score: scores[index] } }),
-                });
-            }
+            // Values a number field's write refuses now (a write keeps a field's type), as a database holds them until
+            // its repair has run: put in by SQL (stored-values.ts), merged into each sample's metadata as a PATCH would.
+            await plantMetadata(cookie, datasetId, sampleIds.map((sample: number, index: number) => ({
+                sample, metadata: { score: scores[index] },
+            })));
             await page.reload();
             await expectTotal(page, 5);
             await expect(panel.getByTestId('embeddings-point-count')).toHaveText(/^5.*points/);
@@ -279,26 +280,52 @@ test('embedding colors keep digit-only string identifiers categorical while numb
     });
 });
 
-test('declared field type can be corrected explicitly without converting sample values', async ({ page }) => {
+test('a declared type change converts the values that convert, and one that does not refuses it', async ({ page }) => {
+    // Rule 1.12 of "a write keeps a field's type": the change keeps the rule for what is stored. It no longer changes
+    // the record over values it leaves unconverted (what this test pinned before), which was a way to a stored value
+    // that doesn't fit.
     await withColors(async datasetId => {
+        const cookie = await adminLogin();
+        const before = await apiFetch(cookie, `/datasets/${datasetId}/samples/query`, {
+            method: 'POST', body: JSON.stringify({ limit: 10 }),
+        });
+        for (const [index, sample] of (before.items as { id: number }[]).entries()) {
+            await apiFetch(cookie, `/datasets/${datasetId}/samples/${sample.id}`, {
+                method: 'PATCH', body: JSON.stringify({ metadata: { code: String(index + 1) } }),
+            });
+        }
         const dialog = await openFieldSettings(page, datasetId);
-        await expect(dialog.getByText('This does not convert or rewrite sample values.', { exact: false })).toBeVisible();
-        await expect(dialog.getByRole('combobox')).toHaveCount(1);
+        await expect(dialog.getByText('stored values that convert to it are converted', { exact: false })).toBeVisible();
+
+        // Texts like "red" neither fit a number field nor convert to one: refused, its reason shown, nothing changed.
         const select = dialog.getByLabel('Declared type for color');
         await expect(select).toHaveValue('string');
         await select.selectOption('number');
-        const saved = page.waitForResponse(response => response.url().endsWith(`/fields/color/type`)
+        const refused = page.waitForResponse(response => response.url().endsWith('/fields/color/type')
             && response.request().method() === 'PATCH');
         await dialog.getByRole('button', { name: 'Save type for color' }).click();
+        expect((await refused).status()).toBe(422);
+        await expect(dialog.getByRole('alert')).toContainText('neither fit number nor convert to it');
+        let schema = await apiFetch(cookie, `/datasets/${datasetId}/schema`);
+        expect(schema.find((field: { name: string }) => field.name === 'color').declared_type).toBe('string');
+
+        // Texts written as plain numbers convert: the type changes, and the values are numbers.
+        const code = dialog.getByLabel('Declared type for code');
+        await expect(code).toHaveValue('string');
+        await code.selectOption('number');
+        const saved = page.waitForResponse(response => response.url().endsWith('/fields/code/type')
+            && response.request().method() === 'PATCH');
+        await dialog.getByRole('button', { name: 'Save type for code' }).click();
         expect((await saved).ok()).toBeTruthy();
-        await expect(select).toHaveValue('number');
-        await expect(dialog.getByRole('button', { name: 'Save type for color' })).toBeDisabled();
-        const cookie = await adminLogin();
-        const schema = await apiFetch(cookie, `/datasets/${datasetId}/schema`);
-        expect(schema.find((field: { name: string }) => field.name === 'color').declared_type).toBe('number');
+        expect((await (await saved).json()).converted).toBe(5);
+        await expect(dialog.getByLabel('Declared type for code')).toHaveValue('number');
+        schema = await apiFetch(cookie, `/datasets/${datasetId}/schema`);
+        expect(schema.find((field: { name: string }) => field.name === 'code').declared_type).toBe('number');
         const samples = await apiFetch(cookie, `/datasets/${datasetId}/samples/query`, {
             method: 'POST', body: JSON.stringify({ limit: 10 }),
         });
+        expect(samples.items.map((sample: { metadata: { code: unknown } }) => sample.metadata.code).sort())
+            .toEqual([1, 2, 3, 4, 5]);
         expect(samples.items.map((sample: { metadata: { color: string } }) => sample.metadata.color).sort())
             .toEqual(['blue', 'green', 'infrared', 'red', 'reddish']);
     });

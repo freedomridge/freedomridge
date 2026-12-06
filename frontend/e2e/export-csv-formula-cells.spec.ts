@@ -4,6 +4,7 @@ import path from 'path';
 import { test, expect, type Locator, type Page } from '@playwright/test';
 import { AUTH_STATE, expectTotal } from './helpers';
 import { adminLogin, apiFetch, deleteDatasetAndWait } from './api';
+import { plantMetadata } from './stored-values';
 
 // The Export dialog's CSV never holds a cell a spreadsheet would run as a formula, every text cell is quoted, and the
 // rest of the file is as it was (contract "a CSV the app writes can't run as a formula", sections 1 to 3; surface
@@ -15,6 +16,11 @@ import { adminLogin, apiFetch, deleteDatasetAndWait } from './api';
 //    is exported with the dialog (Whole dataset, Select all), and the downloaded file is parsed by RFC 4180's rules
 //    (quoted cells, doubled quotes, line breaks inside quotes), keeping each cell's text as written. Each written cell
 //    is compared with the contract's, quotes included: a text quoted, a number bare, null and a missing field empty.
+//    `cell` holds lists and objects beside numbers and texts, which no write makes any more (a write keeps a field's
+//    type: a first write mixing them is refused). A database holds such a field until its repair has run, and the
+//    export must stay safe on it, so the values are planted by SQL (stored-values.ts), as an older release's one write
+//    of them left them: the field a text field, as that write typed it. The samples are written with a text in `cell`
+//    first, which gives the field that type, and the cases' values replace it before the statistics are counted.
 // 2. The fixture's whole rows: a dataset whose first exported column is a number field and whose second is a text
 //    field. The dialog writes the columns in the order their fields are ticked (filepath is ticked when it opens), so
 //    filepath is unticked and the two fields ticked in order. Its raw lines are compared, since what matters is what a
@@ -86,13 +92,19 @@ function parseCsv(text: string): Cell[][] {
     return records;
 }
 
-/** A dataset of these samples, once the schema the dialog lists its fields from holds every one of `fields`. */
-async function makeDataset(cookie: string, name: string, samples: object[], fields: string[]): Promise<{ id: number; ids: number[] }> {
+/**
+ * A dataset of these samples, once the schema the dialog lists its fields from holds every one of `fields`. `plant`,
+ * given the samples' ids, puts in what no write makes any more, before the statistics are counted.
+ */
+async function makeDataset(
+    cookie: string, name: string, samples: object[], fields: string[], plant?: (id: number, ids: number[]) => Promise<void>,
+): Promise<{ id: number; ids: number[] }> {
     const id = (await apiFetch(cookie, '/datasets', {
         method: 'POST',
         body: JSON.stringify({ name, description: 'CSV formula cells fixture' }),
     })).id;
     const { ids } = await apiFetch(cookie, `/datasets/${id}/samples`, { method: 'POST', body: JSON.stringify({ samples }) });
+    if (plant) await plant(id, ids);
     await apiFetch(cookie, `/datasets/${id}/refresh-stats`, { method: 'POST' });
     await expect.poll(async () => {
         const listed: { name: string }[] = await apiFetch(cookie, `/datasets/${id}/field-stats`, { method: 'POST', body: JSON.stringify({}) });
@@ -162,11 +174,13 @@ test.describe('every case, one sample each', () => {
         test.setTimeout(120_000);  // an ingest, and its statistics counted, on a busy server
         cookie = await adminLogin();
         dsName = `${PREFIX}-${randomUUID().slice(0, 8)}`;
+        const planted = (row: Row) => 'cell' in row.metadata;  // all but the sample without the field
         ({ id: datasetId, ids } = await makeDataset(cookie, dsName, ROWS.map((row, i) => ({
             filepath: filepath(i),
             tags: row.tags,
-            metadata: { ...row.metadata, amount: amount(i), [HEADER_FIELD]: 'x' },
-        })), [HEADER_FIELD, 'amount', 'cell']));
+            metadata: { ...(planted(row) ? { cell: 'planted' } : {}), amount: amount(i), [HEADER_FIELD]: 'x' },
+        })), [HEADER_FIELD, 'amount', 'cell'], (id, written) => plantMetadata(cookie, id, ROWS.flatMap((row, i) =>
+            planted(row) ? [{ sample: written[i], metadata: { cell: row.metadata.cell } }] : []))));
     });
 
     test.afterAll(async () => {
