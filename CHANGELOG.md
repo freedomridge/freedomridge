@@ -4,27 +4,45 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
-## Unreleased
+## 3.1.0 (2026-12-06)
 
-### 422: fix the data or the field; retrying won't pass
+Writes are held to each field's type: a value that doesn't fit its field is refused (422) instead of stored, and the
+upgrade makes the values already stored fit. A field can hold a list of instance masks, each with its label, drawn in
+the sample view and in the grid. Image metrics can be computed on the server, as a job started from Dataset Settings or
+the SDK. The web app asks a read again after a network error; a mirror's images count as media at its primary; the
+server's media cache no longer keeps a damaged copy of a picture; a dataset you may not open shows only its message.
+Two migrations, `0046` (with the app stopped) and `0047`, and a compose change for the job runner (Upgrade notes).
 
-- **A change in what a write accepts: a value must fit its field's type**
-  ([SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). A field keeps the type its first write gave it. A value of
-  another kind is converted where nothing is lost (into a number field, a text written as a plain decimal number:
-  `"4.50"` is stored as 4.5; into a yes/no field, `"true"` and `"false"`) and refused where something would be. A
-  refused request writes nothing and answers 422 `value_does_not_fit`, naming each field at fault with its type, how
-  many values and one sample; the SDK raises `fridge.FieldTypeError`, a `requests.HTTPError` with `.fields`.
-  **Writes that passed before are refused now.** The commonest, from CSV files: `""` sent to a datetime field was
-  stored, and is refused. Retrying won't pass: change the field's type, or clear the field, or fix the data. An
-  importer that sends batches has written the batches before the refused one. Before, such a value was stored, a
-  statistics refresh listed it, and from then on every add of the field failed with `invalid input syntax for type
-  json`; a number field's listed values now hold numbers only. Also: a value sent back as the sample stores it is
-  not judged, so a sample can still be saved; a bulk set job is judged when it is asked for, and its request gives a
-  new field its type; of two writes that first give a field a type at once, one gets a 409 that the SDK retries; a
-  rename or a clone with `overwrite` is refused (422 `overwrite_does_not_fit`) when a value the target keeps doesn't
-  fit the type it takes; a type change by hand is refused while a bulk job on the dataset is unfinished; a quality
-  score is refused into a field that exists and isn't a number field; a bulk job's units judge what they write, and
-  one that meets a field given another type meanwhile fails the job, which can only be discarded.
+### Upgrade notes
+
+- **Stored values are made to fit their types** by migration `0046_stored_values_fit.sql`, applied with
+  `scripts/apply_migrations.sh` with the app stopped (step 4 of [Upgrading](docs/UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)).
+  A value that converts is converted where it lies; a field whose values another type takes as they are takes that
+  type (a promoted one loses its index, and its display type and overlay are forgotten); a field no one type takes (a
+  list among texts) is left as it is and named. The runner prints a line a field. It reads every sample, and rewrites
+  only the rows that hold a value to convert; a read-only query in the upgrade notes lists beforehand what it will do,
+  and another finds a field's stray values. Followers fetch a primary's repair at their next sync.
+- **A third job lane** (`background`, for the image metrics job) by migration `0047_background_lane.sql`, which only
+  widens the two lane checks; apply it with `scripts/apply_migrations.sh` as usual.
+- **The job runner reads sample files now**: in `docker-compose.prod.yml` it gets the backend's storage settings
+  (`STORAGE_TYPE`, `S3_BUCKET`, `S3_REGION`, one list for both services) and a quarter of the page's CPU weight: every
+  service now says its CPU shares, 1024, and the job runner `JOB_RUNNER_CPU_SHARES` (default 170), in
+  `docker-compose.try.yml` (what `npx freedomridge` runs) too. A deployment of its
+  own that starts the job runner gives it the same storage settings as the backend, or every `s3://` sample of a
+  dataset served by them counts as not readable. A deployment that computes metrics should set
+  `JOB_RUNNER_MEMORY_LIMIT`: without it an image between the memory free and the most the runner can have waits two
+  minutes before it is counted short of memory ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#cpu-and-memory)).
+- **A primary's proxy configuration is rendered and loaded again** for a mirror's images to get the media limits
+  (below): after the upgrade, `docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate nginx` on the
+  primary ([Upgrading](docs/UPGRADING.md#primaries-and-followers)). The primary's release brings it; a follower that
+  upgrades alone gains nothing from it. A primary behind a proxy of its own gives that path
+  (`/api/follower/datasets/{id}/samples/{sid}/media`) its media limits there.
+- A rename's or a clone's job judges what each of its units copies by the target's type, so a job asked for before
+  this release whose source the upgrade gave another type fails at its next unit (that unit writes nothing; discard
+  the job).
+
+### Added
+
 - **New: a request that adds samples may name the types of its fields** (`field_types`; the SDK's
   `add_samples(..., field_types=...)`, [SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). A field with no type
   yet takes the one named, whatever the batch holds, so an importer's fields are typed alike in every batch, and
@@ -32,25 +50,6 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   `python -m fridge.sync_between_instances` name the source's types with each batch, so a copy's fields have the
   source's types in whatever order its samples are written. The iNaturalist and OSV-5M demo importers name theirs
   with each batch, in place of retyping their fields after the import.
-- **A type change by hand converts what converts, or is refused**
-  ([SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). `set_field_type` and Dataset Settings > Fields now keep the
-  rule for what is stored: a value that converts to the new type is converted (texts like `"4"` to numbers), and a
-  value that neither fits nor converts refuses the change (422 `type_change_refused`, with the count and one sample),
-  nothing changed. Before, it changed the record and rewrote nothing, so a text field declared a number kept its
-  texts, a way into the fault above. To `unknown` it is refused while the field holds a value (clear it instead). A
-  change with values to convert on a dataset of more than 1,000 samples runs as a job that converts first and changes
-  the type last; until it
-  ends the field takes no other write (a 409 the SDK waits on), and writes of other fields go on. The settings page
-  shows the refusal's reason, and while such a job runs, that it does.
-- **A version restore ends with every stored value fitting its type**, as the upgrade leaves a database (below): its
-  answer adds `repaired` and `left`. A restore that would change an indexed field's type, or bring back a value its
-  index refuses, answers 409 `restore_needs_index_removed` before anything changes.
-- A rename's or a clone's job judges what each of its units copies by the target's type, so a job asked for before
-  this release whose source the upgrade gave another type fails at its next unit (that unit writes nothing; discard
-  the job).
-
-### Lists of instance masks
-
 - **New: one field holds a list of instance masks, each with its label**
   ([SDK.md](docs/SDK.md#lists-of-instance-masks)), as a box field holds boxes: `[{"maskPath", "label", "id", ...}]`,
   written with the SDK's new `InstanceMask` and `InstanceMasks`, in place of a field per mask. The field is one row
@@ -68,8 +67,6 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   cannot read packed pictures exactly) shows one small mark, whose hover text counts them by kind. A sample opened
   over a grid still loading goes first: the grid waits until the sample's masks are drawn. A version's grid, the
   version page's own included, draws the version's lists.
-- **Changed: with any overlay on, a grid cell's image still loads lazily and is asked for again when a load fails**,
-  as with none on. With an overlay on it loaded at once, on screen or not, and one failed load left it blank.
 - `InstanceMask` refuses (`ValueError`) an `id` that is neither text nor a whole number and a `pixel_value` that is
   no whole number from 1 to 255: masks the app would mark as ones it cannot draw.
 - **New: a box with a mask.** `Detection(..., mask_path=...)` writes a box that names its mask's picture; the box
@@ -77,12 +74,6 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 - **New: `element` in the media route.** `GET /api/samples/{id}/media?field=<field>.maskPath&element=<id>` answers
   the file of the mask of that list whose `id` is `<id>`. A mirror passes it to its primary, so a mirror shows these
   masks only when its primary runs this release ([FOLLOWERS.md](docs/FOLLOWERS.md)).
-- A single mask (`{"maskPath": ...}` in a field) is read, listed, coloured and drawn as before. A list of
-  `{"maskPath", "label"}` stored before this release, which was read as classifications (text badges), is now drawn as
-  masks; the dataset's fields read it as a masks list after its first write or a full statistics refresh.
-
-### Image metrics computed on the server
-
 - **New: image metrics as a job on the server** ([DATASET_MANAGEMENT.md](docs/DATASET_MANAGEMENT.md#image-metrics),
   [SDK.md](docs/SDK.md#image-metrics-here-or-on-the-server)). Dataset Settings > Image metrics (a new tab), `POST
   /datasets/{id}/image-metrics` or the SDK's `compute_metrics(on_server=True)` start a run that computes the eight
@@ -103,40 +94,50 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   rename or clone onto one, is refused (409). It runs in a new job lane, `background`, so no other job of the dataset
   waits for it, and computes at the lowest CPU priority within a memory budget. A mirror refuses it: run it on the
   primary, and the numbers arrive with the next sync (every number written is a change the mirrors sync).
+
+### Changed
+
+- **A change in what a write accepts: a value must fit its field's type**
+  ([SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). A field keeps the type its first write gave it. A value of
+  another kind is converted where nothing is lost (into a number field, a text written as a plain decimal number:
+  `"4.50"` is stored as 4.5; into a yes/no field, `"true"` and `"false"`) and refused where something would be. A
+  refused request writes nothing and answers 422 `value_does_not_fit`, naming each field at fault with its type, how
+  many values and one sample; the SDK raises `fridge.FieldTypeError`, a `requests.HTTPError` with `.fields`.
+  **Writes that passed before are refused now.** The commonest, from CSV files: `""` sent to a datetime field was
+  stored, and is refused. Retrying won't pass: change the field's type, or clear the field, or fix the data. An
+  importer that sends batches has written the batches before the refused one. Before, such a value was stored, a
+  statistics refresh listed it, and from then on every add of the field failed with `invalid input syntax for type
+  json`; a number field's listed values now hold numbers only. Also: a value sent back as the sample stores it is
+  not judged, so a sample can still be saved; a bulk set job is judged when it is asked for, and its request gives a
+  new field its type; of two writes that first give a field a type at once, one gets a 409 that the SDK retries; a
+  rename or a clone with `overwrite` is refused (422 `overwrite_does_not_fit`) when a value the target keeps doesn't
+  fit the type it takes; a type change by hand is refused while a bulk job on the dataset is unfinished; a quality
+  score is refused into a field that exists and isn't a number field; a bulk job's units judge what they write, and
+  one that meets a field given another type meanwhile fails the job, which can only be discarded.
+- **A type change by hand converts what converts, or is refused**
+  ([SDK.md](docs/SDK.md#a-value-must-fit-its-fields-type)). `set_field_type` and Dataset Settings > Fields now keep the
+  rule for what is stored: a value that converts to the new type is converted (texts like `"4"` to numbers), and a
+  value that neither fits nor converts refuses the change (422 `type_change_refused`, with the count and one sample),
+  nothing changed. Before, it changed the record and rewrote nothing, so a text field declared a number kept its
+  texts, a way into the fault above. To `unknown` it is refused while the field holds a value (clear it instead). A
+  change with values to convert on a dataset of more than 1,000 samples runs as a job that converts first and changes
+  the type last; until it
+  ends the field takes no other write (a 409 the SDK waits on), and writes of other fields go on. The settings page
+  shows the refusal's reason, and while such a job runs, that it does.
+- **A version restore ends with every stored value fitting its type**, as the upgrade leaves a database (Upgrade notes): its
+  answer adds `repaired` and `left`. A restore that would change an indexed field's type, or bring back a value its
+  index refuses, answers 409 `restore_needs_index_removed` before anything changes.
+- **Changed: with any overlay on, a grid cell's image still loads lazily and is asked for again when a load fails**,
+  as with none on. With an overlay on it loaded at once, on screen or not, and one failed load left it blank.
+- A single mask (`{"maskPath": ...}` in a field) is read, listed, coloured and drawn as before. A list of
+  `{"maskPath", "label"}` stored before this release, which was read as classifications (text badges), is now drawn as
+  masks; the dataset's fields read it as a masks list after its first write or a full statistics refresh.
 - **The SDK computes image metrics with numpy and Pillow only.** `fridge.compute_image_metrics` gives the same numbers
   as before, bit for bit, without OpenCV; the `metrics` extra installs nothing more (it stays a valid name).
 - **`compute_metrics()` on the caller's machine follows the server's rule**: it skips a sample none of whose eight
   keys is missing (before: any sample with `brightness`), writes only the keys a sample lacks (before: all eight, over
   a typed `brightness`), and refuses with `fridge.FieldTypeError` before reading an image when one of the eight fields
   exists with another type (before: it wrote numbers into a text field).
-
-### Upgrade notes
-
-- **A third job lane** (`background`, for the image metrics job) by migration `0047_background_lane.sql`, which only
-  widens the two lane checks; apply it with `scripts/apply_migrations.sh` as usual.
-- **The job runner reads sample files now**: in `docker-compose.prod.yml` it gets the backend's storage settings
-  (`STORAGE_TYPE`, `S3_BUCKET`, `S3_REGION`, one list for both services) and a quarter of the page's CPU weight: every
-  service now says its CPU shares, 1024, and the job runner `JOB_RUNNER_CPU_SHARES` (default 170), in
-  `docker-compose.try.yml` (what `npx freedomridge` runs) too. A deployment of its
-  own that starts the job runner gives it the same storage settings as the backend, or every `s3://` sample of a
-  dataset served by them counts as not readable. A deployment that computes metrics should set
-  `JOB_RUNNER_MEMORY_LIMIT`: without it an image between the memory free and the most the runner can have waits two
-  minutes before it is counted short of memory ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#cpu-and-memory)).
-- **Stored values are made to fit their types** by migration `0046_stored_values_fit.sql`, applied with
-  `scripts/apply_migrations.sh` with the app stopped (step 4 of [Upgrading](docs/UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)).
-  A value that converts is converted where it lies; a field whose values another type takes as they are takes that
-  type (a promoted one loses its index, and its display type and overlay are forgotten); a field no one type takes (a
-  list among texts) is left as it is and named. The runner prints a line a field. It reads every sample, and rewrites
-  only the rows that hold a value to convert; a read-only query in the upgrade notes lists beforehand what it will do,
-  and another finds a field's stray values. Followers fetch a primary's repair at their next sync.
-- **A primary's proxy configuration is rendered and loaded again** for a mirror's images to get the media limits
-  (below): after the upgrade, `docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate nginx` on the
-  primary ([Upgrading](docs/UPGRADING.md#primaries-and-followers)). The primary's release brings it; a follower that
-  upgrades alone gains nothing from it. A primary behind a proxy of its own gives that path
-  (`/api/follower/datasets/{id}/samples/{sid}/media`) its media limits there.
-
-### Changed
-
 - **Every read the web app makes is asked again after a network error.** Most of the app already asked a lost read
   again 3 times over 7 seconds; the rest failed at once and stayed failed until a reload. Now the grid's pages, the
   map's fits (to the selected samples, to a region, to a drawn polygon, Zoom to Data), the embeddings map's lookups,
