@@ -84,7 +84,7 @@ test.describe('job cancel and history', () => {
         await expect(indicator).toContainText('Remove this job from the queue?');
         await indicator.getByRole('button', { name: 'Cancel job' }).click();
         await expect(indicator).toContainText('The job is busy; try again in a moment.');
-        await expect(page.getByText(/Couldn't load data/)).toHaveCount(0);
+        await expect(page.getByText(/Couldn't load data/)).toHaveCount(0, { timeout: 5_000 });
     });
 
     test('a double click sends one cancellation, and a job that already finished says so', async ({ page, datasetId }) => {
@@ -169,7 +169,7 @@ test.describe('job cancel and history', () => {
         const dialog = page.getByTestId('job-history-dialog');
         await expect(dialog.getByTestId('job-history-unavailable')).toBeVisible();
         await expect(dialog).not.toContainText('No jobs have run');
-        await expect(page.getByText(/Couldn't load data/)).toHaveCount(0);
+        await expect(page.getByText(/Couldn't load data/)).toHaveCount(0, { timeout: 5_000 });
     });
 
     test('reads the real history and global job responses without assuming they are empty', async ({ page, datasetId }) => {
