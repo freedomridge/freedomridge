@@ -6,6 +6,7 @@ import { classColor } from '@/lib/mask-paint';
 import { classMap, pixelValues, planeWidth, type ClassRule, type ProbabilityView } from '@/lib/class-rules';
 import { COLORMAPS, DEFAULT_COLORMAP } from '@/lib/colormaps';
 import { getSampleMediaUrl } from '@/lib/media-utils';
+import { loadScriptPicture } from '@/lib/picture-tries';
 
 interface Props {
     sampleId: number;
@@ -66,16 +67,12 @@ export function ClassProbabilityRenderer({
     const [error, setError] = useState<string | null>(null);
 
     useEffect(() => {
-        let cancelled = false;
         // eslint-disable-next-line react-hooks/set-state-in-effect -- blank the previous sample's overlay while this one loads
         setDecoded(null);
         setError(null);
         const src = getSampleMediaUrl(sampleId, `${fieldName}.probPath`, undefined, undefined, undefined, versionId);
-        const img = new Image();
-        img.crossOrigin = 'Anonymous';
-        img.src = src;
-        img.onload = () => {
-            if (cancelled) return;
+        // Asked for again as a grid tile is (contract g18, rule 5); its error shows after the last try only.
+        const read = (img: HTMLImageElement) => {
             try {
                 planeWidth(img.width, classes);
                 const canvas = document.createElement('canvas');
@@ -89,12 +86,11 @@ export function ClassProbabilityRenderer({
                 setError(e instanceof Error ? e.message : String(e));
             }
         };
-        img.onerror = () => {
-            if (!cancelled) setError(`Couldn't load ${fieldName}'s probabilities`);
-        };
-        return () => {
-            cancelled = true;
-        };
+        return loadScriptPicture(src, {
+            crossOrigin: 'Anonymous',
+            onLoad: read,
+            onGiveUp: () => setError(`Couldn't load ${fieldName}'s probabilities`),
+        });
     }, [sampleId, fieldName, probPath, versionId, classes]);
 
     useEffect(() => {

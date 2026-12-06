@@ -403,7 +403,9 @@ export function DatasetGrid({ datasetId, filters, filtersReady = true, activeMed
         if (p < 0 || pagesRef.current.has(p) || fetchingRef.current.has(p)) return;
         const { datasetId, filters, sortBy, sortOrder, rankOrderIds, rankByParent, key } = paramsRef.current;
         fetchingRef.current.add(p);
-        getSamples(datasetId, PAGE_SIZE, p * PAGE_SIZE, filters, sortBy, sortOrder, true, undefined, undefined, rankOrderIds, rankByParent)
+        // Asked again after a network error while the view is still the one that asked (readAgain, lib/api.ts).
+        const stillWanted = () => paramsRef.current.key === key;
+        getSamples(datasetId, PAGE_SIZE, p * PAGE_SIZE, filters, sortBy, sortOrder, true, undefined, undefined, rankOrderIds, rankByParent, { stillWanted })
             .then(res => {
                 if (paramsRef.current.key !== key) return;   // filters/sort changed → discard
                 pagesRef.current.set(p, res.items);
@@ -495,9 +497,10 @@ export function DatasetGrid({ datasetId, filters, filtersReady = true, activeMed
         // similarity/patch rank (rankOrderIds/rankByParent). Without them the server falls back to
         // ORDER BY id and the [lo,hi] window is a different, off-screen set than what's displayed,
         // so a shift-select grabs the wrong ids.
-        const { datasetId, filters, sortBy, sortOrder, rankOrderIds, rankByParent } = paramsRef.current;
+        const { datasetId, filters, sortBy, sortOrder, rankOrderIds, rankByParent, key } = paramsRef.current;
         try {
-            const res = await getSamples(datasetId, hi - lo + 1, lo, filters, sortBy, sortOrder, true, true, 'id', rankOrderIds, rankByParent);
+            const res = await getSamples(datasetId, hi - lo + 1, lo, filters, sortBy, sortOrder, true, true, 'id', rankOrderIds, rankByParent,
+                { stillWanted: () => paramsRef.current.key === key });
             onRangeSelection(res.items.map(s => s.id), additive);
         } catch {
             onRangeSelection(idsInRange(lo, hi), additive);  // fall back to cached
@@ -557,7 +560,8 @@ export function DatasetGrid({ datasetId, filters, filtersReady = true, activeMed
                 if (pages.length === 0) return [];
                 const next = pages[pages.length - 1] + 1;
                 const { datasetId, filters, sortBy, sortOrder, rankOrderIds, rankByParent, key } = paramsRef.current;
-                const res = await getSamples(datasetId, PAGE_SIZE, next * PAGE_SIZE, filters, sortBy, sortOrder, true, undefined, undefined, rankOrderIds, rankByParent);
+                const res = await getSamples(datasetId, PAGE_SIZE, next * PAGE_SIZE, filters, sortBy, sortOrder, true, undefined, undefined, rankOrderIds, rankByParent,
+                    { stillWanted: () => paramsRef.current.key === key });
                 if (paramsRef.current.key !== key) return contiguousRun().samples;
                 pagesRef.current.set(next, res.items);
                 notePage(key, next, res.items.length);

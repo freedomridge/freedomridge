@@ -155,7 +155,7 @@ export default function ViewManager({
     async function handleReopenView() {
         if (!sourceView) return;
         try {
-            onLoadView(await getView(sourceView.slug));
+            onLoadView(await getView(sourceView.slug, {}));  // asked again after a network error (readAgain, lib/api.ts)
         } catch (e) {
             alert(e instanceof Error ? e.message : 'Failed to open the view');
         }

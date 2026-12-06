@@ -23,6 +23,7 @@ import {
     type ViewStage,
 } from '@/lib/api';
 import { getSampleMediaUrl } from '@/lib/media-utils';
+import { RetryImg } from './retry-img';
 import { useFilters } from '@/contexts/FilterContext';
 import { conceptStage } from '@/lib/filter-query';
 import { refusal, type AccessLevel } from '@/lib/access-level';
@@ -848,12 +849,14 @@ function ConceptCard({
                                             onClick={() => onSampleClick?.(b.sample)}
                                             title={`score ${b.score.toFixed(3)} — ${b.cut ? 'currently hidden' : 'currently kept'}`}
                                         >
-                                            {/* eslint-disable-next-line @next/next/no-img-element -- authenticated media proxy, next/image not applicable */}
-                                            <img
+                                            {/* Asked for again as a grid tile is; after the last try, the grid's tile for media
+                                                that could not be loaded, and a session check (contract g18, rule 5). */}
+                                            <RetryImg
                                                 src={getSampleMediaUrl(b.sample.id, b.sample.metadata?.thumbnail_path ? 'thumbnail_path' : 'filepath')}
                                                 alt=""
                                                 className="w-full h-full object-cover"
                                                 loading="lazy"
+                                                onError={() => window.dispatchEvent(new Event('fridge:check-session'))}
                                             />
                                         </div>
                                         <div className="flex gap-0.5">

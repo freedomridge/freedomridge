@@ -135,6 +135,25 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   upgrades alone gains nothing from it. A primary behind a proxy of its own gives that path
   (`/api/follower/datasets/{id}/samples/{sid}/media`) its media limits there.
 
+### Changed
+
+- **Every read the web app makes is asked again after a network error.** Most of the app already asked a lost read
+  again 3 times over 7 seconds; the rest failed at once and stayed failed until a reload. Now the grid's pages, the
+  map's fits (to the selected samples, to a region, to a drawn polygon, Zoom to Data), the embeddings map's lookups,
+  the searches, a concept's step buttons, Find Duplicates, Sparse Sample, the export, the tag dialog's counts, the
+  count before a version is reverted, the Saved Views list and the stage editor's query text are asked again as the
+  rest of the app is: after no answer, a body cut short, a 5xx or a 429, up to 3 more times after 1, 2 and 4 seconds;
+  any other 4xx is an answer. A read no longer wanted (the grid's view changed, a fit's polygon deleted) is not asked
+  again, and a late answer for it is dropped: a polygon deleted while its extent was asked for never moves the map.
+  Nothing of a failure a later try mends is shown or written to the console. A long action (promoting a field, a
+  concept, a field's type) follows its job through lost polls, 5xx and 429 answers until the job ends; only the job's
+  end or another 4xx fails it, so a server restarting while its job runs no longer fails the action. The sample view's picture
+  and the duplicate and concept thumbnails are asked for again as a grid tile is (3 more times after 0.8, 2 and 5
+  seconds), and the thumbnails then show the grid's "Unavailable" tile instead of a broken picture; the heatmap, the
+  single mask and the class probabilities take the same tries. A request that writes is never asked again. This gets
+  through a few seconds without the server, not a release (about half a minute): through a release the app shows
+  errors as before and a reload mends it.
+
 ### Fixed
 
 - **A mirror's images count as media at its primary** ([FOLLOWERS.md](docs/FOLLOWERS.md#reaching-the-primary)). A

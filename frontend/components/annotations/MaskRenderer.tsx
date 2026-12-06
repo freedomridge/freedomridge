@@ -4,6 +4,7 @@ import React, { useRef, useEffect, useMemo, useState } from 'react';
 import type { FieldColorConfig } from '@/lib/api';
 import { maskColorKey, maskColorTable, paintMask } from '@/lib/mask-paint';
 import { getSampleMediaUrl } from '@/lib/media-utils';
+import { loadScriptPicture } from '@/lib/picture-tries';
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -69,23 +70,18 @@ export function MaskRenderer({
     // otherwise a stale onload could overwrite the current sample's mask with
     // the previous one's.
     useEffect(() => {
-        let cancelled = false;
         // Drop the previous sample's bitmap so the canvas blanks (see the draw
         // effect's clear-on-empty) until this sample's mask downloads — otherwise
         // the prior overlay lingers over the new image during navigation.
         // eslint-disable-next-line react-hooks/set-state-in-effect
         setMaskImage(null);
         const src = getSampleMediaUrl(sampleId, `${fieldName}.maskPath`, undefined, undefined, undefined, versionId);
-        const img = new Image();
-        img.crossOrigin = "Anonymous";
-        img.src = src;
-        img.onload = () => {
-            if (!cancelled) setMaskImage(img);
-        };
-        img.onerror = (e) => {
-            if (!cancelled) console.error("Failed to load mask:", src, e);
-        };
-        return () => { cancelled = true; };
+        // Asked for again as a grid tile is (contract g18, rule 5); the console hears of it after the last try only.
+        return loadScriptPicture(src, {
+            crossOrigin: 'Anonymous',
+            onLoad: img => setMaskImage(img),
+            onGiveUp: e => console.error("Failed to load mask:", src, e),
+        });
     }, [sampleId, fieldName, versionId]);
 
     // The mask's pixels, decoded once per mask: the paint below and hover lookups both read them.
