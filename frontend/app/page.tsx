@@ -1,7 +1,7 @@
 'use client';
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { getDatasets, deleteDataset } from '@/lib/api';
+import { getDatasets, deleteDataset, readAgain } from '@/lib/api';
 import Link from 'next/link';
 import { Trash2, X, Plus, Database } from 'lucide-react';
 import { useState } from 'react';
@@ -34,7 +34,8 @@ export default function Home() {
       const map: Record<number, { name: string; created_at: string; sample_count: number } | null> = {};
       await Promise.all(datasets.map(async (ds) => {
         try {
-          const res = await fetch(`/api/datasets/${ds.id}/versions`);
+          // Its failure is caught here, so the query library never asks it again: readAgain does.
+          const res = await readAgain('versions', `/api/datasets/${ds.id}/versions`);
           if (res.ok) {
             const versions = await res.json();
             map[ds.id] = versions.length > 0 ? versions[0] : null; // newest first

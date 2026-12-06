@@ -8,7 +8,7 @@ import { Download, Rocket, X } from 'lucide-react';
 import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useFilters, withGrain } from '@/contexts/FilterContext';
-import { getSamples, type ComplexFilter, type SchemaField, type Dataset } from '@/lib/api';
+import { getSamples, readAgain, type ComplexFilter, type SchemaField, type Dataset } from '@/lib/api';
 import { escapeCsvField } from '@/lib/csv';
 import { isLocalField, LOCAL_TAGS, localValue, type LocalFieldsHolder } from '@/lib/local-fields';
 
@@ -249,11 +249,12 @@ export function ExportDialog({ datasetId, schema, dataset, appliedCount, hasObje
                 };
                 if (afterId !== null) body.after_id = afterId;
 
-                const res = await fetch(`/api/datasets/${datasetId}/samples/query`, {
+                // Asked again after a network error unless the export was stopped (readAgain, lib/api.ts).
+                const res = await readAgain('samples-query', `/api/datasets/${datasetId}/samples/query`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(body),
-                });
+                }, { stillWanted: () => !abortRef.current });
                 if (!res.ok) {
                     // Raw fetch bypasses the api.ts ApiError choke point, so dispatch the
                     // session-expiry event ourselves — otherwise a 401 mid-export shows a generic

@@ -5,7 +5,7 @@ import { Cross2Icon } from '@radix-ui/react-icons';
 import { useQueryClient } from '@tanstack/react-query';
 import { useToast } from '@/contexts/ToastContext';
 import { useFilters } from '@/contexts/FilterContext';
-import { noticeLevelRefusal, type DatasetMirror } from '@/lib/api';
+import { noticeLevelRefusal, readAgain, type DatasetMirror } from '@/lib/api';
 import { LOCAL_TAGS } from '@/lib/local-fields';
 
 // From the tag registry. created_at/created_by null = unknown: the tag predates
@@ -85,7 +85,8 @@ export function TagManagementModal({
 
         try {
             // POST body, not query string: large selections (10k+ ids) 414 in the URL.
-            const res = await fetch(`/api/datasets/${datasetId}/samples/tag-counts`, {
+            // Asked again after a network error (readAgain, lib/api.ts).
+            const res = await readAgain('tag-counts', `/api/datasets/${datasetId}/samples/tag-counts`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ ...selectionPayload, field_name: field })

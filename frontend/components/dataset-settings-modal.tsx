@@ -4,7 +4,7 @@ import { segmentationLabelChoices } from '@/lib/labels';
 
 import * as Dialog from '@radix-ui/react-dialog';
 import { useId, useState, useMemo, type ReactNode } from 'react';
-import { Dataset, updateDataset, getDatasetSchema, promoteField, demoteField, setFieldDescription, setFieldDisplayType, setFieldType, SegmentationConfig, saveOverlayConfig, notifySamplesMutated, noticeLevelRefusal, getDatasetAccess, getAccessCandidates, grantDatasetAccess, revokeDatasetAccess, type DatasetMirror, type SchemaField, type DeclaredFieldType } from '@/lib/api';
+import { Dataset, updateDataset, getDatasetSchema, promoteField, demoteField, setFieldDescription, setFieldDisplayType, setFieldType, SegmentationConfig, saveOverlayConfig, notifySamplesMutated, noticeLevelRefusal, getDatasetAccess, getAccessCandidates, grantDatasetAccess, revokeDatasetAccess, readAgain, type DatasetMirror, type SchemaField, type DeclaredFieldType } from '@/lib/api';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { SAMPLE_COUNT_KEY } from '@/hooks/useSampleCount';
 import { SegmentationSettingsPanel } from './SegmentationSettingsPanel';
@@ -280,8 +280,9 @@ function VersionsPanel({ datasetId, mirror, level, onViewSamples }: { datasetId:
         let question: string;
         try {
             const [diffRes, datasetRes] = await Promise.all([
-                fetch(`${API_BASE}/datasets/${datasetId}/versions/current-diff/${v.id}`, { credentials: 'include' }),
-                fetch(`${API_BASE}/datasets/${datasetId}`, { credentials: 'include' }),
+                // Asked again after a network error (readAgain, lib/api.ts).
+                readAgain('version-current-diff', `${API_BASE}/datasets/${datasetId}/versions/current-diff/${v.id}`, { credentials: 'include' }),
+                readAgain('dataset', `${API_BASE}/datasets/${datasetId}`, { credentials: 'include' }),
             ]);
             const failed = [diffRes, datasetRes].find(res => !res.ok);
             if (failed) {
