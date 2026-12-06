@@ -278,6 +278,18 @@ ORDER BY s.id;
 Fix them in the app or with the SDK (`set_values_per_sample`), or clear them, then change the field's type: a type
 change converts what converts and refuses what does not ([SDK.md](SDK.md#a-value-must-fit-its-fields-type)).
 
+## The media cache's damaged files (3.1.0)
+
+Before 3.1.0 a file in the server's media cache could be saved empty, or cut off at a whole number of MiB, when a
+browser left in the middle of the image ([CHANGELOG](../CHANGELOG.md), Fixed). There is nothing for an operator to do:
+nobody searches the cache or deletes anything by hand. An empty file is read again from storage on its first request
+and replaced by the whole one; a file whose size is a whole number of MiB is checked against storage's length (a
+one-byte read) before it is served or made into a thumbnail, and read again when the two differ. Where storage does not
+answer that question, the file is served as before and nothing made from it is kept. A browser that already holds a
+bad answer keeps it for up to an hour; a reload mends it. A mirror checks its copies of its primary's files the same
+way, asking the primary; a mirror upgraded before its primary keeps a short file the two agree on until the primary is
+upgraded too.
+
 ## Upgrading to 2.11.0
 
 Two of its migrations need the app stopped, and its datetime indexes are rebuilt in the background afterwards.
