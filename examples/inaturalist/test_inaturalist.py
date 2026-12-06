@@ -171,7 +171,7 @@ def test_inline_batches_resume_and_duplicate_modes(coco, monkeypatch):
             calls.append(len(batch))
             for sample in batch:
                 assert sample.location is not None
-                assert sample.embeddings == {"clip": [1.0, 2.0]}
+                assert sample.embeddings == ({} if args.skip_embeddings else {"clip": [1.0, 2.0]})
                 assert sample.metadata["species"]["label"]
                 stored[sample.filepath] = sample.to_dict()
             return {"ids": list(range(len(batch)))}
@@ -203,6 +203,11 @@ def test_inline_batches_resume_and_duplicate_modes(coco, monkeypatch):
         common.ingest(args, samples, {}, "test", encoder_factory=no_encoder)
     args.on_duplicate = "update"
     assert common.ingest(args, samples, {}, "test", encoder_factory=encoder_factory)["written"] == 2
+    # An update with --skip-embeddings rewrites the samples, sends no vectors and never loads CLIP.
+    args.skip_embeddings = True
+    fresh = list(inat.iter_samples(root, 0, "all", Counter()))
+    assert common.ingest(args, fresh, {}, "test", encoder_factory=no_encoder)["written"] == 2
+    args.skip_embeddings = False
     # Partial/corrupt images are counted and can be retried after the writer finishes.
     stored.clear()
     path = Path(samples[0].filepath)

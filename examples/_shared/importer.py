@@ -68,6 +68,11 @@ def parser(
             type=media_uri,
             help="s3://BUCKET/PREFIX: upload the media there and record s3:// paths (default: local paths)",
         )
+        ap.add_argument(
+            "--skip-uploaded",
+            action="store_true",
+            help="With --media-uri, upload only the files S3 doesn't already hold at the same size",
+        )
     ap.add_argument("--limit", type=nonnegative, default=100, help=limit_help or "First N images in ID order; 0 = all")
     ap.add_argument("--field-name", default="clip")
     ap.add_argument("--model", default="openai/clip-vit-base-patch32")
@@ -77,6 +82,11 @@ def parser(
     credentials(ap)
     hash_arguments(ap)
     ap.add_argument("--no-reduce", action="store_true")
+    ap.add_argument(
+        "--skip-embeddings",
+        action="store_true",
+        help="Compute no vectors and fit no map: for an update of samples whose vectors are already there",
+    )
     if work_dir:
         ap.add_argument(
             "--work-dir",
@@ -359,6 +369,7 @@ class Media:
     def __init__(self, args, client=None):
         self.data_root = args.data_root.resolve()
         self.uri = getattr(args, 'media_uri', None)
+        self.skip_uploaded = getattr(args, 'skip_uploaded', False)
         self._client = client
         self._uploaded = set()  # this run's uploads: a parent's image is not sent again with its objects
         if self.uri:
@@ -433,8 +444,20 @@ class Media:
 
         return self._rewrite(sample, local)
 
+    def _held(self, key):
+        """The size of the object S3 holds at `key`, or None when it holds none."""
+        from botocore.exceptions import ClientError
+
+        try:
+            return self.client.head_object(Bucket=self.bucket, Key=key)['ContentLength']
+        except ClientError as error:
+            if error.response.get('Error', {}).get('Code') in ('404', 'NoSuchKey', 'NotFound'):
+                return None
+            raise
+
     def upload(self, files):
-        """Upload {s3 uri: local path} in parallel; the first failure cancels the files not yet started."""
+        """Upload {s3 uri: local path} in parallel; the first failure cancels the files not yet started. With
+        --skip-uploaded, a file S3 already holds at the same size is not sent again."""
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         if not files:
@@ -442,14 +465,12 @@ class Media:
         client = self.client  # created here, once: boto3's default session is not thread-safe
 
         def put(remote, path):
+            key = remote.removeprefix(f's3://{self.bucket}/')
+            if self.skip_uploaded and self._held(key) == os.path.getsize(path):
+                return
             content_type = mimetypes.guess_type(path)[0] or 'application/octet-stream'
             with open(path, 'rb') as body:
-                client.put_object(
-                    Bucket=self.bucket,
-                    Key=remote.removeprefix(f's3://{self.bucket}/'),
-                    Body=body,
-                    ContentType=content_type,
-                )
+                client.put_object(Bucket=self.bucket, Key=key, Body=body, ContentType=content_type)
 
         with ThreadPoolExecutor(UPLOAD_THREADS) as pool:
             futures = [pool.submit(put, remote, path) for remote, path in files.items()]
@@ -935,13 +956,14 @@ def ingest(
             if not pending:
                 continue
             attach_hashes(args, pending, images)
-            if encoder is None:
-                encoder = (encoder_factory or ClipEncoder)(args)
-            vectors = encoder(images)
-            if len(vectors) != len(pending):
-                raise RuntimeError("Encoder returned the wrong number of vectors")
-            for sample, vector in zip(pending, vectors):
-                sample.embeddings = {args.field_name: vector}
+            if not getattr(args, 'skip_embeddings', False):
+                if encoder is None:
+                    encoder = (encoder_factory or ClipEncoder)(args)
+                vectors = encoder(images)
+                if len(vectors) != len(pending):
+                    raise RuntimeError("Encoder returned the wrong number of vectors")
+                for sample, vector in zip(pending, vectors):
+                    sample.embeddings = {args.field_name: vector}
             result = add_batch(dataset, pending, args.on_duplicate, media)
             counts["written"] += len(result.get("ids", []))
             counts["duplicate_skipped"] += result.get("skipped", 0)

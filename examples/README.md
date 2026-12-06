@@ -269,6 +269,14 @@ that the backend can read the bucket; a 403 means the bucket is not in its `S3_B
 setting or a storage configuration. BDD100K (which records its own S3 paths with
 `--s3-bucket`) and TuSimple (whose terms keep it local) have no `--media-uri`.
 
+To rewrite a dataset an earlier version imported with this version's fields, rerun its importer with
+`--on-duplicate update`: each existing sample's metadata is replaced. `--skip-embeddings` keeps the vectors and maps
+the dataset already has (none are computed or sent), and with `--media-uri`, `--skip-uploaded` sends only the files
+S3 doesn't already hold at the same size (it asks S3 for each file's size, which needs `s3:ListBucket` as well as
+`s3:GetObject`: without it a missing file answers 403 and the import stops). A metadata key the importer doesn't write
+is gone afterwards, including one written since the import; tags are merged, and a list column the importer no longer
+writes keeps its values.
+
 ## Resume, logs and verification
 
 Downloads use parallel HTTP ranges, verify Content-Length and available published
