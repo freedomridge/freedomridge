@@ -88,9 +88,22 @@ def test_render_rejects_invalid_entry_before_nginx(render, entry):
     assert not calls.exists()
 
 
+def tracked_conf_files():
+    """The repository's own *.conf files: the tracked ones. A walk of the folder also meets installed packages,
+    builds and caches (node_modules, launcher/release, .next), which other steps of a run write and remove while
+    the tests run, so what it finds there depends on the moment."""
+    listed = subprocess.run(
+        ['git', '-C', str(ROOT), 'ls-files', '-z', '*.conf'],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [ROOT / name for name in listed.stdout.split('\0') if name]
+
+
 def test_every_nginx_zone_uses_client_key():
     zones = []
-    for path in ROOT.rglob('*.conf'):
+    for path in tracked_conf_files():
         for match in re.finditer(r'^\s*limit_(?:req|conn)_zone\s+(\S+)', path.read_text(), re.M):
             zones.append((path.relative_to(ROOT), match.group(1)))
     assert len(zones) == 8
