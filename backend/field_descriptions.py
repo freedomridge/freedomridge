@@ -3,7 +3,8 @@ server's own for the fields every dataset has, which only the server writes.
 
 Nobody describes a field by guessing from its name: a field named `brightness` may be a user's own, held as 0 to 1.
 The SDK describes the fields its compute_metadata() and compute_metrics() compute, when it computes them, as the
-user running it (python/fridge/core/dataset.py, COMPUTED_FIELD_DESCRIPTIONS).
+user running it (python/fridge/core/dataset.py, COMPUTED_FIELD_DESCRIPTIONS); the server's image metrics job gives
+the eight it computes the same descriptions, with the registration that makes each field (backend/image_metrics.py).
 
 A field with no row of its own (id, filepath, created_at, last_modified_at, tags, media_type, and the label fields
 the statistics find, such as detections.label) is given one when someone describes it, with origin 'system': the

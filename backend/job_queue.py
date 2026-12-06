@@ -24,6 +24,9 @@ QUEUE_TRANSACTION_SECONDS = 10.0
 # budget: a publisher that takes its full budget, or waits while another slot blocks the shared event loop,
 # is not stopped.
 IDLE_TRANSACTION_TIMEOUT_MS = int(PUBLISH_TIMEOUT_SECONDS * 2 * 1000)
+# A dataset's job lanes (docs/architecture/JOBS.md): user work, maintenance, and background, which only the image
+# metrics job uses, so that a run of hours holds up no other job of its dataset (backend/image_metrics.py).
+LANES = ('maintenance', 'user', 'background')
 JOB_COLUMNS = 'jobs.*, controls.cancel_requested'
 JOB_TABLE = 'jobs JOIN job_controls controls ON controls.job_id=jobs.id'
 logger = logging.getLogger(__name__)
@@ -223,7 +226,7 @@ async def enqueue_job(
     dedupe_key: str | None = None,
 ) -> Job:
     """Join an identical unstarted request, or queue a separate finite barrier."""
-    if not kind or placement not in ('server', 'compute') or lane not in ('maintenance', 'user'):
+    if not kind or placement not in ('server', 'compute') or lane not in LANES:
         raise ValueError('A kind, valid placement and valid lane are required')
     arguments, requirements, boundary = args or {}, resources or {}, barrier or {}
     owner = 'system' if created_by is None else f'user:{created_by}'

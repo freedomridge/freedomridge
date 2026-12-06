@@ -73,7 +73,7 @@ export interface DatasetMirror {
 export interface ActiveDatasetJob {
     id: string;
     kind: string;
-    lane: 'user' | 'maintenance';
+    lane: 'user' | 'maintenance' | 'background';
     placement: 'server' | 'compute';
     state: 'running' | 'queued';
     started_by: string;
@@ -108,7 +108,7 @@ export interface JobRecord {
     id: string;
     kind: string;
     dataset_id: number | null;
-    lane: 'user' | 'maintenance';
+    lane: 'user' | 'maintenance' | 'background';
     placement: 'server' | 'compute';
     state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
     progress: { done: number; total: number | null; message: string | null };
@@ -1103,6 +1103,62 @@ export async function getJob(jobId: string): Promise<JobRecord> {
     const res = await fetch(`${API_BASE}/jobs/${jobId}`, { credentials: 'include' });
     await ensureOk(res, 'Could not read job status');
     return res.json();
+}
+
+// --- Image metrics computed on the server (backend/image_metrics.py) ---
+
+/** What a run would take: the samples of a run's kinds (images, objects, files of unknown kind), how many have the
+ * eight numbers and lack them, how many are video or audio (never computed), and the unfinished run. */
+export interface ImageMetricsOverview {
+    samples: number;
+    with_numbers: number;
+    without_numbers: number;
+    video_or_audio: number;
+    run: { job_id: string; recompute: boolean } | null;
+}
+
+export type ImageMetricsCause = 'missing' | 'refused' | 'remote_path' | 'not_allowed' | 'size_guard' | 'undecodable';
+
+/** A run's result, for its starter and administrators: each of its samples counted once. */
+export interface ImageMetricsResult {
+    computed: number;
+    had_numbers: number;
+    holds_something_else: number;
+    not_an_image: number;
+    too_large: number;
+    // Samples that waited the longest a sample may wait for free memory (two minutes) and were then left for a later
+    // run (contract 10.1).
+    short_of_memory: number;
+    could_not_be_read: Record<ImageMetricsCause, number>;
+    gone: number;
+    video_or_audio: number;
+    // `bytes` is null on a too-large entry whose object's length storage never gave; `needed` and `free` (bytes) are
+    // on a short-of-memory entry.
+    named: Record<'holds_something_else' | 'not_an_image' | 'too_large' | 'short_of_memory' | 'could_not_be_read',
+        { id: number; filepath: string; keys?: string[]; pixels?: number; bytes?: number | null;
+          reason?: 'memory' | 'time'; needed?: number; free?: number; cause?: ImageMetricsCause }[]>;
+    ranges: 'ready' | 'next_pass';
+}
+
+export async function getImageMetrics(datasetId: number): Promise<ImageMetricsOverview> {
+    const res = await fetch(`${API_BASE}/datasets/${datasetId}/image-metrics`, { credentials: 'include' });
+    await ensureOk(res, 'Could not read the image metrics counts');
+    return res.json();
+}
+
+/** Starts a run (needs edit), or joins the unfinished one asked with the same option; answers with its job id at once
+ * (the Jobs indicator hears of it). */
+export async function startImageMetrics(datasetId: number, recompute: boolean): Promise<string> {
+    const res = await fetch(`${API_BASE}/datasets/${datasetId}/image-metrics?wait=false`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ recompute }),
+    });
+    await ensureOk(res, 'Could not start computing image metrics');
+    const { job_id: jobId } = await res.json();
+    notifyJobSubmitted(datasetId, jobId);
+    return jobId;
 }
 
 export interface EmbeddingsResponse {

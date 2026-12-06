@@ -2298,6 +2298,26 @@ class Client:
         )
         return self._job_result(resp, wait=wait, timeout=timeout)
 
+    def image_metrics(self, dataset_id) -> dict:
+        """What a run of image metrics on the server would take (docs/SDK.md, compute_metrics): ``samples`` (images,
+        objects and samples of unknown kind), how many of them have the eight numbers (``with_numbers``) and lack them
+        (``without_numbers``), ``video_or_audio``, and the unfinished ``run`` (``{"job_id", "recompute"}``) or None."""
+        resp = self.session.get(f"{self.base_url}/datasets/{dataset_id}/image-metrics")
+        _raise_for_status(resp)
+        return resp.json()
+
+    def compute_image_metrics_on_server(self, dataset_id, *, recompute=False, wait=True, timeout=7 * 24 * 3600):
+        """Ask the server for a run of image metrics (needs edit): it reads each sample's file as the app shows it
+        and writes the eight numbers. With ``wait`` returns the run's result (None to a user who didn't start the run,
+        which joins it); without, the Job. A wait timeout raises JobTimeout and never stops the run."""
+        resp = self.session.post(
+            f"{self.base_url}/datasets/{dataset_id}/image-metrics",
+            json={"recompute": recompute},
+            params=self._wait_params(wait, timeout),
+            timeout=(10, 30),
+        )
+        return self._job_result(resp, wait=wait, timeout=timeout)
+
     def quality_uniqueness_compute(
         self,
         dataset_id,
