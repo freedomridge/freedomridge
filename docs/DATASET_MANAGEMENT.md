@@ -309,7 +309,8 @@ field = requests.patch(
   description and unit someone wrote for it, or none: nobody describes a field by guessing from its name, so a field
   of your own called `brightness` has no description until you write one. The SDK's `compute_metadata()` and
   `compute_metrics()` describe the fields they compute when they compute them, as the user running them, where a
-  field has none of its own ([details](SDK.md#field-descriptions)). `description_source` speaks of the description
+  field has none of its own ([details](SDK.md#field-descriptions)); a run of [image metrics](#image-metrics) on the
+  server gives a field it makes the same description and unit, and leaves a field that was there as it is. `description_source` speaks of the description
   only.
 - On a mirror, the primary's fields are described on the primary and arrive with its field settings: changing their
   description or unit here is refused (409), and such a request changes nothing, its `values_private` included.
@@ -335,6 +336,86 @@ then 40, doubling up to 5 minutes, and a write noted while a check runs is check
 `true` for a field the server doesn't follow this way (lists such as `tags`, a mirror's `@local.tags`), and for every
 field of a dataset it hasn't examined yet after the upgrade that added them. `sample_count` counts both kinds together.
 The filter reader uses the same record to skip a kind's rows ([Filter query](FILTER_QUERY.md#what-the-server-skips)).
+
+## Image metrics
+
+The eight numbers of `fridge.compute_image_metrics` (brightness, blurriness, contrast, entropy, salt_and_pepper,
+saturation, pct_underexposed, pct_overexposed) can be computed by a job on the server: Dataset Settings > Image
+metrics (Start, and the "compute again for all" option), the SDK's `compute_metrics(on_server=True)`
+([SDK.md](SDK.md#image-metrics-here-or-on-the-server)), or these routes.
+
+```python
+counts = requests.get(f"{API_URL}/datasets/{dataset_id}/image-metrics", headers=headers).json()
+# {"samples": 1200, "with_numbers": 800, "without_numbers": 400, "video_or_audio": 30, "run": null}
+started = requests.post(f"{API_URL}/datasets/{dataset_id}/image-metrics", headers=headers, json={"recompute": False})
+# 202 {"job_id": ..., "state": "queued"}: follow it with GET /jobs/{job_id}; or 200 with the result if it ended
+```
+
+- `GET /datasets/{id}/image-metrics` (view) counts the samples a run takes (images, objects and samples of unknown
+  kind, such as a `.tif`), how many have the eight numbers (each key holds a number) and how many lack them, how many
+  are video or audio (never read), and gives the unfinished run (`{"job_id", "recompute"}`) or `null`. It reads every
+  sample's metadata: ask it when you need it, not on a timer.
+- `POST /datasets/{id}/image-metrics` (edit) with `{"recompute": false}` asks for a run, and answers as the other job
+  routes do: within five seconds with the result if the run ended, else 202 with its `job_id` (`?wait=false`: 202 at
+  once). Its samples are those of a run's kinds the dataset has when it is asked for; a sample added later is the next
+  run's. Each image and object is read from its own file as the media route reads it (a local path under the data
+  root, an `s3://` object through the dataset's storage configuration).
+- By default a run fills in what is missing: a sample whose eight keys all hold a number is not read, the keys a
+  sample lacks are written, and a number already there (typed, imported) is never overwritten, even one written while
+  the run computes. A key that holds something else (a text) is left as it is, and the sample counted under
+  `holds_something_else` on every run until someone clears that key. `"recompute": true` writes all eight on every
+  sample, over whatever is stored.
+- One run a dataset: while one is unfinished, a request with the same `recompute` answers with it (a user who didn't
+  start it gets 202 with its id: they may follow and cancel it, and its result is for its starter and administrators),
+  and one with the other `recompute` is refused (409, code `image_metrics_running`, with `job_id`). Any user with edit
+  level may cancel it (`POST /jobs/{job_id}/cancel`); what it wrote stays, and a new run goes on where it stopped. A
+  run stopped by a restart of the server goes on by itself.
+- Refused, with nothing queued: on a mirror (409; run it on the primary, and the numbers arrive with the next sync,
+  each number written being a change every mirror syncs); on a dataset being deleted (409); when one of the eight
+  fields exists with a type other than number (or no type yet), a list column too (422 `value_does_not_fit` with
+  `fields: [{"field", "type"}]`: change the type, or rename or clear that field); while a field job renames, clears or
+  clones onto one of the eight (409 `field_job_unfinished`, with `job_id`). While a run is unfinished, a rename or a
+  clear of one of the eight fields, or a rename or clone onto one, is refused the other way (409
+  `image_metrics_running`: cancel the run or wait).
+- A file that turns out to be no image, cannot be read, or is too large for the server is left alone and counted;
+  it never stops the run. An image whose computing takes its process down (a decoder's crash, the out-of-memory
+  killer, a MemoryError) or outlasts a step of the job fails that step's try, which names the images then being
+  computed; the next step computes each of them alone, first, in a process of its own, and one that fails again
+  alone is counted: too large (`reason` `memory` for a MemoryError or a kill, `time` for running out of time), or
+  `undecodable` for any other ending. Each such image costs one failed try, and the step after it is saved, which
+  starts the count of tries again, so however many a dataset holds they never fail the run. Storage that does not answer (connection errors, 5xx, throttling, credentials, or
+  every read of a step refused alike) is tried again, and fails the run only after the job's tries, saying what
+  storage answered. A field of the eight given another type while the run goes on fails it with the 422's answer
+  (what it wrote before stays).
+- Memory: each image is judged by what it needs by itself (26 bytes a pixel, and twice an `s3://` object's length)
+  against two numbers: the most the job runner can have (the machine's memory less a fifth, and never more than its
+  container limit) and what is free now. More than the most: too large for this server, at once. More than is free
+  now (the server is busy, a map fit running say): the step ends just before that image, the run waits for memory
+  and the job's message (and the Image metrics tab, under its progress) says "waiting for memory" for the image by its
+  id, with what it needs and what was free when it began to wait. An image whose header shows it is larger than the
+  image reader takes is not waited for: it is counted `size_guard` at once, as with memory free. The wait is at most two
+  minutes an image, not counting time while a map fit runs on this server; then the image is counted
+  `short_of_memory` and the run goes on with the next. A later run may take those images when the server is less
+  busy or the job runner has more memory ([Docker deployment](DOCKER_DEPLOYMENT.md#cpu-and-memory)).
+- The result: `computed`, `had_numbers`, `holds_something_else`, `not_an_image`, `too_large`, `short_of_memory`,
+  `could_not_be_read` (an object of counts: `missing`, `refused`, `remote_path`, `not_allowed`, `size_guard`,
+  `undecodable`), `gone`, `video_or_audio`, `named` and `ranges`. Each of the run's samples counts once, by the first
+  of: gone, too large, could not be read where the header shows it (`size_guard`), short of memory, could not be read
+  otherwise, not an image, holds something else, computed, had the numbers. `gone` is net: the run's samples less those it found, which a version restore during the run can bring
+  back (the total then grows to what it found). `named` gives, for `holds_something_else`, `not_an_image`,
+  `too_large`, `short_of_memory` and `could_not_be_read`, the twenty lowest ids with their `filepath` and `keys`;
+  `pixels` or `bytes` (the file's length, where the header was not read: an object too large to read, one whose read
+  ran out of time, or a header that was what failed; `null` where storage never gave the length) with a `reason`
+  (`memory` or `time`); `needed` and `free` (bytes: what the image needed by itself, and what was free when its wait
+  ran out) with `pixels`, or `bytes` where it waited for an object's bytes; or `cause`. An `s3://` object whose bytes
+  alone are more than the server's budget is not read at all. `ranges` is `"ready"`, or `"next_pass"` when the
+  statistics pass that shows the new ranges had not come within two minutes of the last write. While it runs, the
+  job's progress is the samples examined of the run's samples (an image waiting for memory is not counted while it
+  waits, nor those after it). The samples it could not compute are the ones that
+  lack `brightness` afterwards.
+- It runs in a job lane of its own (`background`), so the dataset's bulk edits, index builds, statistics and map
+  placement go on beside it, and computes at the lowest CPU priority within a memory budget
+  ([Docker deployment](DOCKER_DEPLOYMENT.md#image-metrics)).
 
 ## Embeddings and the map
 
@@ -557,6 +638,8 @@ Who may call each one: the admin role, or a [level in the dataset](AUTHENTICATIO
 | `/datasets/{id}/samples/bulk-tag` | POST | tag for `tags` (and a mirror's `@local.tags`), edit for another field | Add or remove tags |
 | `/datasets/{id}/embeddings` | POST | edit | Upload vectors |
 | `/datasets/{id}/fields/{field}/description` | PATCH | edit | A field's description, unit and `values_private` |
+| `/datasets/{id}/image-metrics` | GET | view | The counts a run of [image metrics](#image-metrics) would take, and the unfinished run |
+| `/datasets/{id}/image-metrics` | POST | edit | Ask for a run of image metrics (a server job) |
 
 ## Troubleshooting
 

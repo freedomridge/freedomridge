@@ -1159,6 +1159,14 @@ ROUTES: list[Route] = [
         'view',
         lambda c: Call(f'/api/datasets/{c.d}/sparse-sample', {'fields': ['score'], 'count': 2}),
     ),
+    # --- image_metrics.py ---
+    route('GET', D + '/image-metrics', 'view', lambda c: Call(f'/api/datasets/{c.d}/image-metrics')),
+    route(
+        'POST',
+        D + '/image-metrics',
+        'edit',
+        lambda c: Call(f'/api/datasets/{c.d}/image-metrics', {'recompute': False}, params={'wait': 'false'}),
+    ),
     # --- quality.py ---
     route(
         'POST',

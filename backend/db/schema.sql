@@ -1885,7 +1885,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     kind TEXT NOT NULL CHECK (length(kind) > 0),
     dataset_id INTEGER,
     placement TEXT NOT NULL DEFAULT 'server' CHECK (placement IN ('server','compute')),
-    lane TEXT NOT NULL DEFAULT 'user' CHECK (lane IN ('maintenance','user')),
+    lane TEXT NOT NULL DEFAULT 'user' CHECK (lane IN ('maintenance','user','background')),
     args JSONB NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(args) = 'object'),
     barrier JSONB NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(barrier) = 'object'),
     resources JSONB NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(resources) = 'object'),
@@ -1938,7 +1938,7 @@ CREATE INDEX IF NOT EXISTS idx_statistics_history_retention ON jobs(finished_at,
 
 CREATE TABLE IF NOT EXISTS dataset_job_lanes (
     dataset_id INTEGER REFERENCES datasets(id) ON DELETE CASCADE,
-    lane TEXT NOT NULL CHECK (lane IN ('maintenance','user')),
+    lane TEXT NOT NULL CHECK (lane IN ('maintenance','user','background')),
     PRIMARY KEY (dataset_id,lane)
 );
 
@@ -4414,5 +4414,6 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 INSERT INTO schema_migrations (filename) VALUES
     ('baseline_2.14.0.sql'),
     ('0045_list_columns_hold_never_set.sql'),
-    ('0046_stored_values_fit.sql')
+    ('0046_stored_values_fit.sql'),
+    ('0047_background_lane.sql')
 ON CONFLICT (filename) DO NOTHING;

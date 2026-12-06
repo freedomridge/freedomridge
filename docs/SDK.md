@@ -20,7 +20,7 @@ pip install -e "python/[all]"
 | `huggingface-embeddings` | `compute_embeddings(model_source="huggingface")`: Transformers image models such as DINOv3 |
 | `patch-embeddings` | `compute_patch_embeddings` |
 | `hashes` | `compute_hashes` |
-| `metrics` | `compute_metrics` |
+| `metrics` | nothing more: `compute_metrics` needs numpy and Pillow, both in the base install (the extra stays, so `pip install "freedomridge[metrics]"` keeps working) |
 | `quality` | scikit-learn, for `compute_visualization(method="pca"` or `"tsne")` (`embeddings` already pulls it in) |
 | `all` | all of the above |
 
@@ -1957,6 +1957,61 @@ ds.compute_metrics()   # brightness / blurriness / contrast / entropy / salt_and
 Both also describe the fields they write, where nobody has, in a run that skipped no sample
 ([field descriptions](#field-descriptions)).
 
+### Image metrics: here or on the server
+
+`compute_metrics(image_loader=None, batch_size=100, skip_existing=True, on_server=False, wait=True)` writes the eight
+numbers of `fridge.compute_image_metrics` (brightness, blurriness, contrast, entropy, salt_and_pepper, saturation,
+pct_underexposed, pct_overexposed) to each sample's metadata. One rule holds both ways:
+
+- **It fills in what is missing.** A sample none of whose eight keys is missing (absent or null) is skipped without
+  its image being read, and for the others only the keys a sample lacks are written: a `brightness` someone typed
+  stays, and the other seven are computed. `skip_existing=False` is "compute again for all": every sample gets all
+  eight, whatever it holds, numbers someone typed included (nothing records where a stored number came from).
+- **The eight fields are number fields.** Before anything is read, one of the eight that exists with another type
+  (a text field, a list column) refuses the run: `fridge.FieldTypeError` (the server's 422 `value_does_not_fit`,
+  naming each such field and its type), and nothing is written. Change the field's type to number, or rename or
+  clear that field: the eight names are fixed.
+
+**Here** (`on_server=False`, the default), the SDK reads each image with `image_loader` (by default: `s3://` with the
+machine's own AWS credentials, anything else as a local path, a relative one under `FRIDGE_DATA_ROOT`), computes,
+and writes the numbers in batches of `batch_size`.
+
+**On the server** (`on_server=True`), the dataset's job runner computes, as a job with progress and Cancel in the
+dataset's Jobs (Dataset Settings > Image metrics starts the same run). It reads each file as the app shows it, with
+the dataset's storage configuration, so nothing is downloaded to the caller and no AWS credentials are needed there.
+It computes the images and objects of the dataset (each object from its own file) and samples of unknown kind that
+turn out to be images; videos and audio files are never read. `skip_existing=False` is the run's "compute again for
+all"; `batch_size` has no meaning there, and an `image_loader` is a `ValueError`.
+
+```python
+result = ds.compute_metrics(on_server=True)               # waits for the run's end
+job = ds.compute_metrics(on_server=True, wait=False)      # the Job: job.status(), job.wait(), job.cancel()
+ds.client.image_metrics(ds.id)                            # {"samples", "with_numbers", "without_numbers",
+                                                          #  "video_or_audio", "run": {"job_id", "recompute"} | None}
+```
+
+With `wait`, it returns the run's result: `computed`, `had_numbers`, `holds_something_else` (a key held a text or
+other value that is no number: that key is left as it is, and the sample counted on every run until someone clears
+it), `not_an_image`, `too_large` (more pixels than the most memory the server's job runner can have, or an image
+whose computing, done alone, ran out of the server's memory or time), `short_of_memory` (it needed more memory than
+was free while the server was busy, and its wait for memory, at most two minutes an image, ran out: a later run may
+take it when the server is less busy or the job runner has more memory), `could_not_be_read` (an object of counts by cause:
+`missing`, `refused`, `remote_path` (an `http(s)://` path, which the server never fetches), `not_allowed` (a path the
+media route refuses: outside the data root, or a bucket no storage configuration of the dataset covers),
+`size_guard` (larger than the image reader takes), `undecodable`), `gone` (deleted while the run went on, net of
+samples a version restore brought back), `video_or_audio`, `named` (the twenty lowest ids of each kind left alone,
+with their `filepath` and `keys`; `pixels` or `bytes` (`null` where storage never gave an object's length) with a
+`reason` (`memory` or `time`); `needed` and `free` with `pixels` or `bytes`, for `short_of_memory`; or `cause`) and `ranges`
+(`"ready"`, or `"next_pass"` when the filters show the new ranges only after the next statistics pass). The samples it could not compute are the
+ones that lack `brightness` afterwards.
+
+One run a dataset at a time: asked for while one is unfinished, by anyone, with the same `skip_existing` it joins
+that run (a run you didn't start returns None: its result is for its starter and administrators; you can follow and
+cancel it), and with the other it is refused (409 `image_metrics_running`). It is also refused on a mirror (compute
+on the primary: the numbers arrive with the next sync) and while a field job renames, clears or clones onto one of
+the eight fields (409 `field_job_unfinished`). A cancelled run keeps what it wrote; started again, it goes on where it
+stopped. Each field a run makes gets the same description and unit as the SDK gives it.
+
 ### Lassos drawn on an earlier map layout
 
 A view or filter made in the app can hold a lasso: a polygon on one embeddings map (`embedding_polygon`), which
@@ -2037,7 +2092,8 @@ because the index would reject the vectors on insert; the message names the inde
 
 To compute the same metrics for one PIL image yourself (for example before upload), use
 `fridge.compute_image_metrics(img)`. It returns the dict of eight floats that `compute_metrics()`
-stores per sample, and needs the same optional dependencies (`pip install "freedomridge[all]"`).
+stores per sample, and needs numpy and Pillow only, both in the base install. Its numbers are, bit for bit, those of
+its earlier OpenCV version (no OpenCV is needed any more), and the server's run computes with it too.
 
 ## List Fields in a Column of Their Own
 

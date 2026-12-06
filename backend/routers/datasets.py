@@ -90,6 +90,7 @@ from .. import (
     field_types,
     field_usage,
     grain_reading,
+    image_metrics,
     job_queue,
     job_wait,
     list_fields,
@@ -10353,6 +10354,9 @@ async def rename_field(
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
             await field_types.refuse_while_converting(conn, id, [field_name, request.new_name])  # rule 1.12
+            # Not while image metrics are computed into one of the names (backend/image_metrics.py, rule 2.6).
+            await image_metrics.refuse_while_running(conn, id, 'rename', field_name, request.new_name)
+            await image_metrics.pause_point(image_metrics.FIELD_OPERATION)
             target_had_values, placeholder = await _check_field_target(
                 id,
                 field_name,
@@ -10450,6 +10454,9 @@ async def clone_field(
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True, wait=False)
             await field_types.refuse_while_converting(conn, id, [field_name, request.new_name])  # rule 1.12
+            # Not while image metrics are computed into the new name (backend/image_metrics.py, rule 2.6).
+            await image_metrics.refuse_while_running(conn, id, 'clone', field_name, request.new_name)
+            await image_metrics.pause_point(image_metrics.FIELD_OPERATION)
             target_had_values, placeholder = await _check_field_target(
                 id,
                 field_name,
@@ -10537,6 +10544,9 @@ async def clear_field(
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
             await field_types.refuse_while_converting(conn, id, [field_name])  # rule 1.12
+            # Not while image metrics are computed into it (backend/image_metrics.py, rule 2.6).
+            await image_metrics.refuse_while_running(conn, id, 'clear', field_name)
+            await image_metrics.pause_point(image_metrics.FIELD_OPERATION)
             registration = await _definition(conn, id, field_name, 'origin, is_promoted')
             if registration is not None and registration['is_promoted'] and not promoted:
                 raise HTTPException(status_code=409, detail='The field was just indexed; retry')

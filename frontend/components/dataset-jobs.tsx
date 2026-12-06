@@ -32,11 +32,15 @@ const NAMES: Record<string, string> = {
     region_load: 'Loading region boundaries',
     list_field_registration: 'Adding a list field',
     field_type_change: "Changing a field's type",
+    image_metrics: 'Image metrics',
 };
 
 // Jobs whose end changes what the page shows: their completion refreshes the dataset's views,
 // including jobs submitted elsewhere (SDK, another tab) that finish between active-job polls.
-const REFRESHING_KINDS = new Set(['bulk_mutation', 'concept_rescore', 'field_index_build', 'ann_index_build', 'duplicate_maintenance', 'index_drop', 'list_field_registration', 'field_type_change']);
+const REFRESHING_KINDS = new Set(['bulk_mutation', 'concept_rescore', 'field_index_build', 'ann_index_build', 'duplicate_maintenance', 'index_drop', 'list_field_registration', 'field_type_change', 'image_metrics']);
+
+// The lane a job runs in (docs/architecture/JOBS.md): its dataset's jobs of one lane go one at a time.
+const LANE_LABELS: Record<string, string> = { user: 'User work', maintenance: 'Maintenance', background: 'Background' };
 
 export function jobName(kind: string) {
     return NAMES[kind] || kind.replace(/[_-]+/g, ' ');
@@ -223,7 +227,7 @@ export function DatasetJobs({ datasetId, onShowHistory }: { datasetId: number; o
                         <span className="text-zinc-200">{name(job)}</span>
                         <span>{stateLabel(job, owners)}</span>
                         <span>by {job.started_by}</span>
-                        <span>{job.lane === 'maintenance' ? 'Maintenance' : 'User work'}</span>
+                        <span>{LANE_LABELS[job.lane] ?? 'User work'}</span>
                         {job.progress.total != null ? (
                             <span>{job.progress.done.toLocaleString()} / {job.progress.total.toLocaleString()}</span>
                         ) : job.progress.done > 0 ? <span>{job.progress.done.toLocaleString()} complete</span> : null}

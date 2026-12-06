@@ -12,6 +12,7 @@ import { Rocket } from 'lucide-react';
 import Link from 'next/link';
 import { useUser } from '@/contexts/UserContext';
 import { IndexAdvisor } from './index-advisor';
+import { ImageMetricsPanel } from './image-metrics-panel';
 import { primaryHost } from './mirror-badge';
 import { revertQuestion, versionMaker, type ViewChanges } from '@/lib/version-revert';
 import { EVERYONE_LEVELS, LEVELS, can, levelLabel, needsLevel, refusal, type AccessLevel } from '@/lib/access-level';
@@ -931,7 +932,7 @@ function FieldTypeRow({ datasetId, field, readOnly, mirrored, onSaved }: {
     );
 }
 
-type SettingsTab = 'general' | 'fields' | 'indexes' | 'versions' | 'segmentation';
+type SettingsTab = 'general' | 'fields' | 'indexes' | 'versions' | 'segmentation' | 'metrics';
 
 export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props) {
     const queryClient = useQueryClient();
@@ -1115,6 +1116,15 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
                                 }`}
                         >
                             Visualization
+                        </button>
+                        <button
+                            onClick={() => setActiveTab('metrics')}
+                            className={`px-4 py-2 text-sm font-medium rounded-t transition-colors ${activeTab === 'metrics'
+                                ? 'bg-zinc-800 text-white border-b-2 border-cyan-500'
+                                : 'text-zinc-400 hover:text-white hover:bg-zinc-800/50'
+                                }`}
+                        >
+                            Image metrics
                         </button>
                     </div>
 
@@ -1434,6 +1444,10 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
                             </div>
                         )}
 
+                        {activeTab === 'metrics' && (
+                            <ImageMetricsPanel datasetId={dataset.id} readOnly={readOnly} editRefusal={editRefusal} />
+                        )}
+
                         {activeTab === 'versions' && (
                             <VersionsPanel datasetId={dataset.id} mirror={dataset.mirror} level={level} onViewSamples={onViewSamples} />
                         )}
@@ -1483,7 +1497,7 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
                             onClick={onClose}
                             className="px-4 py-2 text-zinc-400 hover:text-white transition-colors"
                         >
-                            {(activeTab === 'versions' || activeTab === 'indexes' || readOnly) ? 'Close' : 'Cancel'}
+                            {(activeTab === 'versions' || activeTab === 'indexes' || activeTab === 'metrics' || readOnly) ? 'Close' : 'Cancel'}
                         </button>
                         {(activeTab === 'general' || activeTab === 'segmentation') && (
                             <button

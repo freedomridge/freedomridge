@@ -88,7 +88,7 @@ class JobStatus(BaseModel):
     kind: str
     dataset_id: int | None
     placement: Literal['server', 'compute']
-    lane: Literal['maintenance', 'user']
+    lane: Literal['maintenance', 'user', 'background']
     resources: dict[str, Any]
     field: str | None = None
     state: Literal['queued', 'running', 'succeeded', 'failed', 'cancelled']
@@ -123,7 +123,7 @@ class ActiveJobStatus(BaseModel):
     id: UUID
     kind: str
     placement: Literal['server', 'compute']
-    lane: Literal['maintenance', 'user']
+    lane: Literal['maintenance', 'user', 'background']
     state: Literal['queued', 'running']
     started_by: str
     progress: JobProgress
@@ -156,10 +156,14 @@ def _kind_level(job) -> Optional[str]:
     return 'tag' if job.get('tags_only') else _KIND_LEVELS.get(job['kind'], 'edit')
 
 
+# Kinds whose job is the dataset's, not its starter's, so who has edit there may stop it: map re-fits, system jobs
+# from a dataset's schedules (they can stop tonight's fit like they can Run now), and image metrics, one run a dataset
+# that a second user's request joins (backend/image_metrics.py).
+_THE_DATASETS = ('map_refit', 'image_metrics')
+
+
 def _yours(job, user: dict) -> bool:
-    # Map re-fits are system jobs from a dataset's schedules, which who has edit there manages: they can stop
-    # tonight's fit like they can Run now.
-    return job['created_by'] == user['id'] or job['kind'] == 'map_refit'
+    return job['created_by'] == user['id'] or job['kind'] in _THE_DATASETS
 
 
 def _can_cancel(job, user: dict, level: Optional[int]) -> bool:
@@ -654,7 +658,7 @@ async def list_active_dataset_jobs(
 
 
 _CONTROL = (
-    "manage in its dataset; its starter: the level its kind needs; a map re-fit: edit; "
+    "manage in its dataset; its starter: the level its kind needs; a map re-fit or an image metrics run: edit; "
     "a patch import or a mirror's sync: an administrator"
 )
 _CONTROL_WHILE_DELETING = "its dataset comes from the job; the queue runs none of a deleting dataset's jobs"
