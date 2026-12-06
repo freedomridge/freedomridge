@@ -1,14 +1,20 @@
 # Trigger reload, embeddings, auth
 import asyncio
+import concurrent.futures
+import contextlib
+import inspect
 import io
 import math
 import os
 import threading
+import weakref
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, BinaryIO, NamedTuple
 
 import asyncpg
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,7 +28,7 @@ from .colormaps import COLORMAPS
 from .crypto import assert_secure_encryption_key, warn_insecure_session_cookie
 from .database import lifespan
 from .field_registry import RESERVED_METADATA_KEYS
-from .media_cache import CacheFill, read_cache, write_cache
+from .media_cache import CacheFill, drop_unfinished, is_temporary_name, open_cached, read_cache, write_cache
 from .request_limits import RequestLimitsMiddleware
 from .routers import (
     assistant_calls,
@@ -63,7 +69,20 @@ assert_secure_encryption_key()
 # Silent in dev — non-prod needs no TLS/certs and keeps working over plain http://localhost.
 warn_insecure_session_cookie()
 
-app = FastAPI(lifespan=lifespan)
+
+@contextlib.asynccontextmanager
+async def _app_lifespan(application: FastAPI):
+    """The database's lifespan (database.lifespan), and at the stop the media cache's copies in hand ended before the
+    process goes (_stop_media_cache_writers)."""
+    _CACHE_STOPPING.clear()
+    async with lifespan(application):
+        try:
+            yield
+        finally:
+            await _stop_media_cache_writers()
+
+
+app = FastAPI(lifespan=_app_lifespan)
 app.add_middleware(RequestLimitsMiddleware)
 
 
@@ -396,6 +415,46 @@ _CACHE_WRITERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="media-cac
 _CACHE_WRITE_SLOTS = threading.BoundedSemaphore(16)
 _pending_cache_writes: set[asyncio.Task] = set()
 
+# What was handed to the cache writers and has not ended yet: the app's stop waits for it.
+_cache_writer_jobs: set[concurrent.futures.Future] = set()
+_cache_writer_jobs_lock = threading.Lock()
+# Set while the app stops: a copy still reading the rest of an abandoned object from storage stops and is dropped.
+_CACHE_STOPPING = threading.Event()
+# The longest the app's stop waits for the copies in hand: well inside the stop's grace (30 s, the server's and the
+# compose file's), which still has open answers to finish and the database to close.
+_CACHE_STOP_SECONDS = 10.0
+
+
+def _cache_writer(fn: Callable[..., Any], *args: Any) -> concurrent.futures.Future:
+    """Hand `fn(*args)` to a cache writer, kept in hand until it ends, so the app's stop can wait for it."""
+    future = _CACHE_WRITERS.submit(fn, *args)
+    with _cache_writer_jobs_lock:
+        _cache_writer_jobs.add(future)
+    future.add_done_callback(_forget_cache_writer_job)
+    return future
+
+
+def _forget_cache_writer_job(future: concurrent.futures.Future) -> None:
+    with _cache_writer_jobs_lock:
+        _cache_writer_jobs.discard(future)
+
+
+async def _stop_media_cache_writers() -> None:
+    """At the app's stop, the copies in hand end before the process goes, so a release or a restart leaves no
+    temporary: a copy about to commit is waited for; one still reading the rest of an abandoned object from storage
+    stops reading and is dropped. The wait is bounded (_CACHE_STOP_SECONDS); a copy still open after it has its
+    temporary removed, so the stop is never turned into a kill in mid-write."""
+    _CACHE_STOPPING.set()
+    with _cache_writer_jobs_lock:
+        jobs = list(_cache_writer_jobs)
+    if jobs:
+        _done, waiting = await asyncio.to_thread(concurrent.futures.wait, jobs, _CACHE_STOP_SECONDS)
+        if waiting:
+            log.warning('Media cache: %d writes still going at the stop were not waited for', len(waiting))
+    dropped = drop_unfinished()
+    if dropped:
+        log.warning('Media cache: %d copies still open at the stop were dropped', dropped)
+
 
 async def _cache_media_later(path: str, body: bytes) -> None:
     # Called after sending a response. Slow cache storage must not fill the
@@ -403,7 +462,7 @@ async def _cache_media_later(path: str, body: bytes) -> None:
     if not _CACHE_WRITE_SLOTS.acquire(blocking=False):
         return
     try:
-        future = _CACHE_WRITERS.submit(_write_media_cache, path, body)
+        future = _cache_writer(_write_media_cache, path, body)
     except Exception:
         _CACHE_WRITE_SLOTS.release()
         raise
@@ -434,31 +493,49 @@ _MEDIA_CHUNK_BYTES = 1024 * 1024
 class _S3MediaBody:
     """A raw S3 object's body, read a chunk at a time, and copied into the media cache as it passes when the copy fits
     the cache's budget and a cache-write slot is free. Reads hold a lock, so the copy's end, which runs on a cache
-    writer and may come after the client has gone, never overlaps a read still running in a thread."""
+    writer and may come after the client has gone, never overlaps a read still running in a thread.
+
+    The copy's end and the body's close (finish) happen once, handed over (hand_over) by whichever ending comes first
+    while everything here is alive: the answer's own end (_S3MediaResponse), the generator's when whoever drives it
+    closes it, or the route's when the request went before an answer existed. Never by the garbage collector: a copy
+    ended from there had lost what its writer still buffered, and a body closed from there gave its dead connection
+    back to the storage client's pool."""
 
     def __init__(self, body):
         self.body, self.copy, self.lock = body, None, threading.Lock()
-        self.ended = self.finished = False
+        self.ended = self.finished = self.failed = self.body_closed = False
+        self.handed_over = False
+        self.hand_over_lock = threading.Lock()
 
     def read(self) -> bytes:
         with self.lock:
             if self.ended or self.finished:
                 return b""
-            chunk = self.body.read(_MEDIA_CHUNK_BYTES)
+            try:
+                chunk = self.body.read(_MEDIA_CHUNK_BYTES)
+            except BaseException:
+                self.failed = True  # storage failed: the copy is dropped, whatever else ends the answer
+                raise
             self.ended = not chunk
             if chunk and self.copy is not None:
                 self.copy.write(chunk)
             return chunk
 
     def start_copy(self, path: str, size: int | None, first: bytes) -> None:
-        if size is None or size > _CACHE_MAX_BYTES or _CACHE_MAX_BYTES <= 0:
+        # No copy without a length to check it against; never an empty one, nor one named as a temporary is.
+        if size is None or size <= 0 or size > _CACHE_MAX_BYTES or _CACHE_MAX_BYTES <= 0 or is_temporary_name(path):
             return
         with self.lock:
             # As _cache_media_later: slow cache storage never queues work without bound.
             if self.finished or not _CACHE_WRITE_SLOTS.acquire(blocking=False):
                 return
             try:
-                self.copy = CacheFill(path, (CROP_CACHE_PATH, COMPOSITE_CACHE_PATH, S3_LOCAL_PATH), _CACHE_MAX_BYTES)
+                self.copy = CacheFill(
+                    path,
+                    (CROP_CACHE_PATH, COMPOSITE_CACHE_PATH, S3_LOCAL_PATH),
+                    _CACHE_MAX_BYTES,
+                    size,
+                )
                 self.copy.write(first)
             except Exception:
                 if self.copy is not None:
@@ -467,20 +544,38 @@ class _S3MediaBody:
                 _CACHE_WRITE_SLOTS.release()
                 log.exception("Media cache-write failed")
 
+    def hand_over(self, keep: bool) -> None:
+        """Hand finish(keep) to a cache writer (not the event loop: the lock may wait for a read still running), once:
+        a later call does nothing."""
+        with self.hand_over_lock:
+            if self.handed_over:
+                return
+            self.handed_over = True
+        _cache_writer(self.finish, keep)
+
     def finish(self, keep: bool) -> None:
-        """Close the body. With `keep` (the stream ended, or the client left), the bytes not read yet are read into
-        the cache copy, as the whole object was always read before, and the copy is kept; else it is dropped."""
+        """End the copy and close the body, once. With `keep` (the stream ended, or the client left) and storage not
+        failed, the bytes not read yet are read into the cache copy, as the whole object was always read before, until
+        the app stops (then the copy is dropped), and the copy is committed, which keeps it only when it is whole on
+        disk; else it is dropped."""
         with self.lock:
+            if self.finished:
+                return
             copy, self.copy, self.finished = self.copy, None, True
             try:
-                if copy is not None and keep:
-                    while not self.ended and (chunk := self.body.read(_MEDIA_CHUNK_BYTES)):
+                if copy is not None and keep and not self.failed:
+                    while not self.ended and not _CACHE_STOPPING.is_set():
+                        chunk = self.body.read(_MEDIA_CHUNK_BYTES)
+                        self.ended = not chunk
                         copy.write(chunk)
-                    copy.commit()
+                    if self.ended:
+                        copy.commit()
             except Exception:
                 log.exception("Media cache-write failed")
             finally:
-                self.body.close()
+                if not self.body_closed:
+                    self.body_closed = True
+                    media_read.close_s3_body(self.body)
                 if copy is not None:
                     copy.discard()  # nothing left to remove once committed
                     _CACHE_WRITE_SLOTS.release()
@@ -500,8 +595,60 @@ async def _s3_media_chunks(stream: _S3MediaBody, first: bytes, cached_path: str,
         keep = True  # the client left: the cache copy gets the rest
         raise
     finally:
-        # On a cache writer, not the event loop: the lock may wait for a read still running.
-        _CACHE_WRITERS.submit(stream.finish, keep)
+        # Whoever closed the generator ends the copy, if the answer's own end has not already (_S3MediaResponse).
+        stream.hand_over(keep)
+
+
+class _S3MediaResponse(StreamingResponse):
+    """A raw S3 object's answer: _s3_media_chunks over `stream`, which ends the copy and closes the body itself however
+    the answer ends: the body ended, storage failed, the client left at any moment (while the generator waits at its
+    yield too), or the answer was cancelled before it took its first chunk. Starlette closes no body iterator when a
+    client leaves; it cancels the task driving it, and behind a BaseHTTPMiddleware that cancellation often lands
+    outside the generator, which was left to the garbage collector. The generator is closed here too.
+
+    An answer made and never called (nothing in the app does that today, but a teardown raising between the endpoint
+    and the answer would) ends the stream when it goes, through its finalizer (_end_dropped_answer): the stream is
+    held alive by it, and handed over by the event loop the answer was made in, so the body is closed by code that
+    holds it, not torn down by the collector. Its generator never started: no copy."""
+
+    def __init__(self, stream: _S3MediaBody, first: bytes, cached_path: str, size: int | None, **kwargs: Any):
+        super().__init__(_s3_media_chunks(stream, first, cached_path, size), **kwargs)
+        self.stream = stream
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # made outside an event loop (a test of its own): only its call ends the stream
+            self.end = None
+        else:
+            self.end = weakref.finalize(self, _end_dropped_answer, loop, stream)
+            self.end.atexit = False  # a process that ends has no cache writers left to hand it to
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self.end is not None:
+                self.end.detach()
+            # Kept, the rest read into the copy, unless storage failed (finish knows): the client left, or it ended.
+            self.stream.hand_over(True)
+            iterator = self.body_iterator
+            if inspect.isasyncgen(iterator) and inspect.getasyncgenstate(iterator) in (
+                inspect.AGEN_CREATED,
+                inspect.AGEN_SUSPENDED,
+            ):
+                await iterator.aclose()
+
+
+def _end_dropped_answer(loop: asyncio.AbstractEventLoop, stream: _S3MediaBody) -> None:
+    """The finalizer of a raw S3 answer made and never called. A finalizer runs wherever the collector runs: on any
+    thread, inside any allocation, maybe while that thread holds a lock a hand-over takes (a cache writer's submit, the
+    jobs' set), and taking one there may deadlock. So it takes none: it asks the event loop the answer was made in to
+    hand the stream over at its next pass (call_soon_threadsafe appends to the loop's queue and wakes it, taking no
+    lock, in asyncio as in uvloop). A loop already closed cannot: the app has stopped, the process is ending, and
+    nothing was begun to write."""
+    try:
+        loop.call_soon_threadsafe(stream.hand_over, True)
+    except RuntimeError:  # the loop is closed
+        pass
 
 
 # Thumbnails, crops and overlays decode the whole image, and an overlay holds several float copies of it, so how many
@@ -741,12 +888,15 @@ class _CachedFileResponse(FileResponse):
             self.cached_file.close()
 
 
-def _cached_media_response(request: Request, path: str, key: str) -> Response | None:
-    """Open before eviction while retaining full-media revalidation and range support."""
-    try:
-        cached = open(path, 'rb')
-    except FileNotFoundError:
-        return None
+def _cached_media_response(request: Request, path: str, key: str, cached: BinaryIO | None = None) -> Response | None:
+    """Open before eviction while retaining full-media revalidation and range support. `cached` is the file at `path`
+    already opened (open_cached, or _source_copy), which this answer closes; without it the file is opened here. An
+    empty file is a miss (None), before the not-modified answer: a browser holding an empty answer asks with that
+    file's validators, and gets the whole object."""
+    if cached is None:
+        cached = open_cached(path)
+        if cached is None:
+            return None
     try:
         head = cached.read(_MEDIA_HEAD_BYTES)
         cached.seek(0)
@@ -767,6 +917,117 @@ def _cached_media_response(request: Request, path: str, key: str) -> Response | 
     except BaseException:
         cached.close()
         raise
+
+
+# A copy of a source file cut short by the media cache's old fault was cut at a whole number of this many bytes (the
+# raw reader's chunk then). Written as itself: it does not follow _MEDIA_CHUNK_BYTES if that ever changes.
+_CUT_AT_BYTES = 1_048_576
+# The longest the question of a source's length may take; past it the copy is used unchecked.
+_LENGTH_QUESTION_SECONDS = 5.0
+# Storage's answers to those questions are waited for on threads of their own: one storage leaves unanswered past the
+# limit holds one of these, not one of the threads every request's work runs on (asyncio.to_thread's).
+_LENGTH_QUESTIONS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="media-length-question")
+
+
+def _may_be_cut(size: int) -> bool:
+    """Whether a cached copy of a source file of `size` bytes is not trusted as it is: a whole number of MiB, more than
+    none. One file in about a million has such a size honestly, and pays one question on each read."""
+    return size > 0 and size % _CUT_AT_BYTES == 0
+
+
+async def _source_copy(path: str, length: Callable[[], Awaitable[int | None]]) -> tuple[BinaryIO | None, bool]:
+    """A cached copy of a source file (a raw S3 object, a mirror's copy of its primary's file), open, when it may be
+    served or handed to a renderer, and whether it is known whole. A miss (None) for no file, an empty one, or one
+    whose size is a whole number of MiB (_may_be_cut) and whose source gives another length: `length()` asks the
+    source, off the event loop, each question within its own time limit (_LENGTH_QUESTION_SECONDS). A copy whose
+    source gives another length is removed (an object now empty is never written again, so its copy would be asked
+    about on every read, and served whenever the question failed). Where the question fails (storage unreachable, the
+    time limit, an error), the copy is used as it is, unchecked (False, and a log line says so): its caller writes
+    nothing made from it. The caller closes the file."""
+    cached = await asyncio.to_thread(open_cached, path)
+    if cached is None:
+        return None, True
+    try:
+        size = os.fstat(cached.fileno()).st_size
+        if not _may_be_cut(size):
+            return cached, True
+        try:
+            source_length = await length()
+            reason = 'it gave none'
+        except Exception as error:  # the time limit too
+            source_length, reason = None, f'{type(error).__name__}: {error}'
+    except BaseException:
+        cached.close()
+        raise
+    if source_length is None:
+        log.warning(
+            "Media cache: %s (%d bytes) is used unchecked: its source's length wasn't had (%s)",
+            path,
+            size,
+            reason,
+        )
+        return cached, False
+    if source_length != size:
+        await asyncio.to_thread(_remove_judged_copy, path, cached)
+        log.warning(
+            "Media cache: %s was %d bytes and its source is %d: removed, and read again from the source",
+            path,
+            size,
+            source_length,
+        )
+        return None, True
+    return cached, True
+
+
+def _remove_judged_copy(path: str, cached: BinaryIO) -> None:
+    """Remove the cache file at `path` when it is still the file `cached` holds open (a writer may have put a new one
+    there meanwhile), and close it."""
+    try:
+        if os.path.samestat(os.fstat(cached.fileno()), os.stat(path)):
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    finally:
+        cached.close()
+
+
+def _s3_object_length(client: Any, bucket: str, key: str) -> int | None:
+    """An S3 object's length as storage gives it now, asked with a one-byte ranged read (blocking: run it in a thread),
+    so a client that reads byte ranges (media_read.S3ObjectFile) can answer it; None where the answer names none. An
+    object too short for the range (InvalidRange) is empty: 0. Storage's other errors are raised."""
+    try:
+        answer = client.get_object(Bucket=bucket, Key=key, Range='bytes=0-0')
+    except Exception as error:
+        if media_read.storage_error(error, bucket, key).code == 'InvalidRange':
+            return 0
+        raise
+    try:
+        total = (answer.get('ContentRange') or '').rpartition('/')[2]
+        if total.isdigit():
+            return int(total)
+        length = answer.get('ContentLength')  # a store that answered the whole object for the range
+        return None if length is None else int(length)
+    finally:
+        if answer.get('Body') is not None:
+            media_read.close_s3_body(answer['Body'])
+
+
+def _s3_length_question(dataset_id: int, bucket: str, key: str, route=None) -> Callable[[], Awaitable[int | None]]:
+    """The question of s3://bucket/key's length (_s3_object_length) for _source_copy, through the storage configuration
+    that serves it for this dataset (`route` when the caller has it)."""
+
+    async def asked() -> int | None:
+        served = route if route is not None else await route_s3_bucket(dataset_id, bucket)
+        backend = None if served is None else await backend_for_route(served)
+        if backend is None or not backend.s3_client:
+            return None
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_LENGTH_QUESTIONS, _s3_object_length, backend.s3_client, bucket, key)
+
+    async def ask() -> int | None:
+        return await asyncio.wait_for(asked(), _LENGTH_QUESTION_SECONDS)
+
+    return ask
 
 
 # The text of a whole number as the page writes one (String() of a whole number it can hold). Only such an `element` is
@@ -887,24 +1148,44 @@ def _primary_retry_after(value: str | None) -> int:
     return seconds if 1 <= seconds <= 300 else 10
 
 
-async def _media_from_primary(source, path: str, params: dict) -> Response:
-    """The primary's answer for this sample and request, cached here under the media cache. The key holds the
-    sample's path, so a new file there is fetched again."""
-    import glob
+def _mirror_copy_base(source, path: str, params: dict) -> str:
+    """The name, less its extension, of a mirror's copy of its primary's answer to a request (`params`, as
+    _primary_params gives them). The key holds the sample's path, so a new file there is fetched again."""
     import hashlib
     import json
 
     key = hashlib.md5(json.dumps([path, params], sort_keys=True).encode(), usedforsecurity=False).hexdigest()
-    base = os.path.join(S3_LOCAL_PATH, "primary", str(source["dataset_id"]), str(source["origin_id"]), key)
+    return os.path.join(S3_LOCAL_PATH, "primary", str(source["dataset_id"]), str(source["origin_id"]), key)
+
+
+async def _media_from_primary(source, path: str, params: dict) -> Response:
+    """The primary's answer for this sample and request, cached here under the media cache. The key holds the
+    sample's path, so a new file there is fetched again."""
+    import glob
+
+    base = _mirror_copy_base(source, path, params)
     thumbnail = any(name in params for name in ("w", "crop", "overlay"))
     headers = {"Cache-Control": "private, max-age=31536000, immutable" if thumbnail else _FULL_MEDIA_CACHE_CONTROL}
+    url = f"/follower/datasets/{source['origin_dataset_id']}/samples/{source['origin_id']}/media"
+    taken: list[tuple[bytes, str | None]] = []  # the primary's file, sent whole while its length was asked
     for cached_path in await asyncio.to_thread(glob.glob, glob.escape(base) + ".*"):
-        body = await asyncio.to_thread(read_cache, cached_path)
+        if thumbnail:  # what the primary made from the file: an empty copy is a miss
+            body = await asyncio.to_thread(read_cache, cached_path)
+        else:  # the primary's file: an empty copy is a miss, and one a whole number of MiB long is checked against it
+            cached, _whole = await _source_copy(cached_path, _primary_length_question(source, url, params, taken))
+            body = None
+            if cached is not None:
+                with cached:
+                    body = await asyncio.to_thread(cached.read)
         if body is not None:
             declared = mimetypes.guess_type(cached_path)[0]
             kwargs = _media_response_kwargs(declared, body[:_MEDIA_HEAD_BYTES], path, **headers, **{"X-Cache": "HIT"})
             return Response(content=body, **kwargs)
-    url = f"/follower/datasets/{source['origin_dataset_id']}/samples/{source['origin_id']}/media"
+    if taken:  # the copy was cut short, and the primary sent its file whole when asked its length
+        body, content_type = taken[0]
+        kwargs = _media_response_kwargs(content_type, body[:_MEDIA_HEAD_BYTES], path, **headers)
+        _queue_media_cache(base + (mimetypes.guess_extension(kwargs["media_type"]) or ".bin"), body)
+        return Response(content=body, **kwargs)
     try:
         answer = await (await _primary_client(source)).get(url, params=params)
     except Exception as error:
@@ -942,6 +1223,39 @@ async def _media_from_primary(source, path: str, params: dict) -> Response:
     return Response(content=answer.content, **kwargs)
 
 
+def _primary_length_question(source, url: str, params: dict, taken: list) -> Callable[[], Awaitable[int | None]]:
+    """The question of a primary's file's length for a mirror's copy of it (_source_copy). The primary's media route
+    has no HEAD; it answers a one-byte ranged GET with 206 and the length when it serves the file from a file it holds
+    (its cache, or its disk), and with the whole file, 200, when it streams it from storage. A 200 is read to its end,
+    never closed after its headers: the primary is copying the object into its own cache as it sends it, and a mirror
+    that left would leave a primary on an older release with the fault this mends (its copy empty or cut, served to
+    everyone there). That body is the file taken again: it is kept in `taken` and its size is the answer, so the copy
+    is kept when they agree and replaced by it when they differ. The time limit is on the primary's answer coming
+    (_LENGTH_QUESTION_SECONDS), not on reading a 200's body (the client's own limits). Any other answer gives no
+    length."""
+
+    async def answered() -> httpx.Response:
+        client = await _primary_client(source)
+        request = client.build_request("GET", url, params=params, headers={"Range": "bytes=0-0"})
+        return await client.send(request, stream=True)
+
+    async def ask() -> int | None:
+        answer = await asyncio.wait_for(answered(), _LENGTH_QUESTION_SECONDS)
+        try:
+            if answer.status_code == 206:
+                total = answer.headers.get("content-range", "").rpartition("/")[2]
+                return int(total) if total.isdigit() else None
+            if answer.status_code != 200:
+                return None
+            body = await answer.aread()
+            taken.append((body, answer.headers.get("content-type")))
+            return len(body)
+        finally:
+            await answer.aclose()
+
+    return ask
+
+
 _HIGH_BIT_DEPTH_SUFFIXES = (".png", ".tif", ".tiff")
 
 
@@ -959,8 +1273,10 @@ async def _is_high_bit_depth(dataset_id: int, path: str) -> bool:
     if path.startswith("s3://"):
         await _require_readable_source(dataset_id, path)
         bucket, key = _parse_s3_path(path)
-        source: Any = os.path.join(S3_LOCAL_PATH, str(dataset_id), bucket, key)
-        if not os.path.exists(source):
+        cached_path = os.path.join(S3_LOCAL_PATH, str(dataset_id), bucket, key)
+        source: Any
+        source, _whole = await _source_copy(cached_path, _s3_length_question(dataset_id, bucket, key))
+        if source is None:  # none cached, or the copy is a miss: the header is read from storage
             route = await route_s3_bucket(dataset_id, bucket)
             backend = None if route is None else await backend_for_route(route)
             if backend is None or not backend.s3_client:
@@ -985,6 +1301,9 @@ async def _is_high_bit_depth(dataset_id: int, path: str) -> bool:
         return is_high_bit_depth(await asyncio.to_thread(mode))
     except (UnidentifiedImageError, OSError):
         return False  # not an image Pillow reads: served as it is, as before
+    finally:
+        if not isinstance(source, str):
+            source.close()  # Pillow leaves open a file it was handed
 
 
 def _media_rules() -> media_read.Rules:
@@ -995,10 +1314,21 @@ def _media_rules() -> media_read.Rules:
 class _MediaCache:
     """The API's media cache of S3 originals (S3_LOCAL_PATH/{dataset}/{bucket}/{key}), which media_read reads before
     it fetches an object and fills after. The bucket is part of the path, so the same key in two buckets (images in
-    one, masks in another) never serves the other's bytes."""
+    one, masks in another) never serves the other's bytes. A copy is read as _source_copy judges it: an empty one or
+    one cut short is a miss; `unchecked` turns true when a copy was used whose length could not be checked, so what is
+    made from it is not written to a cache."""
+
+    def __init__(self) -> None:
+        self.unchecked = False
 
     async def read(self, dataset_id: int, bucket: str, key: str) -> bytes | None:
-        return await asyncio.to_thread(read_cache, os.path.join(S3_LOCAL_PATH, str(dataset_id), bucket, key))
+        path = os.path.join(S3_LOCAL_PATH, str(dataset_id), bucket, key)
+        cached, whole = await _source_copy(path, _s3_length_question(dataset_id, bucket, key))
+        if cached is None:
+            return None
+        self.unchecked = self.unchecked or not whole
+        with cached:
+            return await asyncio.to_thread(cached.read)
 
     def write(self, dataset_id: int, bucket: str, key: str, body: bytes) -> None:
         _queue_media_cache(os.path.join(S3_LOCAL_PATH, str(dataset_id), bucket, key), body)
@@ -1045,16 +1375,18 @@ async def _require_readable_source(dataset_id: int, path: str) -> None:
         raise _media_refusal(error, dataset_id) from None
 
 
-async def _fetch_media_bytes(dataset_id: int, path: str) -> tuple[bytes, str]:
+async def _fetch_media_bytes(dataset_id: int, path: str, cache: _MediaCache | None = None) -> tuple[bytes, str]:
     """The raw bytes of a resolved media path (media_read.file_bytes, through the media cache), for the branches that
     hand the image to PIL (overlays, crops, thumbnails). The full view of a local file still uses FileResponse for
-    zero-copy sendfile().
+    zero-copy sendfile(). A caller that writes what it makes passes its own `cache` and reads its `unchecked` after:
+    nothing made from a source the server could not read whole is written.
 
     HTTP URLs are refused here: composite math against a remote image would mean proxying arbitrary internet content
     just to blend it locally.
     """
     try:
-        return await media_read.file_bytes(dataset_id, path, rules=_media_rules(), cache=_MediaCache())
+        source_cache = _MediaCache() if cache is None else cache
+        return await media_read.file_bytes(dataset_id, path, rules=_media_rules(), cache=source_cache)
     except media_read.RemotePath:
         raise HTTPException(
             status_code=400,
@@ -1064,7 +1396,20 @@ async def _fetch_media_bytes(dataset_id: int, path: str) -> tuple[bytes, str]:
         raise _media_refusal(error, dataset_id) from None
 
 
-async def _serve_composite(
+class _OverlayTarget(NamedTuple):
+    """What an overlay of a sample is made of, and the file its composite is cached in."""
+
+    cache_path: str
+    media_type: str
+    map_path: str
+    colormap: str
+    alpha: float
+    range_start: float
+    range_end: float
+    width: int | None
+
+
+async def _overlay_target(
     sample_id: int,
     dataset_id: int,
     base_path: str,
@@ -1075,18 +1420,9 @@ async def _serve_composite(
     range_end_override: float | None = None,
     width: int | None = None,
     version_id: int | None = None,
-) -> Response:
-    """Fetch base + heatmap, paint the colormap, return the composited PNG.
-
-    Cache layout: ``COMPOSITE_CACHE_PATH/{dataset_id}/{sample_id}/{overlay}-{colormap}-a{alpha}-r{range}.png``.
-    Range, colormap, alpha and width are canonicalized before rendering/keying.
-    Writes evict oldest cached files to stay within the shared byte budget;
-    the hourly cleanup also prunes idle caches.
-
-    Range and colormap are read from the heatmap's own metadata dict (the shape
-    the SDK/migration writes: ``{type, map_path, range, colormap?}``). An
-    explicit ``?colormap=`` query param overrides the metadata default.
-    """
+) -> _OverlayTarget:
+    """An overlay request's inputs as _serve_composite reads them from the heatmap's metadata, canonicalized, and the
+    composite cache's file for it; the route's refusals are raised here. Read before anything is fetched."""
     # Read the heatmap metadata dict. The field must be a top-level metadata key.
     if not _SAFE_FIELD_RE.match(overlay_field):
         raise HTTPException(status_code=400, detail=f"Invalid overlay field: {overlay_field}")
@@ -1172,6 +1508,45 @@ async def _serve_composite(
         media_type = "image/png"
     cache_dir = os.path.join(COMPOSITE_CACHE_PATH, str(dataset_id), str(sample_id))
     cache_path = os.path.join(cache_dir, cache_name)
+    return _OverlayTarget(cache_path, media_type, map_path, colormap, alpha, range_start, range_end, width)
+
+
+async def _serve_composite(
+    sample_id: int,
+    dataset_id: int,
+    base_path: str,
+    overlay_field: str,
+    colormap_override: str | None,
+    alpha: float,
+    range_start_override: float | None = None,
+    range_end_override: float | None = None,
+    width: int | None = None,
+    version_id: int | None = None,
+) -> Response:
+    """Fetch base + heatmap, paint the colormap, return the composited PNG.
+
+    Cache layout: ``COMPOSITE_CACHE_PATH/{dataset_id}/{sample_id}/{overlay}-{colormap}-a{alpha}-r{range}.png``.
+    Range, colormap, alpha and width are canonicalized before rendering/keying.
+    Writes evict oldest cached files to stay within the shared byte budget;
+    the hourly cleanup also prunes idle caches.
+
+    Range and colormap are read from the heatmap's own metadata dict (the shape
+    the SDK/migration writes: ``{type, map_path, range, colormap?}``). An
+    explicit ``?colormap=`` query param overrides the metadata default.
+    """
+    target = await _overlay_target(
+        sample_id,
+        dataset_id,
+        base_path,
+        overlay_field,
+        colormap_override,
+        alpha,
+        range_start_override,
+        range_end_override,
+        width,
+        version_id,
+    )
+    cache_path, media_type, map_path, colormap, alpha, range_start, range_end, width = target
     # Bounded browser caching only (no immutable): the URL doesn't encode
     # map_path, so an unbounded browser cache would keep serving a stale
     # composite after a heatmap re-point even though mp_hash busts the disk key.
@@ -1187,9 +1562,10 @@ async def _serve_composite(
         )
 
     # Cache miss — fetch base + overlay bytes and composite, in a render slot.
+    sources = _MediaCache()  # what the composite is made from; nothing made from an unchecked copy is written
     async with _render_slot():
-        base_bytes, _ = await _fetch_media_bytes(dataset_id, base_path)
-        hm_bytes, _ = await _fetch_media_bytes(dataset_id, map_path)
+        base_bytes, _ = await _fetch_media_bytes(dataset_id, base_path, cache=sources)
+        hm_bytes, _ = await _fetch_media_bytes(dataset_id, map_path, cache=sources)
 
         # PIL + numpy composite is synchronous; run it off the event loop.
         from .compositing import composite_heatmap
@@ -1220,7 +1596,7 @@ async def _serve_composite(
 
     return Response(
         content=composed,
-        background=BackgroundTask(_cache_media_later, cache_path, composed),
+        background=None if sources.unchecked else BackgroundTask(_cache_media_later, cache_path, composed),
         media_type=media_type,
         headers={**composite_headers, "X-Cache": "MISS"},
     )
@@ -1259,7 +1635,7 @@ def _crop_pixels(body: bytes, bbox: tuple[float, float, float, float]) -> tuple[
     return left, top, right, bottom
 
 
-async def _serve_crop_resize(
+async def _crop_target(
     sample_id: int,
     dataset_id: int,
     path: str,
@@ -1267,29 +1643,9 @@ async def _serve_crop_resize(
     crop: str | None,
     width: int | None,
     version_id: int | None = None,
-) -> Response:
-    """Serve a cropped and/or width-resized JPEG of a sample's image.
-
-    Shares the storage + security path with the main route via
-    `_fetch_media_bytes` (so the S3 authorization, SSRF and path-traversal guards
-    all apply, and external http(s) URLs are rejected the same way overlay
-    compositing rejects them — we can't crop a 302 redirect). The result is cached
-    content-addressed under `CROP_CACHE_PATH` and returned with a long-lived,
-    immutable `Cache-Control` so a grid of thumbnails hits the browser/CDN cache
-    instead of re-deriving on every scroll.
-
-    `crop='x,y,w,h'` crops an explicit box; `crop='1'` (or `'meta'`) reads
-    `metadata.crop_bbox` — the per-object box stamped by the object-dataset
-    producer. Box coordinates follow the same normalized-vs-pixel rule as the SDK
-    `to_patches()` and the frontend renderer: all values <= 2.0 are treated as
-    normalized [0, 1]. `w` resizes so the output width is `w` (height scales,
-    never upscales past the source).
-    """
-    if path.startswith(("http://", "https://")):
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot crop/resize an external-URL media source (use s3:// or a local path)",
-        )
+) -> tuple[str, str, tuple[float, float, float, float] | None, int | None]:
+    """A crop or thumbnail request's file in the crop cache, its digest (the ETag), the crop box and the width, as
+    _serve_crop_resize reads them (a `crop=1` box from the sample's metadata); the route's refusals are raised here."""
     width = _thumbnail_width(width)
 
     bbox: tuple[float, float, float, float] | None = None
@@ -1330,6 +1686,41 @@ async def _serve_crop_resize(
     digest = _hl.md5(cache_key.encode(), usedforsecurity=False).hexdigest()
     cache_dir = os.path.join(CROP_CACHE_PATH, str(dataset_id), str(sample_id))
     cache_path = os.path.join(cache_dir, f"{digest}.jpg")
+    return cache_path, digest, bbox, width
+
+
+async def _serve_crop_resize(
+    sample_id: int,
+    dataset_id: int,
+    path: str,
+    field: str,
+    crop: str | None,
+    width: int | None,
+    version_id: int | None = None,
+) -> Response:
+    """Serve a cropped and/or width-resized JPEG of a sample's image.
+
+    Shares the storage + security path with the main route via
+    `_fetch_media_bytes` (so the S3 authorization, SSRF and path-traversal guards
+    all apply, and external http(s) URLs are rejected the same way overlay
+    compositing rejects them — we can't crop a 302 redirect). The result is cached
+    content-addressed under `CROP_CACHE_PATH` and returned with a long-lived,
+    immutable `Cache-Control` so a grid of thumbnails hits the browser/CDN cache
+    instead of re-deriving on every scroll.
+
+    `crop='x,y,w,h'` crops an explicit box; `crop='1'` (or `'meta'`) reads
+    `metadata.crop_bbox` — the per-object box stamped by the object-dataset
+    producer. Box coordinates follow the same normalized-vs-pixel rule as the SDK
+    `to_patches()` and the frontend renderer: all values <= 2.0 are treated as
+    normalized [0, 1]. `w` resizes so the output width is `w` (height scales,
+    never upscales past the source).
+    """
+    if path.startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot crop/resize an external-URL media source (use s3:// or a local path)",
+        )
+    cache_path, digest, bbox, width = await _crop_target(sample_id, dataset_id, path, field, crop, width, version_id)
     headers = {
         # private, not public: these bytes are dataset-ACL'd — only the user's own
         # browser may treat them as immutable. nginx still caches (session-keyed,
@@ -1347,8 +1738,9 @@ async def _serve_crop_resize(
             headers={**headers, "X-Cache": "HIT"},
         )
 
+    sources = _MediaCache()  # what the JPEG is made from; nothing made from an unchecked copy is written
     async with _render_slot():  # the source and its pixels are in memory until the JPEG is made
-        body, _content_type = await _fetch_media_bytes(dataset_id, path)
+        body, _content_type = await _fetch_media_bytes(dataset_id, path, cache=sources)
         if bbox is not None:
             bbox = await asyncio.to_thread(_crop_pixels, body, bbox)
 
@@ -1381,7 +1773,7 @@ async def _serve_crop_resize(
 
     return Response(
         content=rendered,
-        background=BackgroundTask(_cache_media_later, cache_path, rendered),
+        background=None if sources.unchecked else BackgroundTask(_cache_media_later, cache_path, rendered),
         media_type="image/jpeg",
         headers={**headers, "X-Cache": "MISS"},
     )
@@ -1439,6 +1831,42 @@ async def serve_sample_media(
     )
 
 
+async def _media_path_row(sample_id: int, field: str, version_id: int | None, element: str | None):
+    """The sample's row for a media request: its dataset and the path its field holds (_build_media_path_sql)."""
+    sql = _build_media_path_sql(field, versioned=version_id is not None, element=element is not None)
+    media_args: list[Any] = [sample_id] if version_id is None else [sample_id, version_id]
+    if element is not None:
+        media_args += [element, Decimal(element) if _WHOLE_NUMBER_TEXT.fullmatch(element) else None]
+    return await db.fetchrow(sql, *media_args)
+
+
+def _primary_params(
+    field: str,
+    overlay: str | None,
+    colormap: str | None,
+    alpha: float,
+    range_start: float | None,
+    range_end: float | None,
+    crop: str | None,
+    w: int | None,
+    element: str | None,
+) -> dict:
+    """What a mirror asks its primary's media route for an image of a request here (the values given, alpha only
+    with an overlay)."""
+    params = {
+        "field": field,
+        "overlay": overlay,
+        "colormap": colormap,
+        "alpha": alpha if overlay is not None else None,
+        "range_start": range_start,
+        "range_end": range_end,
+        "crop": crop,
+        "w": w,
+        "element": element,
+    }
+    return {k: v for k, v in params.items() if v is not None}
+
+
 async def serve_media(
     sample_id: int,
     request: Request,
@@ -1466,11 +1894,7 @@ async def serve_media(
             raise HTTPException(status_code=401, detail="Authentication required")
     if element is not None and '\x00' in element:
         raise HTTPException(status_code=400, detail="element can't hold a NUL character")
-    sql = _build_media_path_sql(field, versioned=version_id is not None, element=element is not None)
-    media_args: list[Any] = [sample_id] if version_id is None else [sample_id, version_id]
-    if element is not None:
-        media_args += [element, Decimal(element) if _WHOLE_NUMBER_TEXT.fullmatch(element) else None]
-    row = await db.fetchrow(sql, *media_args)
+    row = await _media_path_row(sample_id, field, version_id, element)
     if not row:
         raise HTTPException(status_code=404, detail="Sample not found")
 
@@ -1500,18 +1924,8 @@ async def serve_media(
         if version_id is None and not await _readable_here(dataset_id, path):
             source = await _primary_media_source(dataset_id, sample_id)
             if source is not None:
-                params = {
-                    "field": field,
-                    "overlay": overlay,
-                    "colormap": colormap,
-                    "alpha": alpha if overlay is not None else None,
-                    "range_start": range_start,
-                    "range_end": range_end,
-                    "crop": crop,
-                    "w": w,
-                    "element": element,
-                }
-                return await _media_from_primary(source, path, {k: v for k, v in params.items() if v is not None})
+                params = _primary_params(field, overlay, colormap, alpha, range_start, range_end, crop, w, element)
+                return await _media_from_primary(source, path, params)
 
     if overlay is not None:
         # Overlay branch: composite and return (bypasses the FileResponse
@@ -1603,9 +2017,10 @@ async def serve_media(
         raise HTTPException(status_code=403, detail="Bucket not authorized for this dataset")
 
     cached_path = os.path.join(S3_LOCAL_PATH, str(dataset_id), bucket, key)
-    cached = await asyncio.to_thread(_cached_media_response, request, cached_path, key)
-    if cached is not None:
-        return cached
+    # An empty copy, or one cut short, is a miss: read from storage, answered whole, and replaced.
+    copy, _whole = await _source_copy(cached_path, _s3_length_question(dataset_id, bucket, key, route))
+    if copy is not None:
+        return await asyncio.to_thread(_cached_media_response, request, cached_path, key, copy)
 
     # Bucket-aware routing: multi-bucket datasets (e.g. primary images in one
     # bucket, annotation overlays in another with different IAM) work because
@@ -1632,19 +2047,37 @@ async def serve_media(
         ct = resp.get('ContentType') or mimetypes.guess_type(key)[0] or 'application/octet-stream'
         return stream, first, resp.get('ContentLength'), ct
 
+    fetch = asyncio.ensure_future(asyncio.to_thread(_fetch_blocking))
     try:
-        stream, first, size, content_type = await asyncio.to_thread(_fetch_blocking)
+        stream, first, size, content_type = await asyncio.shield(fetch)
+    except asyncio.CancelledError:
+        # The request went while storage was still answering in its thread: no answer holds the body, so it is
+        # closed when that call ends (a call that failed closed it itself).
+        fetch.add_done_callback(_close_unanswered_fetch)
+        raise
     except Exception as e:
         # S3 / boto3 errors as meaningful HTTP statuses, not all 404: a missing key (data bug), wrong credentials
         # (config bug) and a network that is down (infra problem) each answer as they are.
         raise _media_refusal(media_read.storage_error(e, bucket, key), dataset_id) from e
 
-    kwargs = _media_response_kwargs(
-        content_type,
-        first[:_MEDIA_HEAD_BYTES],
-        key,
-        **{"X-Cache": "MISS", "Cache-Control": _FULL_MEDIA_CACHE_CONTROL},
-    )
-    if size is not None:
-        kwargs["headers"]["Content-Length"] = str(size)
-    return StreamingResponse(_s3_media_chunks(stream, first, cached_path, size), **kwargs)
+    try:
+        kwargs = _media_response_kwargs(
+            content_type,
+            first[:_MEDIA_HEAD_BYTES],
+            key,
+            **{"X-Cache": "MISS", "Cache-Control": _FULL_MEDIA_CACHE_CONTROL},
+        )
+        if size is not None:
+            kwargs["headers"]["Content-Length"] = str(size)
+        return _S3MediaResponse(stream, first, cached_path, size, **kwargs)
+    except BaseException:
+        stream.hand_over(False)  # no answer was made to end it
+        raise
+
+
+def _close_unanswered_fetch(fetch: asyncio.Future) -> None:
+    """The raw route's storage call, ended after its request went: its body is closed (no copy was started)."""
+    if fetch.cancelled() or fetch.exception() is not None:
+        return  # nothing was opened, or the failed call closed it
+    stream = fetch.result()[0]
+    stream.hand_over(False)
