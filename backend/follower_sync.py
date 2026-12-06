@@ -102,7 +102,15 @@ def connect(link, instance: str | None = None) -> httpx.AsyncClient:
     headers = {'Authorization': f"Bearer {decrypt_secret(link['token_encrypted'])}"}
     if instance:
         headers['X-Fridge-Instance'] = instance
-    return httpx.AsyncClient(base_url=link['url'].rstrip('/'), headers=headers, timeout=REQUEST_SECONDS)
+    # httpx's own defaults, named: a mirror's media forwards share one client a primary in each worker, so a worker
+    # sends a primary at most 100 at once, and 5 workers stay under its proxy's 512 media connections
+    # (docs/FOLLOWERS.md).
+    return httpx.AsyncClient(
+        base_url=link['url'].rstrip('/'),
+        headers=headers,
+        timeout=REQUEST_SECONDS,
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+    )
 
 
 async def installation_id(source) -> str:

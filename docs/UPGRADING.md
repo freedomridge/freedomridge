@@ -73,6 +73,13 @@ its own migrations, and they talk only through the follower API. So:
   have it.
   From 2.11.0 a datetime filter can count differently on each side until both run it
   ([Upgrading to 2.11.0](#upgrading-to-2110)).
+- **A mirror's images under the primary's media limits come with the PRIMARY's release**
+  ([Followers](FOLLOWERS.md#reaching-the-primary)): its proxy gives a follower's image requests those limits once the
+  primary runs a release that has them and its proxy configuration is rendered and loaded again. A changed
+  `nginx.conf` is rendered only when nginx starts, so after the upgrade run
+  `docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate nginx`. A follower that upgrades alone
+  gains nothing from it. A follower passing a primary's refusal on as a refusal (429 or 503 with a `Retry-After`,
+  where it answered 502) comes with the follower's own release.
 - **Lassos across 2.11.** A lasso drawn on 2.11 records its map's layout (`layout_id`) and, until 2.12, its model
   (`model_id`) beside it, so a follower on 2.10.x or earlier, which refuses a whole-image lasso without a model on a
   map its primary re-fitted, still accepts it in a relayed search. 2.12 stops writing `model_id`: upgrade followers
