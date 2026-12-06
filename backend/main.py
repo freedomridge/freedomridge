@@ -549,6 +549,7 @@ def _overlay_range(value: float) -> float:
 import logging  # noqa: E402
 import re  # noqa: E402
 import uuid  # noqa: E402
+from decimal import Decimal  # noqa: E402
 
 from fastapi.responses import RedirectResponse  # noqa: E402
 
@@ -801,7 +802,12 @@ def _cached_media_response(request: Request, path: str, key: str) -> Response | 
         raise
 
 
-def _build_media_path_sql(field: str, versioned: bool = False) -> str:
+# The text of a whole number as the page writes one (String() of a whole number it can hold). Only such an `element` is
+# also matched by number, so an `id` stored as 7 or 7.0 is found by "7", while "07", " 7", "+7" or "7_0" are text only.
+_WHOLE_NUMBER_TEXT = re.compile(r'0|-?[1-9][0-9]*')
+
+
+def _build_media_path_sql(field: str, versioned: bool = False, element: bool = False) -> str:
     """Build SQL to select a media path for a sample.
 
     Accepts either a simple field name (e.g. `filepath`, `thumbnail_path`) or a
@@ -812,11 +818,21 @@ def _build_media_path_sql(field: str, versioned: bool = False) -> str:
     Every segment is validated against `_SAFE_FIELD_RE` (same identifier rules used
     elsewhere in the codebase), so the composed SQL string contains only vetted names.
     Raises HTTPException(400) on malformed field references.
+
+    With `element`, `field` is `<list>.maskPath` and the path is that of the one element of the list whose `id` is the
+    next parameter's text, or whose number `id` equals the parameter after it (a whole number's text, else NULL): NULL
+    when no element or two match, or the one matched has no maskPath that is a text. `kind` is the list field's JSON
+    type. The element reaches the database as parameters only, never in the statement.
     """
     segments = field.split(".")
     for seg in segments:
         if not _SAFE_FIELD_RE.match(seg):
             raise HTTPException(status_code=400, detail=f"Invalid field name: {field}")
+    if element and (len(segments) != 2 or segments[1] != "maskPath"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"element names a mask of a list: field must be <list>.maskPath, not {field}",
+        )
 
     source = "samples"
     if versioned:
@@ -828,7 +844,20 @@ def _build_media_path_sql(field: str, versioned: bool = False) -> str:
     if segments[0] in RESERVED_METADATA_KEYS:
         # A stored key named as a sample's own field (or a path into one) is no field: no media, as where no sample
         # has the key, without reading it.
-        return f"SELECT dataset_id, NULL::text AS path FROM {source} WHERE id = $1"
+        kind = "NULL::text AS kind, " if element else ""
+        return f"SELECT dataset_id, {kind}NULL::text AS path FROM {source} WHERE id = $1"
+    if element:
+        value = f"metadata->'{segments[0]}'"
+        text, number = (3, 4) if versioned else (2, 3)
+        return (
+            f"SELECT dataset_id, jsonb_typeof({value}) AS kind, "
+            "(SELECT CASE WHEN count(*) = 1 THEN min(CASE WHEN jsonb_typeof(e->'maskPath') = 'string' "
+            "THEN e->>'maskPath' END) END "
+            f"FROM jsonb_array_elements(CASE WHEN jsonb_typeof({value}) = 'array' THEN {value} END) e "
+            f"WHERE e->>'id' = ${text}::text "
+            f"OR CASE WHEN jsonb_typeof(e->'id') = 'number' THEN (e->'id')::numeric END = ${number}::numeric) AS path "
+            f"FROM {source} WHERE id = $1"
+        )
 
     # Nested JSONB: intermediate segments use `->` (returns jsonb), final uses `->>`
     # (returns text). e.g. metadata->'<key>'->>'map_path'
@@ -1472,6 +1501,7 @@ async def serve_sample_media(
     crop: str | None = None,
     w: int | None = None,
     version_id: int | None = None,
+    element: str | None = None,
 ):
     """
     Serve image bytes for a sample's media field.
@@ -1491,6 +1521,8 @@ async def serve_sample_media(
       - s3://bucket/key       → fetched via dataset's storage backend, cached
       - /absolute/local/path  → served from disk
       - http(s)://...         → 302 redirect (external URL, frontend follows)
+
+    `element` names one mask of a list of masks by its `id` (`field=<list>.maskPath&element=<id>`, docs/SDK.md).
     """
     return await serve_media(
         sample_id,
@@ -1504,6 +1536,7 @@ async def serve_sample_media(
         crop=crop,
         w=w,
         version_id=version_id,
+        element=element,
     )
 
 
@@ -1521,6 +1554,7 @@ async def serve_media(
     w: int | None = None,
     version_id: int | None = None,
     check_access: bool = True,
+    element: str | None = None,
 ):
     """serve_sample_media's work. With check_access off, for a follower's request the followers router has
     authorized, the user's dataset access isn't checked and nothing is fetched from a primary."""
@@ -1531,8 +1565,12 @@ async def serve_media(
         user = await get_optional_user(request)
         if user is None:
             raise HTTPException(status_code=401, detail="Authentication required")
-    sql = _build_media_path_sql(field, versioned=version_id is not None)
-    media_args = [sample_id] if version_id is None else [sample_id, version_id]
+    if element is not None and '\x00' in element:
+        raise HTTPException(status_code=400, detail="element can't hold a NUL character")
+    sql = _build_media_path_sql(field, versioned=version_id is not None, element=element is not None)
+    media_args: list[Any] = [sample_id] if version_id is None else [sample_id, version_id]
+    if element is not None:
+        media_args += [element, Decimal(element) if _WHOLE_NUMBER_TEXT.fullmatch(element) else None]
     row = await db.fetchrow(sql, *media_args)
     if not row:
         raise HTTPException(status_code=404, detail="Sample not found")
@@ -1544,10 +1582,17 @@ async def serve_media(
         # that the sample exists (a sample in a dataset they can't open answers as a missing one does).
         with missing_unless_allowed("Sample not found"):
             await check_dataset_access(dataset_id, user)
+    if element is not None and row['kind'] not in (None, 'null', 'array'):
+        # After the access check: it tells the field's shape.
+        raise HTTPException(
+            status_code=400,
+            detail=f"element names a mask of a list, and field '{field.split('.')[0]}' holds no list",
+        )
     if not path:
         raise HTTPException(
             status_code=404,
-            detail=f"Sample {sample_id} has no value for field '{field}'",
+            detail=f"Sample {sample_id} has no value for field '{field}'"
+            + ("" if element is None else f" at element '{element}': no element has that id, two do, or it has none"),
         )
 
     if check_access:
@@ -1565,6 +1610,7 @@ async def serve_media(
                     "range_end": range_end,
                     "crop": crop,
                     "w": w,
+                    "element": element,
                 }
                 return await _media_from_primary(source, path, {k: v for k, v in params.items() if v is not None})
 

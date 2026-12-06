@@ -49,6 +49,28 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   this release whose source the upgrade gave another type fails at its next unit (that unit writes nothing; discard
   the job).
 
+### Lists of instance masks
+
+- **New: one field holds a list of instance masks, each with its label**
+  ([SDK.md](docs/SDK.md#lists-of-instance-masks)), as a box field holds boxes: `[{"maskPath", "label", "id", ...}]`,
+  written with the SDK's new `InstanceMask` and `InstanceMasks`, in place of a field per mask. The field is one row
+  under Overlays with one eye, and `<field>.label` is a field of the sidebar, the filters and the query language. The
+  sample view draws every mask in its label's colour (a box's colour for that label), in one canvas of the image's
+  size, the smaller of two masks that overlap on top, and lists the masks in the properties panel, each with a dot
+  that hides it and a mark when it cannot be drawn. Masks may each be a file of their own, or packed several to an
+  8-bit gray picture, each with its `pixel_value`; the docs give a recipe for packing. **The grid does not draw these
+  masks yet.**
+- `InstanceMask` refuses (`ValueError`) an `id` that is neither text nor a whole number and a `pixel_value` that is
+  no whole number from 1 to 255: masks the app would mark as ones it cannot draw.
+- **New: a box with a mask.** `Detection(..., mask_path=...)` writes a box that names its mask's picture; the box
+  field stays a box field in everything, and the sample view draws each box's mask in its colour, under the boxes.
+- **New: `element` in the media route.** `GET /api/samples/{id}/media?field=<field>.maskPath&element=<id>` answers
+  the file of the mask of that list whose `id` is `<id>`. A mirror passes it to its primary, so a mirror shows these
+  masks only when its primary runs this release ([FOLLOWERS.md](docs/FOLLOWERS.md)).
+- A single mask (`{"maskPath": ...}` in a field) is read, listed, coloured and drawn as before. A list of
+  `{"maskPath", "label"}` stored before this release, which was read as classifications (text badges), is now drawn as
+  masks; the dataset's fields read it as a masks list after its first write or a full statistics refresh.
+
 ### Upgrade notes
 
 - **Stored values are made to fit their types** by migration `0046_stored_values_fit.sql`, applied with

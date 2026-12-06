@@ -222,6 +222,10 @@ itself after a 429, but not after a 503.
   has the dataset's `images` option on, it asks the primary for the image, thumbnail, crop or overlay and keeps
   the answer in its media cache (`S3_LOCAL_CACHE_PATH`, pruned with it). With the option off, those images don't
   load. Patch vectors never need them.
+- **Masks of a list** ([Lists of instance masks](SDK.md#lists-of-instance-masks)) are asked for by their `id`
+  (`element`), which the mirror passes on to its primary with the rest of the request. So a mirror shows them only
+  when its primary runs a release that knows masks lists too: a primary from before answers 404 for each, and the
+  mirror's sample view shows the image without them, each marked as a file that could not be loaded.
 
 ### Patch scales of its own
 

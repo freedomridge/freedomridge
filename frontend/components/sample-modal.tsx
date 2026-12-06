@@ -4,10 +4,12 @@ import { useState, useEffect, useMemo, useCallback, useRef, type ReactNode } fro
 import { type Sample, type SegmentationConfig } from '@/lib/api';
 import { getSampleMediaUrl } from '@/lib/media-utils';
 import { mediaFieldLabel } from '@/lib/media-field-pick';
-import { parseAnnotations, isOverlayActive, toggleOverlayField } from '@/lib/labels';
+import { parseAnnotations, isOverlayActive, toggleOverlayField, detectLabelType } from '@/lib/labels';
+import { hasMask, maskPixelValue, maskProblemText, maskProblems } from '@/lib/masks-list';
 import * as Dialog from '@radix-ui/react-dialog';
 import { EyeOpenIcon, EyeNoneIcon } from '@radix-ui/react-icons';
 import { AnnotationOverlay } from './annotations/AnnotationOverlay';
+import { useMaskSelfCheck } from './annotations/MasksRenderer';
 import { ClassRuleEditor } from './annotations/ClassRuleEditor';
 import { defaultRule, type ClassProbabilities, type ClassRule, type ProbabilityView } from '@/lib/class-rules';
 import { PatchGridOverlay } from './annotations/PatchGridOverlay';
@@ -145,6 +147,18 @@ export function SampleModal({ sample, activeMediaField = 'filepath', availableMe
     }, [sample]);
     const [selectedAnnotation, setSelectedAnnotation] = useState<{ key: string; index: number } | null>(null);
     const [selectedPatch, setSelectedPatch] = useState<{ row: number; col: number } | null>(null);
+    // The masks of a list (or of boxes) whose file could not be loaded, by field: marked in the properties panel.
+    const [maskFailures, setMaskFailures] = useState<Record<string, number[]>>({});
+    const handleMaskFailures = useCallback((field: string, failed: number[]) => {
+        setMaskFailures(prev => (failed.length === 0 && !prev[field] ? prev : { ...prev, [field]: failed }));
+    }, []);
+    // The page's check of itself, asked only when the sample has a packed mask (one with a pixel_value).
+    const hasPackedMask = useMemo(
+        () => Object.values(sample.metadata || {}).some(value =>
+            Array.isArray(value) && value.some(element => hasMask(element) && maskPixelValue(element) !== null)),
+        [sample.metadata],
+    );
+    const maskSelfCheckOk = useMaskSelfCheck(hasPackedMask);
 
     // Reset per-sample state when sample changes. hiddenAnnotations and
     // selectedAnnotation are keyed by field+index — meaningless across samples —
@@ -157,6 +171,7 @@ export function SampleModal({ sample, activeMediaField = 'filepath', availableMe
         setSelectedPatch(null);
         setHiddenAnnotations({});
         setSelectedAnnotation(null);
+        setMaskFailures({});
     }, [sample.id]);
 
     // Re-sync modal overlays from the page state when the page toggles them
@@ -598,6 +613,8 @@ export function SampleModal({ sample, activeMediaField = 'filepath', availableMe
                                         index: selectedAnnotation.index
                                     } : null}
                                     highlightBox={highlightBox}
+                                    drawMasks
+                                    onMaskFailures={handleMaskFailures}
                                 />
 
                                 {/* Patch grid overlay */}
@@ -618,6 +635,7 @@ export function SampleModal({ sample, activeMediaField = 'filepath', availableMe
                             {/* Annotation tooltip - rendered OUTSIDE zoom container for proper cursor tracking */}
                             {tooltipState.visible && tooltipState.label && (
                                 <div
+                                    data-testid="annotation-tooltip"
                                     className="fixed z-[100] pointer-events-none px-2 py-1 rounded bg-black/90 text-white text-xs font-medium whitespace-nowrap shadow-lg border border-zinc-700"
                                     style={{
                                         left: tooltipState.x + 12,
@@ -653,6 +671,8 @@ export function SampleModal({ sample, activeMediaField = 'filepath', availableMe
                                     onProbabilityView={(field, view) => setProbabilityViews(views => ({ ...views, [field]: view }))}
                                     onSaveClassRule={onSaveClassRule}
                                     classRuleRefusal={classRuleRefusal}
+                                    maskFailures={maskFailures}
+                                    maskSelfCheckOk={maskSelfCheckOk}
                                 />
                             </dl>
                         </div>
@@ -678,6 +698,8 @@ function PropertyViewer({
     onProbabilityView,
     onSaveClassRule,
     classRuleRefusal,
+    maskFailures = {},
+    maskSelfCheckOk = null,
 }: {
     data: unknown;
     prefix?: string;
@@ -692,6 +714,8 @@ function PropertyViewer({
     onProbabilityView?: (field: string, view: ProbabilityView) => void;
     onSaveClassRule?: (fieldName: string, rule: ClassRule) => Promise<void>;
     classRuleRefusal?: string;
+    maskFailures?: Record<string, number[]>;
+    maskSelfCheckOk?: boolean | null;
 }) {
     if (!data || typeof data !== 'object') return null;
 
@@ -882,8 +906,22 @@ function PropertyViewer({
 
                 // Special handling for Detections/Polygons arrays
                 // Treat any list of objects with 'label' as an annotation list (detections, polygons, classifications)
-                if (Array.isArray(value) && value.length > 0 && typeof value[0] === 'object' && value[0] !== null && ('label' in value[0] || 'points' in value[0] || 'paths' in value[0] || 'bbox' in value[0] || value[0]._type === 'cuboid')) {
+                if (Array.isArray(value) && value.length > 0 && typeof value[0] === 'object' && value[0] !== null && ('label' in value[0] || 'points' in value[0] || 'paths' in value[0] || 'bbox' in value[0] || 'maskPath' in value[0] || value[0]._type === 'cuboid')) {
                     const isDetection = 'bbox' in value[0];
+                    // A masks list, or boxes that name masks: each mask that can't be drawn, or whose file failed, is
+                    // marked on its row (contract g13, rule 4.6).
+                    const listType = detectLabelType(value);
+                    const masked = listType === 'masks' || (listType === 'detections' && value.some(hasMask));
+                    const problems = masked ? maskProblems(value, listType === 'detections') : [];
+                    const failures = new Set(maskFailures[key] ?? []);
+                    const markOf = (item: unknown, i: number): string | null => {
+                        if (!masked || (!hasMask(item) && listType === 'detections')) return null;
+                        const problem = problems[i];
+                        if (problem) return maskProblemText(problem);
+                        if (failures.has(i)) return maskProblemText('failed');
+                        if (maskSelfCheckOk === false && maskPixelValue(item) !== null) return maskProblemText('unchecked');
+                        return null;
+                    };
                     // If it has a label but no bbox, treat it as generic labeled annotation (polygon/classification)
                     const isPolygon = !isDetection;
 
@@ -913,10 +951,12 @@ function PropertyViewer({
                                         // Guard the type: keypoint per-point confidence is an array, and .toFixed on it crashes the panel.
                                         const confidence = typeof item.confidence === 'number' ? `(${item.confidence.toFixed(2)})` : '';
                                         const text = `${label} ${confidence}`;
+                                        const mark = markOf(item, i);
 
                                         return (
                                             <div
                                                 key={i}
+                                                data-testid={`list-element-${key}-${i}`}
                                                 className={`flex items-center gap-2 text-xs w-full px-2 py-1 rounded transition-colors group ${isSelected ? 'bg-blue-900/50 text-blue-100' : 'text-zinc-300 hover:bg-zinc-800'
                                                     }`}
                                             >
@@ -941,6 +981,17 @@ function PropertyViewer({
                                                 >
                                                     {text}
                                                 </button>
+                                                {mark && (
+                                                    <span
+                                                        data-testid="mask-mark"
+                                                        role="note"
+                                                        title={mark}
+                                                        aria-label={mark}
+                                                        className="shrink-0 max-w-[50%] text-[10px] leading-tight text-amber-400"
+                                                    >
+                                                        {mark}
+                                                    </span>
+                                                )}
                                             </div>
                                         );
                                     })}
@@ -977,6 +1028,8 @@ function PropertyViewer({
                                 <PropertyViewer
                                     data={value}
                                     prefix={displayKey}
+                                    maskFailures={maskFailures}
+                                    maskSelfCheckOk={maskSelfCheckOk}
                                     hiddenAnnotations={hiddenAnnotations}
                                     selectedAnnotation={selectedAnnotation}
                                     onToggleVisibility={onToggleVisibility}

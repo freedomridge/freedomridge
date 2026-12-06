@@ -746,7 +746,7 @@ export function FilterSidebar({
                             rendered overlay). The section is hidden when this dataset has
                             no overlay fields. */}
                         {(() => {
-                            const overlayFields = schema.filter(f => f.type === 'detections' || f.type === 'polygons' || f.type === 'heatmap' || f.type === 'class_probabilities' || f.type === 'segmentation' || f.type === 'keypoints' || f.type === 'cuboids' || f.type === 'classification');
+                            const overlayFields = schema.filter(f => f.type === 'detections' || f.type === 'polygons' || f.type === 'heatmap' || f.type === 'class_probabilities' || f.type === 'segmentation' || f.type === 'masks' || f.type === 'keypoints' || f.type === 'cuboids' || f.type === 'classification');
                             if (overlayFields.length === 0) return null;
                             return (
                                 <div className="space-y-2 pb-4 border-b border-zinc-800">

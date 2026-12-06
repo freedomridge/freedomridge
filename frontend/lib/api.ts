@@ -548,7 +548,7 @@ export interface SchemaField {
     stats_pending?: boolean;
     name: string;
     // 'derived': an embedding / hash / location (derivedFieldNames), presence-only in the stage editor.
-    type: 'unknown' | 'list' | 'object' | 'string' | 'number' | 'boolean' | 'enum' | 'array' | 'datetime' | 'filepath' | 'heatmap' | 'class_probabilities' | 'segmentation' | 'keypoints' | 'cuboids' | 'classification' | 'detections' | 'polygons' | 'derived';
+    type: 'unknown' | 'list' | 'object' | 'string' | 'number' | 'boolean' | 'enum' | 'array' | 'datetime' | 'filepath' | 'heatmap' | 'class_probabilities' | 'segmentation' | 'masks' | 'keypoints' | 'cuboids' | 'classification' | 'detections' | 'polygons' | 'derived';
     min?: number | string;
     max?: number | string;
     values?: string[];
