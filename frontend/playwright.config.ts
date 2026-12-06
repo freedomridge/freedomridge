@@ -10,6 +10,9 @@ const FITS = /\.fits\.spec\.ts$/;
 export default defineConfig({
     testDir: './e2e',
     timeout: 60_000,
+    // A state wait (an expect with no timeout of its own) must outlast a slow moment of the one backend every worker
+    // shares (16 of them on a 32-core machine). A wait that means to check speed names its own timeout. Both projects.
+    expect: { timeout: 15_000 },
     retries: 0,
     reporter: [['list']],
     projects: [

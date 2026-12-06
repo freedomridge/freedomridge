@@ -47,6 +47,12 @@ import { ROOT, backendPython, e2eDatabaseUrl } from './regions-fixture';
 
 test.use({ storageState: AUTH_STATE, viewport: { width: 1600, height: 1100 } });
 
+// A route's own fetch that is still on its way when its test ends rejects ("Test ended"), and Playwright counts that
+// against whichever test is running by then. So every test ends its routes itself.
+test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
 const IMAGES = ['img-0.png', 'img-1.png', 'img-2.png', 'img-3.png'];
 const COLOURS: Array<[number, number, number]> = [[200, 100, 50], [30, 60, 90], [120, 120, 120], [10, 220, 140]];
 const OF_RUN_KINDS = 5;
