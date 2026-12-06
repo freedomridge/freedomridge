@@ -140,6 +140,17 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   503, the mirror answers with the same status, `Cache-Control: no-store` and a `Retry-After`: the primary's when it
   is a whole number of seconds from 1 to 300, otherwise 10. Before, it answered 502. It keeps nothing of the refusal,
   as before. The SDK waits out a 429 and asks again by itself, but not a 503.
+- **A picture or a mask could be kept empty or cut short in the server's media cache**
+  ([Upgrading](docs/UPGRADING.md#the-media-caches-damaged-files-310)). When a browser left while the server was
+  sending it an image from S3 (a page closed or scrolled on, a network change), the copy the server keeps of it could
+  be saved empty (a mask, a small picture: up to 128 KiB) or cut off at a whole number of MiB (a larger picture), and
+  was served that way from then on until the cache dropped the file: a broken picture ("The source image could not
+  be decoded"), or failing thumbnails. A mirror could keep such a file from its primary. The copy is now ended by the
+  answer itself however the answer ends, and kept only when its size on disk is the object's length. An empty file
+  found in a cache is read again from storage, and a copy whose size is a whole number of MiB is checked against
+  storage's length before it is used: files already damaged heal on their first read. A stop or a restart no longer
+  leaves temporary files behind in the cache, and a browser leaving early no longer makes a later request for another
+  image fail with 502.
 
 ## 3.0.0 (2026-11-27)
 

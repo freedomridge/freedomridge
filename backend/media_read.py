@@ -239,14 +239,24 @@ async def s3_client(target: S3Object, source: Any = None, rules: Rules = DEFAULT
     return backend.s3_client
 
 
-def read_s3_object(client: Any, bucket: str, key: str) -> tuple[bytes, str]:
-    """An S3 object's bytes and content type, blocking (run it in a thread); storage's errors as StorageError."""
+def read_s3_object(client: Any, bucket: str, key: str) -> tuple[bytes, str, Optional[int]]:
+    """An S3 object's bytes, content type and length as storage gave it with the answer (None where it gave none),
+    blocking (run it in a thread); storage's errors as StorageError. The body is closed in every ending, a read that
+    failed too. A body that ended short of the length without an error (a store that does not check it) gives fewer
+    bytes than the length: the caller tells."""
     try:
         answer = client.get_object(Bucket=bucket, Key=key)
+    except Exception as error:
+        raise storage_error(error, bucket, key) from error
+    try:
         body = answer['Body'].read()
     except Exception as error:
         raise storage_error(error, bucket, key) from error
-    return body, answer.get('ContentType') or mimetypes.guess_type(key)[0] or 'application/octet-stream'
+    finally:
+        close_s3_body(answer['Body'])
+    length = answer.get('ContentLength')
+    content_type = answer.get('ContentType') or mimetypes.guess_type(key)[0] or 'application/octet-stream'
+    return body, content_type, None if length is None else int(length)
 
 
 def open_s3_object(client: Any, bucket: str, key: str) -> tuple[Optional[int], Any]:
@@ -310,8 +320,9 @@ async def file_bytes(
         if cached is not None:
             return cached, mimetypes.guess_type(target.key)[0] or 'application/octet-stream'
     client = await s3_client(target, source, rules)
-    body, content_type = await asyncio.to_thread(read_s3_object, client, target.bucket, target.key)
-    if cache is not None:
+    body, content_type, length = await asyncio.to_thread(read_s3_object, client, target.bucket, target.key)
+    # A cache copy is kept only whole: where storage gave a length, the bytes read must be that many.
+    if cache is not None and (length is None or len(body) == length):
         cache.write(dataset_id, target.bucket, target.key, body)
     return body, content_type
 
