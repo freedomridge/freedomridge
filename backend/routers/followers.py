@@ -937,6 +937,7 @@ async def follower_media(
     range_end: Optional[float] = None,
     crop: Optional[str] = None,
     w: Optional[int] = None,
+    element: Optional[str] = None,
     follower: dict = Depends(current_follower),
 ):
     """A sample's image, thumbnail, crop or overlay, as GET /samples/{id}/media serves it here, for a follower that
@@ -964,6 +965,7 @@ async def follower_media(
         w=w,
         version_id=None,
         check_access=False,
+        element=element,
     )
 
 

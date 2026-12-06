@@ -28,6 +28,8 @@ WITH definitions AS MATERIALIZED (
         WHEN jsonb_typeof(value->0->'bbox') IN ('object','array') THEN 'detection'
         WHEN value->0->>'_type'='keypoints' THEN 'keypoint'
         WHEN jsonb_typeof(value->0->'points')='array' OR jsonb_typeof(value->0->'paths')='array' THEN 'polyline'
+        -- A masks list (label_fields.overlay_type's `masks`) is kept with the single masks.
+        WHEN value->0 ? 'maskPath' THEN 'mask_overlay'
         WHEN value->0 ? 'label' AND field_name NOT IN ('detections','polygons')
             THEN 'classification'
     END AS kind
@@ -35,7 +37,7 @@ WITH definitions AS MATERIALIZED (
     WHERE jsonb_typeof(value)='object' OR (jsonb_typeof(value)='array' AND jsonb_typeof(value->0)='object')
 ), label_parents AS MATERIALIZED (
     SELECT field_name FROM definitions WHERE label_list
-    UNION SELECT field_name FROM overlay_entries WHERE kind IN ('detection','polyline','keypoint','classification') AND jsonb_typeof(value)='array'
+    UNION SELECT field_name FROM overlay_entries WHERE kind IN ('detection','polyline','keypoint','classification','mask_overlay') AND jsonb_typeof(value)='array'
 ), entries AS MATERIALIZED (
     SELECT id, field_name, field_type, token, value FROM metadata_entries
     UNION ALL

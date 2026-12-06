@@ -85,6 +85,7 @@ export type LabelType =
     | 'detections'
     | 'polygons'
     | 'segmentation'
+    | 'masks'
     | 'classification'
     | 'classifications'
     | 'keypoints'
@@ -144,6 +145,12 @@ export function detectLabelType(value: unknown): LabelType {
         return 'polygons';
     }
 
+    // Masks list: array of {maskPath, label, id, ...} with no box (a box with a mask is a box). Before
+    // classifications, which such a list read as before.
+    if (first && 'maskPath' in first) {
+        return 'masks';
+    }
+
     // Classifications: array of {label, confidence} objects (not plain strings)
     if (first && 'label' in first) {
         return 'classifications';
@@ -179,7 +186,7 @@ export function parseAnnotations(metadata: Record<string, unknown>): AnnotationF
 }
 
 type OverlayContext = readonly { name: string; type: string; origin?: string }[] | Record<string, unknown>;
-const labelListTypes = new Set(['detections', 'polygons', 'keypoints', 'classifications']);
+const labelListTypes = new Set(['detections', 'polygons', 'keypoints', 'classifications', 'masks']);
 const legacyLabelFields = new Set(['detections', 'polygons', 'ground_truth', 'predictions']);
 
 /** Resolve only known label-list aliases. A registered dotted key is a real field. */

@@ -1,15 +1,21 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { parseAnnotations, isOverlayActive, getOverlayColorConfig } from '@/lib/labels';
 import { isCalibration } from '@/lib/geometry3d';
-import type { AnnotationField, Heatmap, Calibration } from '@/lib/labels';
+import type { AnnotationField, Heatmap, Calibration, Detection } from '@/lib/labels';
+import { formatConfidence, generateColor, getColorByAttribute } from '@/lib/annotation-utils';
+import { hasMask } from '@/lib/masks-list';
 import { AnnotationRenderer } from './AnnotationRenderer';
 import { AnnotationTooltip } from './AnnotationTooltip';
 import { HeatmapRenderer } from './HeatmapRenderer';
 import { ClassProbabilityRenderer } from './ClassProbabilityRenderer';
+import { MasksRenderer } from './MasksRenderer';
 import { defaultRule, type ClassProbabilities, type ProbabilityView } from '@/lib/class-rules';
 import type { SegmentationConfig, FieldColorConfig } from '@/lib/api';
+
+/** A single mask's opacity when its field sets none (MaskRenderer); a list's masks take the same. */
+const MASK_OPACITY = 0.6;
 
 interface Props {
     imageSrc: string;
@@ -44,6 +50,10 @@ interface Props {
     /** Reports the loaded image's natural pixel size (fires on every image load).
      *  The modal uses it to size its zoom wrapper to the contained dimensions. */
     onImageLoad?: (width: number, height: number) => void;
+    /** Draw the masks of masks lists and of boxes that name one (the sample view; a cell draws none yet). */
+    drawMasks?: boolean;
+    /** The list positions of a field's masks whose file could not be loaded (drawMasks). */
+    onMaskFailures?: (field: string, failed: number[]) => void;
 }
 
 /**
@@ -69,7 +79,9 @@ export function AnnotationOverlay({
     onSelect,
     selectedAnnotation,
     highlightBox,
-    onImageLoad
+    onImageLoad,
+    drawMasks = false,
+    onMaskFailures,
 }: Props) {
     const [imageSize, setImageSize] = useState({ width: 0, height: 0 });
     const [annotations, setAnnotations] = useState<AnnotationField[]>([]);
@@ -134,6 +146,62 @@ export function AnnotationOverlay({
 
     const hasAnnotations = annotations.length > 0;
 
+    // The masks drawn in one canvas a field (MasksRenderer), under the boxes and taking no pointer: box fields' masks
+    // first, then masks lists, as boxes are drawn before masks.
+    const maskFields = drawMasks && imageSize.width > 0
+        ? [
+            ...annotations.filter(ann => ann.type === 'detections' && Array.isArray(ann.data) && ann.data.some(hasMask)),
+            ...annotations.filter(ann => ann.type === 'masks' && Array.isArray(ann.data)),
+        ].filter(ann => isOverlayActive(ann.fieldName, activeOverlayFields, metadata))
+        : [];
+    const maskColors = (ann: AnnotationField): string[] => {
+        const config = getFieldColorConfig(ann.fieldName);
+        return (ann.data as Detection[]).map(element => {
+            const label = typeof element?.label === 'string' ? element.label : '';
+            if (ann.type === 'detections' && colorByAttribute) {
+                return getColorByAttribute(element, colorByAttribute) || generateColor(label);
+            }
+            return config?.valueColors?.[label] || generateColor(label);
+        });
+    };
+    // Hover over a mask of a list: read on this container (the canvases take no pointer), only where no box or other
+    // overlay took the pointer, and looked up in the field's array of which mask is on top. A box's own mask is hovered
+    // with its box, not apart from it.
+    const imageRef = useRef<HTMLImageElement>(null);
+    const maskLookups = useRef(new Map<string, (clientX: number, clientY: number) => number>());
+    const maskHovered = useRef(false);
+    const registerLookup = (field: string, lookup: ((clientX: number, clientY: number) => number) | null) => {
+        if (lookup) maskLookups.current.set(field, lookup);
+        else maskLookups.current.delete(field);
+    };
+    const listFields = maskFields.filter(ann => ann.type === 'masks');
+    const handleMaskPointer = (e: React.MouseEvent<HTMLDivElement>) => {
+        let label: string | null = null;
+        if (e.target === e.currentTarget || e.target === imageRef.current) {
+            for (const ann of [...listFields].reverse()) {
+                const index = maskLookups.current.get(ann.fieldName)?.(e.clientX, e.clientY) ?? -1;
+                const element = index >= 0 ? (ann.data as Record<string, unknown>[])[index] : undefined;
+                if (!element) continue;
+                const text = typeof element.label === 'string' ? element.label : '';
+                label = typeof element.confidence === 'number' ? `${text} ${formatConfidence(element.confidence)}` : text;
+                break;
+            }
+        }
+        if (label !== null) {
+            const rect = e.currentTarget.getBoundingClientRect();
+            maskHovered.current = true;
+            handleAnnotationHover(label, e.clientX - rect.left, e.clientY - rect.top, e);
+        } else if (maskHovered.current) {
+            maskHovered.current = false;
+            handleAnnotationHover(null, 0, 0, e);
+        }
+    };
+    const handleMaskPointerLeave = () => {
+        if (!maskHovered.current) return;
+        maskHovered.current = false;
+        handleAnnotationHover(null, 0, 0);
+    };
+
     // A media load that fails (missing file, not an image) showed only the browser's broken-image
     // glyph on black. Reset per image, the React "adjust state while
     // rendering" form.
@@ -141,10 +209,15 @@ export function AnnotationOverlay({
     const failed = failedSrc === imageSrc;
 
     return (
-        <div className={`relative ${className}`}>
+        <div
+            className={`relative ${className}`}
+            onMouseMoveCapture={listFields.length > 0 ? handleMaskPointer : undefined}
+            onMouseLeave={listFields.length > 0 ? handleMaskPointerLeave : undefined}
+        >
             {/* Base image */}
             {/* eslint-disable-next-line @next/next/no-img-element -- authenticated media proxy, next/image not applicable */}
             <img
+                ref={imageRef}
                 src={imageSrc}
                 alt="Sample"
                 className="w-full h-full object-contain"
@@ -159,6 +232,24 @@ export function AnnotationOverlay({
                     This sample&apos;s media could not be loaded
                 </div>
             )}
+
+            {/* Masks of masks lists and of boxes, one canvas a field, under the boxes (MasksRenderer) */}
+            {sampleId !== undefined && maskFields.map(ann => (
+                <MasksRenderer
+                    key={ann.fieldName}
+                    sampleId={sampleId}
+                    versionId={versionId}
+                    fieldName={ann.fieldName}
+                    elements={ann.data as unknown[]}
+                    boxes={ann.type === 'detections'}
+                    imageSize={imageSize}
+                    colors={maskColors(ann)}
+                    opacity={overlayConfigs?.[ann.fieldName]?.opacity ?? MASK_OPACITY}
+                    hiddenIndices={hiddenAnnotations[ann.fieldName]}
+                    onFailures={onMaskFailures}
+                    registerLookup={registerLookup}
+                />
+            ))}
 
             {/* SVG overlay for detections (bounding boxes) */}
             {showLabels && hasAnnotations && imageSize.width > 0 && (

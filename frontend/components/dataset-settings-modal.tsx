@@ -147,8 +147,8 @@ function MaskFieldRow({ datasetId, field, readOnly, onSaved }: {
 function MaskOverlayConfig({ datasetId, schema, readOnly, onSaved }: {
     datasetId: number; schema: SchemaField[]; readOnly?: boolean; onSaved: () => void;
 }) {
-    // Class-probability fields take an opacity too (ClassProbabilityRenderer).
-    const masks = schema.filter(f => f.type === 'segmentation' || f.type === 'class_probabilities');
+    // Class-probability fields and masks lists take an opacity too (ClassProbabilityRenderer, MasksRenderer).
+    const masks = schema.filter(f => f.type === 'segmentation' || f.type === 'masks' || f.type === 'class_probabilities');
     if (masks.length === 0) return null;
     return (
         <div className="space-y-3">
@@ -977,7 +977,7 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
     ) || [];
 
     const labelFields = useMemo(() => (schema || [])
-        .filter(field => field.type === 'detections' || field.type === 'polygons')
+        .filter(field => field.type === 'detections' || field.type === 'polygons' || field.type === 'masks')
         .map(field => ({ name: field.name, labels: schema?.find(f => f.name === `${field.name}.label`)?.values || [] })), [schema]);
     const segmentationLabels = segmentationLabelChoices(
         schema?.find(f => f.name === 'segmentation.labels')?.values || [], segmentationConfig);

@@ -9,7 +9,7 @@ import asyncpg
 from .field_registry import RESERVED_METADATA_KEYS
 from .job_queue import _terminate_connection
 from .job_tasks import run_isolated
-from .label_fields import LABEL_CACHES, LEGACY_GEOMETRY_FIELDS, label_context
+from .label_fields import LABEL_CACHES, LEGACY_GEOMETRY_FIELDS, LIST_ONLY_CACHES, label_context
 from .local_fields import LOCAL_TAGS
 
 BLOCK_SIZE = 4096
@@ -141,7 +141,7 @@ async def aggregate_field(pool, dataset_id, name, partial=None, limit=128):
             "OR field_name=ANY($4::text[]) OR EXISTS (SELECT 1 FROM dataset_field_stats discovery "
             "WHERE discovery.dataset_id=$1 AND discovery.field_name=ANY($5::text[]) "
             "AND dataset_fields.field_name=ANY(discovery.unique_values) "
-            "AND (discovery.field_name<>'__classification_fields__' OR dataset_fields.field_type='list'))) "
+            "AND (NOT discovery.field_name=ANY($7::text[]) OR dataset_fields.field_type='list'))) "
             'ORDER BY (field_name=$3) DESC LIMIT 1',
             dataset_id,
             [name, parent_field(name)],
@@ -149,6 +149,7 @@ async def aggregate_field(pool, dataset_id, name, partial=None, limit=128):
             sorted(LEGACY_GEOMETRY_FIELDS),
             list(LABEL_CACHES),
             sorted(RESERVED_METADATA_KEYS),
+            list(LIST_ONLY_CACHES),
         )
         parent = definition['field_name'] if definition else name
         token = definition['token'] if definition else None

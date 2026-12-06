@@ -15,6 +15,7 @@ Conventions (what the frontend's ``detectLabelType`` recognizes):
 - Polylines:     a LIST of ``{"label", "points"|"paths", "closed", ...}``
 - Keypoints:     a LIST of ``{"label"?, "points": [[x,y], ...], "confidence"?}``
 - Segmentation:  a dict ``{"maskPath", "labels"?}``
+- InstanceMasks: a LIST of ``{"maskPath", "label", "id", "pixel_value"?, ...}``
 - Heatmap:       a dict ``{"type": "heatmap", "map_path", "range", "colormap"?}``
 
 Example:
@@ -202,6 +203,8 @@ class Detection(_LabelDict):
         confidence: optional model confidence.
         index: optional integer instance index (for tracking).
         id: optional stable id (auto-generated if omitted).
+        mask_path: optional path of this box's mask, a picture of the whole image (stored as ``maskPath``): the app
+            draws it with its box (docs/SDK.md, "Masks").
         **attributes: any extra per-object attributes (stored under "attributes").
     """
 
@@ -212,6 +215,7 @@ class Detection(_LabelDict):
         confidence: Optional[float] = None,
         index: Optional[int] = None,
         id: Optional[str] = None,
+        mask_path: Optional[str] = None,
         **attributes: Any,
     ):
         if isinstance(bbox, dict):  # accept {x, y, width, height}
@@ -224,6 +228,8 @@ class Detection(_LabelDict):
             d["confidence"] = confidence
         if index is not None:
             d["index"] = index
+        if mask_path is not None:
+            d["maskPath"] = mask_path
         if attributes:
             d["attributes"] = attributes
         super().__init__(d)
@@ -395,6 +401,69 @@ class Segmentation(_LabelDict):
         super().__init__(d)
 
 
+def _whole_number(value: Any) -> bool:
+    """A number whose value is whole (an int, a NumPy integer, 3.0), never a bool."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return False
+    return isinstance(value, numbers.Integral) or float(value).is_integer()
+
+
+class InstanceMask(_LabelDict):
+    """One mask of a list of instance masks (an :class:`InstanceMasks` field), each with its label.
+
+    Args:
+        mask_path: path of the mask's picture (``s3://`` through a storage configuration, under ``FRIDGE_DATA_ROOT``,
+            or ``http(s)://``), stored as the ``maskPath`` key. The picture covers the whole image at any size: it is
+            stretched to the image.
+        label: class label.
+        id: stable id, text or a whole number, different for every mask of the list (auto-generated if omitted): the
+            app asks for the mask's file by it.
+        detection_id: optional ``id`` of a box in a box field of the same sample.
+        confidence: optional model confidence.
+        pixel_value: optional whole number from 1 to 255 when several masks share one 8-bit gray picture (packed):
+            this mask is the pixels of that number. Without it, the whole picture is the mask: every pixel that is not
+            transparent and not black.
+        **attributes: any extra attributes (stored under "attributes").
+
+    Raises:
+        ValueError: for an ``id`` that is neither text nor a whole number, or a ``pixel_value`` that is no whole
+            number from 1 to 255 (a ``bool`` is neither; ``3.0`` is 3): masks the app would mark as ones it cannot
+            draw.
+    """
+
+    def __init__(
+        self,
+        mask_path: str,
+        label: str,
+        id: Optional[Any] = None,
+        detection_id: Optional[Any] = None,
+        confidence: Optional[float] = None,
+        pixel_value: Optional[int] = None,
+        **attributes: Any,
+    ):
+        if id is not None and not isinstance(id, str) and not _whole_number(id):
+            raise ValueError(f"id must be text or a whole number, not {id!r}: the app finds a mask's file by its id")
+        if pixel_value is not None and not (_whole_number(pixel_value) and 1 <= pixel_value <= 255):
+            raise ValueError(
+                f"pixel_value must be a whole number from 1 to 255, not {pixel_value!r}: the number of this mask's "
+                "pixels in a picture it shares with other masks",
+            )
+        d: Dict[str, Any] = {"maskPath": mask_path, "label": label, "id": _new_id() if id is None else id}
+        for key, value in dict(detection_id=detection_id, confidence=confidence, pixel_value=pixel_value).items():
+            if value is not None:
+                d[key] = value
+        if attributes:
+            d["attributes"] = attributes
+        super().__init__(d)
+
+
+class InstanceMasks(_LabelList):
+    """A list of :class:`InstanceMask` for one sample field: the app lists, colours and draws each by its label."""
+
+    def __init__(self, masks: Optional[Sequence[dict]] = None):
+        super().__init__(masks or [])
+
+
 class Heatmap(_LabelDict):
     """A heatmap overlay (single-channel PNG colormapped over the image).
 
@@ -472,6 +541,8 @@ __all__ = [
     "Keypoint",
     "Keypoints",
     "Segmentation",
+    "InstanceMask",
+    "InstanceMasks",
     "Heatmap",
     "ClassProbabilities",
     "argmax_rule",

@@ -2265,8 +2265,15 @@ async def _get_dataset_field_stats_impl(
     keypoint_fields = by_type['keypoints']
     heatmap_fields = by_type['heatmap']
     probability_fields = by_type['class_probabilities']
-    mask_overlay_fields = by_type['segmentation']
-    classification_fields = [name for name in by_type['classification'] if name not in cuboid_fields]
+    # The mask cache holds single masks and masks lists, told apart by the registered type (LIST_ONLY_CACHES). A field
+    # in the mask cache is no classification, whatever its type: a list stored before masks lists were read is still
+    # in the classification cache, which only grows on writes, until a full statistics refresh.
+    registered_lists = {stat['field_name'] for stat in stats if stat['field_type'] == 'list'}
+    masks_fields = [name for name in by_type['segmentation'] if name in registered_lists]
+    mask_overlay_fields = [name for name in by_type['segmentation'] if name not in registered_lists]
+    classification_fields = [
+        name for name in by_type['classification'] if name not in cuboid_fields and name not in by_type['segmentation']
+    ]
     classification_lists = {
         stat['field_name']
         for stat in stats
@@ -2279,6 +2286,7 @@ async def _get_dataset_field_stats_impl(
         | set(polyline_fields)
         | set(keypoint_fields)
         | classification_lists
+        | set(masks_fields)
         if f'{name}.label' not in registered_names
     )
     cached_labels = await asyncio.gather(
@@ -2291,6 +2299,7 @@ async def _get_dataset_field_stats_impl(
     heatmap_fields = [name for name in heatmap_fields if name in registered_names]
     probability_fields = [name for name in probability_fields if name in registered_names]
     mask_overlay_fields = [name for name in mask_overlay_fields if name in registered_names]
+    masks_fields = [name for name in masks_fields if name in registered_names]
     cuboid_fields = [name for name in cuboid_fields if name in registered_names]
     keypoint_fields = [name for name in keypoint_fields if name in registered_names]
     detection_fields = [name for name in detection_fields if name in registered_names]
@@ -2418,6 +2427,17 @@ async def _get_dataset_field_stats_impl(
             },
         )
 
+    # Masks lists: a list of {maskPath, label, id, ...}, one Overlays entry each, with the opacity a single mask's
+    # field has (its overlay config). Its labels are `<field>.label`, above.
+    for masks_field in masks_fields:
+        schema.append(
+            {
+                "name": masks_field,
+                "type": "masks",
+                "config": _overlay_cfgs.get(masks_field),
+            },
+        )
+
     # Classification overlay fields — named metadata keys holding {"label": ...}
     # objects (single Classification or a Classifications list). Emitted as
     # type="classification" so the sidebar Overlays section renders a toggle row;
@@ -2455,7 +2475,7 @@ async def _get_dataset_field_stats_impl(
     field_schemas: Dict[str, Dict[str, Any]] = {}  # field_name -> field_schema
 
     heatmap_field_set = set(heatmap_fields)
-    mask_overlay_field_set = set(mask_overlay_fields)
+    mask_overlay_field_set = set(mask_overlay_fields) | set(masks_fields)
     keypoint_field_set = set(keypoint_fields)
     classification_field_set = set(classification_fields)
 
@@ -2700,7 +2720,7 @@ async def _get_dataset_field_stats_impl(
         if stat['field_name'] in heatmap_field_set or stat['field_name'] in probability_fields:
             continue  # Already emitted above as an overlay; would otherwise appear as "string"
         if stat['field_name'] in mask_overlay_field_set:
-            continue  # Already emitted above as a segmentation overlay; would otherwise appear as "dict"
+            continue  # Already emitted above as a segmentation or masks overlay; would otherwise appear as "dict"
         if stat['field_name'] in classification_field_set and not stat['is_promoted']:
             continue  # Emitted above as a classification overlay (promoted → kept as a normal field)
         if stat['field_name'] in dataset_media_fields:
@@ -4071,6 +4091,11 @@ async def get_dataset_schema(
         for stat in cached_stats:
             if stat['field_name'] == cache:
                 vector_types.update({name: DISCOVERY_TYPES[cache] for name in stat['unique_values'] or []})
+    # A masks list: a member of the mask cache registered `list`, as the sidebar's fields give it.
+    registered_lists = {stat['field_name'] for stat in cached_stats if stat['field_type'] == 'list'}
+    for stat in cached_stats:
+        if stat['field_name'] == '__mask_overlay_fields__':
+            vector_types.update({name: 'masks' for name in stat['unique_values'] or [] if name in registered_lists})
 
     # Track which field names are already in schema to avoid duplicates
     schema_names = {f['name'] for f in schema}
