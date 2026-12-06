@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { AUTH_STATE } from './helpers';
 import { adminLogin, apiFetch, deleteDatasetAndWait } from './api';
+import { tileBbox, viewBbox, type Bbox } from '../lib/map-bounds';
 
 // A click on a cluster bubble always breaks it apart (docs/MAP_REQUIREMENTS.md #14). It used to
 // zoom in 2.5 levels at the bubble, which left a tight group in one cell: the same bubble again.
@@ -10,12 +11,46 @@ import { adminLogin, apiFetch, deleteDatasetAndWait } from './api';
 test.use({ storageState: AUTH_STATE });
 
 type MapItem = { id?: number | null; count?: number; lon: number; lat: number };
-type MapResponse = { zoom: number; items: MapItem[] };
+type MapResponse = { zoom: number; bbox: Bbox; items: MapItem[] };
 
 const bubbles = (response: MapResponse) => response.items.filter(item => item.id == null);
 const TOTAL = 150;  // at least _MAP_CLUSTER_MIN_POINTS (100), so they make one bubble
 const whole = (response: MapResponse) =>
     response.items.length === 1 && bubbles(response).length === 1 && bubbles(response)[0].count === TOTAL;
+
+// The map as mapbox-gl has it now: whether its camera is moving, its zoom and bounds, and the count of each bubble
+// it has drawn. The map object is react-map-gl's ref, found from the map's element through React's fiber (the
+// expandos helpers.ts waits on); the page has no other way to it.
+const mapNow = (page: Page) =>
+    page.locator('.mapboxgl-map').evaluate(element => {
+        const key = Object.keys(element).find(name => name.startsWith('__reactFiber$'));
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- React's fiber has no public type.
+        for (let fiber = key ? (element as any)[key] : null; fiber; fiber = fiber.return) {
+            const map = fiber.ref?.current?.getMap?.();
+            if (!map) continue;
+            const bounds = map.getBounds();
+            return {
+                moving: map.isMoving() as boolean,
+                zoom: map.getZoom() as number,
+                bounds: [bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()] as Bbox,
+                drawn: (map.queryRenderedFeatures({ layers: ['clusters'] }) as { properties: { cluster_count: number } }[])
+                    .map(feature => feature.properties.cluster_count),
+            };
+        }
+        throw new Error('The map object was not found from its element');
+    });
+
+// The answer for the request the page makes where the map stands (map-panel.tsx: the zoom rounded, the view snapped
+// to tiles), once the camera has stopped and no request is on its way: what the map shows at rest. Not the latest
+// answer after a wait: the page also asks while the camera flies, and those answers come in any order.
+async function answerAtRest(page: Page, responses: MapResponse[], unanswered: Set<unknown>) {
+    const now = await mapNow(page);
+    if (now.moving || unanswered.size) return null;
+    const zoom = Math.round(now.zoom);
+    const key = (bbox: Bbox) => bbox.map(value => value.toFixed(3)).join(',');  // as the page's query key has it
+    const asked = key(tileBbox(viewBbox(now.bounds), zoom));
+    return responses.findLast(response => response.zoom === zoom && key(response.bbox) === asked) ?? null;
+}
 
 async function clickTheWholeBubble(page: Page, name: string, step: [number, number]) {
     const cookie = await adminLogin();
@@ -26,11 +61,21 @@ async function clickTheWholeBubble(page: Page, name: string, step: [number, numb
     }));
     await apiFetch(cookie, `/datasets/${ds.id}/samples`, { method: 'POST', body: JSON.stringify({ samples }) });
     const responses: MapResponse[] = [];
+    // A request counts as unanswered from the moment it is sent until its answer is read and listed.
+    const unanswered = new Set<unknown>();
+    page.on('request', request => {
+        if (request.url().includes('/map_points')) unanswered.add(request);
+    });
+    page.on('requestfailed', request => unanswered.delete(request));
     page.on('response', async response => {
         if (!response.url().includes('/map_points')) return;
-        const zoom = JSON.parse(response.request().postData() || '{}').zoom;
-        const body = await response.json().catch(() => null);
-        if (body?.items && typeof zoom === 'number') responses.push({ zoom, items: body.items });
+        try {
+            const { zoom, bbox } = JSON.parse(response.request().postData() || '{}') as { zoom?: number; bbox?: Bbox };
+            const body = await response.json().catch(() => null);
+            if (body?.items && typeof zoom === 'number' && bbox) responses.push({ zoom, bbox, items: body.items });
+        } finally {
+            unanswered.delete(response.request());
+        }
     });
     try {
         await page.goto(`/datasets/${ds.id}`);
@@ -42,7 +87,8 @@ async function clickTheWholeBubble(page: Page, name: string, step: [number, numb
         await expect.poll(() => responses.some(whole), { timeout: 20_000 }).toBe(true);
         const before = responses.find(whole)!;
         expect(before.zoom).toBe(1);
-        await page.waitForTimeout(1_000);
+        // The click lands on the bubble only once the map has drawn it (a feature can be listed once a tile).
+        await expect.poll(async () => (await mapNow(page)).drawn, { timeout: 20_000 }).toContain(TOTAL);
 
         // Where mapbox-gl draws the bubble on the world view: 512 px tiles, Web Mercator.
         const box = (await map.locator('canvas.mapboxgl-canvas').boundingBox())!;
@@ -53,9 +99,13 @@ async function clickTheWholeBubble(page: Page, name: string, step: [number, numb
             box.x + box.width / 2 + (lon / 360) * world,
             box.y + box.height / 2 - (mercator / (2 * Math.PI)) * world,
         );
-        await expect.poll(() => responses.at(-1)!.zoom, { timeout: 20_000 }).toBeGreaterThan(before.zoom);
-        await page.waitForTimeout(1_000);
-        return responses.at(-1)!;
+        let after!: MapResponse;
+        await expect(async () => {
+            const answer = await answerAtRest(page, responses, unanswered);
+            expect(answer?.zoom ?? 0).toBeGreaterThan(before.zoom);
+            after = answer!;
+        }).toPass({ timeout: 20_000 });
+        return after;
     } finally {
         await deleteDatasetAndWait(cookie, ds.id);
     }
