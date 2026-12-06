@@ -161,6 +161,25 @@ can reach one:
 While a primary's machine is asleep or offline, its followers keep their mirrors, read-only as always, and catch
 up from the change log when it's back. Images the primary serves (**Serve images**) don't load meanwhile.
 
+A primary behind the shipped proxy (`nginx.conf`) serves a follower's images under the limits of its own media
+route (`ops/nginx/media.conf`). A follower's requests for images (`/api/follower/datasets/{id}/samples/{sid}/media`)
+get 200 a second and up to 3,000 beyond that, the first 400 of those at once and the rest waiting their turn rather
+than refused, with 512 connections at once. Every other request a follower makes keeps the general API limit. The
+proxy counts by client, and the client is the follower's address: all the viewers of one follower's mirrors share
+one budget there, and so does any other client at that address (a browser on the same network, say), unless the
+address is on the primary's allow list (`FRIDGE_DEMO_IP_ALLOWLIST`), where a signed-in browser counts apart, by its
+session. A primary behind a proxy of its own should give that path its media limits too: under a general limit, a
+grid of many thumbnails on a mirror can be refused there.
+
+A follower sends at most 100 image requests at once to a primary from each backend worker (the Docker image runs 4),
+so one follower never has more than workers × 100 waiting at the primary, far under the 3,000. With up to 5 workers
+it also stays under the 512 connections; with more than 5, some of its requests can be refused there.
+
+When the primary refuses an image (429 or 503), the follower answers with the same status, `Cache-Control: no-store`
+and a `Retry-After`: the primary's, when it is a whole number of seconds from 1 to 300, and otherwise 10 seconds. It
+keeps nothing of the refusal, so the next view asks the primary again. The SDK waits that long and asks again by
+itself after a 429, but not after a 503.
+
 ### What a mirror holds
 
 - **The primary's, read-only here:** its samples (metadata, tags, array fields, location), the field registry, the

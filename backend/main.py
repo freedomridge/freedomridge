@@ -882,6 +882,15 @@ async def _primary_client(source):
     return client
 
 
+def _primary_retry_after(value: str | None) -> int:
+    """The wait a primary's refusal names, passed on when it is a whole number of seconds from 1 to 300 in ASCII
+    digits; anything else (a date, 0, a larger number, text, another script's digits, none) is 10, as nginx's own
+    refusal says. The SDK reads the header as a number of seconds and waits it out (python/fridge/core/client.py)."""
+    match = re.fullmatch(r"0*([0-9]{1,3})", value or "")
+    seconds = int(match.group(1)) if match else 0
+    return seconds if 1 <= seconds <= 300 else 10
+
+
 async def _media_from_primary(source, path: str, params: dict) -> Response:
     """The primary's answer for this sample and request, cached here under the media cache. The key holds the
     sample's path, so a new file there is fetched again."""
@@ -906,6 +915,15 @@ async def _media_from_primary(source, path: str, params: dict) -> Response:
         log.error("Primary %s unreachable for sample %s: %s", source["url"], source["origin_id"], error)
         raise HTTPException(status_code=502, detail=f"The primary didn't answer for this image: {error}")
     if answer.status_code != 200:
+        if answer.status_code in (429, 503):
+            # The primary is busy (its proxy's limits, docs/FOLLOWERS.md): a refusal is passed on as one, and nothing
+            # of it is kept, so the next ask goes to the primary again.
+            wait = _primary_retry_after(answer.headers.get("retry-after"))
+            raise HTTPException(
+                status_code=answer.status_code,
+                detail=f"The primary is busy: ask again in {wait} s",
+                headers={"Retry-After": str(wait), "Cache-Control": "no-store"},
+            )
         try:
             detail = answer.json().get("detail")
         except ValueError:
