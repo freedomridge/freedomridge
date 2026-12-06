@@ -33,7 +33,8 @@
 # - Every database is a new container on a loopback port, kept in memory. DATABASE_URL, FRIDGE_DATA_ROOT
 #   and the e2e URLs point at this run's database, clone and servers, and the run refuses ports that are
 #   already in use, so nothing reaches a database or server holding real data.
-# - The jobs run one after another, and the Python jobs share uv environments synced from uv.lock.
+# - The jobs run one after another, except that frontend, the build and quality run beside the backend suite's
+#   shards (they need no database). The Python jobs share uv environments synced from uv.lock.
 # - e2e serves a production build with `next start` instead of Playwright starting `next dev`, keeping idle
 #   connections for 10 minutes (Node closes them after 6 s). A Playwright request context lives for one test and
 #   reuses a kept-alive connection with no time limit of its own; a request sent just as the server closed it
@@ -132,7 +133,7 @@ export FRIDGE_DB_CONTAINER=$DB FRIDGE_DB_USER=freedomridge FRIDGE_DATA_ROOT=$W/d
 export DATABASE_URL=postgres://freedomridge:password@127.0.0.1:$DBPORT/freedomridge
 IMAGE=freedomridge-ci-db:$(sha256sum Dockerfile.db | cut -c1-12)
 
-BACKEND= FRONTEND=
+BACKEND= FRONTEND= SIDE=
 stop_group() { # stop_group <process group leader>
   [ -n "$1" ] || return 0
   kill -TERM -- "-$1" 2> /dev/null
@@ -140,6 +141,10 @@ stop_group() { # stop_group <process group leader>
   kill -KILL -- "-$1" 2> /dev/null
 }
 cleanup() {
+  # A stop often comes twice: `timeout` signals the script and then its whole process group. The second must not
+  # end this function, or the commands it waits for, before the containers are removed.
+  trap '' INT TERM HUP
+  stop_group "$SIDE"
   stop_group "$BACKEND"
   stop_group "$FRONTEND"
   # shellcheck disable=SC2086  # the names are split on purpose
@@ -225,6 +230,61 @@ if want example-tests; then
       "$CPU/python" -m pytest -p no:cacheprovider examples backend/tests/test_encoders.py backend/tests/test_patch_vectors.py -q) \
     > "$L/example-tests.log" 2>&1
   result example-tests $? "$(tail -1 "$L/example-tests.log")"
+fi
+
+# The steps that need no database and change no file another job reads: frontend, the build that e2e serves, and
+# quality. With the whole backend suite in the run they go beside its shards; otherwise in their place after
+# db-recovery, as in ci.yml's list.
+side_jobs() {
+  if want frontend; then
+    npm_ci
+    (cd frontend && npm audit --omit=dev --audit-level=high) > "$L/npm-audit.log" 2>&1
+    result "frontend npm audit" $?
+    (cd frontend && npx tsc --noEmit) > "$L/tsc.log" 2>&1
+    result "frontend tsc" $?
+    (cd frontend && node --test tests/*.test.cjs) > "$L/frontend-unit.log" 2>&1
+    result "frontend unit tests" $?
+    (cd launcher && node --test test/ && mkdir -p "$L/launcher-pack" && npm pack --pack-destination "$L/launcher-pack" \
+      && { out=$(npm publish --dry-run "$L"/launcher-pack/freedomridge-*.tgz 2>&1) \
+           || { echo "$out"; echo "$out" | grep -q 'cannot publish over the previously published versions'; }; }) \
+      > "$L/launcher.log" 2>&1
+    result "launcher tests and package" $?
+  fi
+  if want frontend || want e2e; then
+    npm_ci
+    # The e2e job serves this build, so it proxies the API to this run's backend.
+    (cd frontend && FRIDGE_BACKEND_URL=http://127.0.0.1:$APIPORT npm run build) > "$L/build.log" 2>&1
+    result "frontend build" $?
+  fi
+
+  if want quality; then
+    "$CPU/mypy" backend/ python/ examples/ > "$L/mypy.log" 2>&1
+    result "quality mypy" $? "$(tail -1 "$L/mypy.log")"
+    uv export --frozen --extra cpu --all-groups --no-emit-workspace --no-hashes --format requirements-txt |
+      sed 's/+cpu / /' > "$L/requirements-audit.txt"
+    # shellcheck disable=SC2046 # one word per argument
+    "$CPU/pip-audit" --strict --no-deps --disable-pip -r "$L/requirements-audit.txt" \
+      $(grep -o -- '--ignore-vuln [A-Za-z0-9-]*' .github/workflows/ci.yml) > "$L/pip-audit.log" 2>&1
+    result "quality pip-audit" $? "$(tail -1 "$L/pip-audit.log")"
+    npm_ci
+    (cd frontend && npm run lint) > "$L/eslint.log" 2>&1
+    result "quality eslint" $?
+  fi
+}
+if want backend-tests && [ -z "${BACKEND_TESTS:-}" ] && { want frontend || want quality || want e2e; }; then
+  # Each step writes its line to the summary as it ends; how many failed comes back as the exit status.
+  # Started as a process group of its own (set -m), so a run that is cut short stops the step the lane is in too
+  # (cleanup): killing the subshell alone leaves npm, the build or mypy running, holding the run's locks.
+  # With set -m a background command keeps the terminal as its input, and a step that read it would be stopped
+  # there: the lane reads nothing.
+  set -m
+  (
+    failed=0
+    side_jobs
+    exit "$failed"
+  ) < /dev/null &
+  SIDE=$!
+  set +m
 fi
 
 if want backend-tests && [ -n "${BACKEND_TESTS:-}" ]; then
@@ -334,39 +394,12 @@ if want db-recovery; then
   rm -f backend/db/migrations/9001_ci_canary.sql backend/db/migrations/9002_ci_collision.sql
 fi
 
-if want frontend; then
-  npm_ci
-  (cd frontend && npm audit --omit=dev --audit-level=high) > "$L/npm-audit.log" 2>&1
-  result "frontend npm audit" $?
-  (cd frontend && npx tsc --noEmit) > "$L/tsc.log" 2>&1
-  result "frontend tsc" $?
-  (cd frontend && node --test tests/*.test.cjs) > "$L/frontend-unit.log" 2>&1
-  result "frontend unit tests" $?
-  (cd launcher && node --test test/ && mkdir -p "$L/launcher-pack" && npm pack --pack-destination "$L/launcher-pack" \
-    && { out=$(npm publish --dry-run "$L"/launcher-pack/freedomridge-*.tgz 2>&1) \
-         || { echo "$out"; echo "$out" | grep -q 'cannot publish over the previously published versions'; }; }) \
-    > "$L/launcher.log" 2>&1
-  result "launcher tests and package" $?
-fi
-if want frontend || want e2e; then
-  npm_ci
-  # The e2e job serves this build, so it proxies the API to this run's backend.
-  (cd frontend && FRIDGE_BACKEND_URL=http://127.0.0.1:$APIPORT npm run build) > "$L/build.log" 2>&1
-  result "frontend build" $?
-fi
-
-if want quality; then
-  "$CPU/mypy" backend/ python/ examples/ > "$L/mypy.log" 2>&1
-  result "quality mypy" $? "$(tail -1 "$L/mypy.log")"
-  uv export --frozen --extra cpu --all-groups --no-emit-workspace --no-hashes --format requirements-txt |
-    sed 's/+cpu / /' > "$L/requirements-audit.txt"
-  # shellcheck disable=SC2046 # one word per argument
-  "$CPU/pip-audit" --strict --no-deps --disable-pip -r "$L/requirements-audit.txt" \
-    $(grep -o -- '--ignore-vuln [A-Za-z0-9-]*' .github/workflows/ci.yml) > "$L/pip-audit.log" 2>&1
-  result "quality pip-audit" $? "$(tail -1 "$L/pip-audit.log")"
-  npm_ci
-  (cd frontend && npm run lint) > "$L/eslint.log" 2>&1
-  result "quality eslint" $?
+if [ -n "$SIDE" ]; then
+  wait "$SIDE"
+  failed=$((failed + $?))
+  SIDE=
+else
+  side_jobs
 fi
 
 if want e2e; then
