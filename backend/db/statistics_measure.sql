@@ -82,8 +82,10 @@ WITH definitions AS MATERIALIZED (
     FROM entries CROSS JOIN LATERAL jsonb_array_elements_text(
         CASE WHEN field_type='enum' OR right(field_type, 6)='_index'
              THEN CASE WHEN jsonb_typeof(value)='array' THEN value ELSE '[]'::jsonb END
-             WHEN field_type IN ('string', 'number', 'boolean')
+             WHEN field_type IN ('string', 'boolean')
                   AND jsonb_typeof(value) IN ('string', 'number', 'boolean') THEN jsonb_build_array(value)
+             -- A number field lists numbers only: a text stored there, even one that reads as a number, isn't listed.
+             WHEN field_type='number' AND jsonb_typeof(value)='number' THEN jsonb_build_array(value)
              ELSE '[]'::jsonb END) expanded(item)
     WHERE item IS NOT NULL
 ), ranked AS (

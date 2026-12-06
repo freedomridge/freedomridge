@@ -253,9 +253,15 @@ def test_the_histogram_operation_gives_the_routes_buckets_over_the_values_bounds
         extra = [
             {'filepath': 'level-1.jpg', 'metadata': {'level': 3}},
             {'filepath': 'level-2.jpg', 'metadata': {'level': 3}},
-            {'filepath': 'as-text.jpg', 'metadata': {'brightness': '500'}},
+            {'filepath': 'as-text.jpg', 'metadata': {}},
         ]
         await datasets.add_samples(TRIALS, {'samples': extra}, user=USER)
+        # The text put in by SQL, as an older release's write left it: a write now stores it as the number 500.
+        await w.database.execute(
+            "UPDATE samples SET metadata = metadata || '{\"brightness\": \"500\"}' "
+            "WHERE dataset_id = $1 AND filepath = 'as-text.jpg'",
+            TRIALS,
+        )
         await run_refresh(w.database, TRIALS)
 
         async def both(field: str, bins: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[Any]]:
@@ -330,12 +336,19 @@ def test_text_too_large_to_be_a_number_is_text(world):
         await _plant(w, private=False)
         hex_id = '0347677e05719710'
         extra = [
-            {'filepath': 'hex-1.jpg', 'metadata': {'code': hex_id, 'brightness': hex_id}},
+            {'filepath': 'hex-1.jpg', 'metadata': {'code': hex_id}},
             {'filepath': 'hex-2.jpg', 'metadata': {'code': hex_id}},
             {'filepath': 'hex-3.jpg', 'metadata': {'code': '12'}},
             {'filepath': 'hex-4.jpg', 'metadata': {'code': 'abc'}},
         ]
         await datasets.add_samples(TRIALS, {'samples': extra}, user=USER)
+        # The text in the number field put in by SQL, as an older release's write left it: a write refuses it now.
+        await w.database.execute(
+            "UPDATE samples SET metadata = metadata || jsonb_build_object('brightness', $2::text) "
+            "WHERE dataset_id = $1 AND filepath = 'hex-1.jpg'",
+            TRIALS,
+            hex_id,
+        )
         specs = [
             {'field': 'code', 'op': 'count_values'},
             {'field': 'code', 'op': 'bounds'},

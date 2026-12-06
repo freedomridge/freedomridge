@@ -185,7 +185,7 @@ dataset.created_at     # Creation timestamp (ISO-8601 string)
 
 #### Dataset Methods
 
-##### `add_samples(samples: list[Sample], on_duplicate="error", *, replace_tags=False) -> dict`
+##### `add_samples(samples: list[Sample], on_duplicate="error", *, replace_tags=False, field_types=None) -> dict`
 
 Add samples to the dataset. Always takes a **list** (there is no `add_sample`
 singular — wrap a single sample in a list). Returns a dict including the created
@@ -196,6 +196,13 @@ leaves out is kept ([list fields](#list-fields-in-a-column-of-their-own)), and `
 **merged** (union) — re-ingesting a sample never erases tags added in the app. Use a sample `save()` or bulk-set to
 deliberately clear tags, or pass `replace_tags=True` with `on_duplicate="update"` to make
 an existing sample's tags exactly the ones sent, removing any others (tags added in the app too).
+Each value must fit its field's type, or convert to it without loss; a request holding one that doesn't writes
+nothing and raises `fridge.FieldTypeError` ([A value must fit its field's type](#a-value-must-fit-its-fields-type)).
+`field_types` names the type of fields, `{"plot_id": "number", "notes": "string"}`, one of `number`, `string`,
+`boolean`, `datetime`, `list` and `object`: a field the dataset has no type for yet takes the one named, whatever the
+batch holds (all null too), and its values are judged by it. So an importer whose first batch happens to hold only
+texts in a CSV column still makes it a number field, and naming `number` stores the column's `"4"` as 4. A field that
+has a type keeps it, a name that is no metadata field is passed over, and the same map can go with every batch.
 
 ```python
 from fridge import Sample
@@ -846,6 +853,71 @@ A filter value is sent the same way (`dataset.filter(captured_at__gte=datetime(2
 build), so it matches the data the same machine wrote; so is a `datetime` anywhere else in a request, such as
 `lookup_samples` values. The server compares a datetime field's values as moments, whatever offset each was
 written with, and sorts the samples without one last ([Dataset management](DATASET_MANAGEMENT.md#dates-and-times)).
+
+#### A value must fit its field's type
+
+A field (a top-level metadata key) takes its type from the first write that carries it: the kind its values share,
+or `string` when they are of more than one kind. Every later write keeps that type. A value that fits it is stored
+as sent; a value of another kind is converted where nothing is lost, and refused where something would be:
+
+| field's type | fits | converted (and stored, counted and listed as) | refused, for example |
+|---|---|---|---|
+| `number` | a number (not true or false) | a text written as a plain decimal number: `"4"`, `"-3.5"`, `"4.0"`, `"4.50"`, `"-0"` become the number that same text sent as a JSON number is stored as (`4`, `-3.5`, `4.0`, `4.5`, `0`) | `"07"`, `" 4"`, `"+4"`, `"4."`, `".5"`, `"1e3"`, `"NaN"`, `""`, `true` |
+| `boolean` | true, false | exactly the texts `"true"` and `"false"` | `"True"`, `"yes"`, `1` |
+| `string` | any single value: a text, a number, true or false, each as sent | | a list, an object |
+| `datetime` | a text in the [datetime form](#dates-and-times) | | `""`, `"soon"`, a number |
+| `list` | a list | | anything else: no list is made from one value |
+| `object` | an object | | anything else |
+
+`null` is no value: it fits every type and unsets as before. Values inside a list or an object are not judged. A
+field with no type yet never converts, and a first write that mixes a list or an object with other kinds is refused
+(one that mixes single values makes a `string` field, each value as sent).
+
+A refused write writes **nothing** of its request: no sample, no field, no tag, no vector. The SDK raises
+`fridge.FieldTypeError`, a `requests.HTTPError` whose `fields` lists each field at fault, in name order: its
+`field` (a mirror's own with its `@local.` prefix), `type`, `count` (how many of the request's values don't fit), one
+`sample` (`{"filepath"}` when adding, `{"id"}` otherwise) and the `value` that sample sent (a longer one cut to the
+first 200 characters of its JSON text, as a text, with `value_shortened`). A value set on samples a filter finds has
+no `count` or `sample`; a first write's mix is `{"field", "type": None, "kinds"}`. Retrying won't pass: change the
+field's type, or clear the field, or fix the data.
+
+```python
+try:
+    dataset.add_samples(batch)
+except fridge.FieldTypeError as error:
+    for field in error.fields:
+        print(field["field"], field["type"], field.get("count"), field.get("sample"), field.get("value"))
+```
+
+- `add_samples` sends one request per call: an importer that sends batches has written the batches before the
+  refused one. A sample not written, being a duplicate (`"skip"`, `"error"`), is not judged.
+- A value sent back as the sample stores it is not judged (`save()` sends the whole metadata, `"update"` sends the
+  whole sample), so a sample holding a value from before this rule can still be saved with another field changed.
+- `set_values`, `set_values_per_sample` and `set_values_per_sample_multi` are judged when asked for, before any
+  sample is written; a value set on many samples counts once a sample named. Their request gives a new field its
+  type, in the schema at once, and a write before the job's first unit is judged by it; one that no sample holds
+  when the job ends, or when it is discarded, is forgotten again. Each unit judges what it writes by the field's type
+  then: a field cleared, or forgotten, and given another type by another write meanwhile fails the job with the 422's
+  answer in its error (that unit wrote nothing, those before it stay), and such a job can only be discarded. A
+  rename's or a clone's job fails the same way when its target has lost the type it took.
+- `add_samples_from` adds through `add_samples` and names, with each batch, the source's types of that batch's
+  fields: a view's are its dataset's, a version's its own. They are read once, at the start: a source field whose
+  type is changed while the copy runs is copied by the type read. So copied into a dataset that has none of its
+  fields, a source whose values fit their types is never refused, in whatever order and batches it is written, and
+  the copy's fields have the source's types. Into a dataset that has a field of another type, that type judges, and a
+  value that doesn't fit refuses its batch (the batches before it are written). A source that still holds a value
+  its own field doesn't take (one from before this rule, or a mirror of an older primary) is refused the same way,
+  naming the field: fix it in the source. `python -m fridge.sync_between_instances` names the source's types the
+  same way.
+- Two writes that first give one field a type at once: one wins, and the other gets a 409 that the SDK retries; the
+  retry is judged by the type the field took.
+- A rename or a clone with `overwrite` onto a field that has values is refused (422, `overwrite_does_not_fit`, with
+  the count and one sample) when a value the target keeps does not fit the type it takes from the source; nothing
+  is converted there: clear the target first, or don't overwrite. A field's type can't be changed by hand
+  (`set_field_type`) while a bulk job on the dataset is unfinished, a stopped one too (until it is discarded).
+- The quality scores (`compute_uniqueness`, `compute_representativeness`, and normalizing them) are numbers: a
+  `metadata_field` that exists and is not a number field, a text field too, is refused at the first chunk, with the
+  field and its type only.
 
 #### Location
 
@@ -2541,7 +2613,8 @@ class Dataset:
     access_level: str | None  # your level here: "view", "tag", "edit" or "manage" (asks the server)
 
     # Sample operations
-    def add_samples(samples: list[Sample], on_duplicate="error", *, replace_tags=False) -> dict  # {"ids": [...]}
+    def add_samples(samples: list[Sample], on_duplicate="error", *, replace_tags=False,
+                    field_types=None) -> dict  # {"ids": [...]}
     def count() -> int                               # also len(dataset)
     def iter_samples(selected_fields=None, progress=False, batch_size=1000, filters=None) -> Iterator[Sample]
     def delete_sample(sample_id: int) -> dict     # an image's objects with it: {"objects_deleted": n, ...}

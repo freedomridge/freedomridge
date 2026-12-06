@@ -46,8 +46,14 @@ async def every_kind(database) -> dict:
     }
     found = {'image': image, 'linked': linked}
     for name, metadata in named.items():
-        await add(1, [('object', metadata)], f's3://u/{name}')
+        # The text among the number field's ids is put in by SQL below, as an older release's write left it: a write
+        # refuses it now.
+        await add(1, [('object', {} if name == 'text' else metadata)], f's3://u/{name}')
         (found[name],) = await ids(database, 1, f's3://u/{name}')
+    await database.execute(
+        """UPDATE samples SET metadata = metadata || '{"parent_id": "abc"}' WHERE id = $1""",
+        found['text'],
+    )
     async with database.pool.acquire() as connection, connection.transaction():
         await connection.execute('ALTER TABLE samples DISABLE TRIGGER USER')
         found['linkable'] = await connection.fetchval(

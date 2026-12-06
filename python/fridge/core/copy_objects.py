@@ -27,6 +27,34 @@ _MAX_ID = 2**31 - 1
 _LISTED = ['id', 'filepath', 'media_type']
 
 Listing = List[Tuple[Any, str, str]]  # (id, filepath, media_type) of each sample of a listed source
+# The types a request that adds samples may name for its fields (field_types). Any other a source shows (unknown, or a
+# newer server's that this SDK doesn't know) is passed over, and that field takes its type from its first write.
+FIELD_TYPES = frozenset({'number', 'string', 'boolean', 'datetime', 'list', 'object'})
+
+
+def source_field_types(view) -> Dict[str, str]:
+    """The source's field types, read once at the start of a copy, which each batch names (field_types), so the
+    copy's fields have them in whatever order and batches it is written. A view's, of any sort (a filter, a
+    similarity result), are its dataset's; a version's are its own, which for a version saved before field records
+    were kept are the ones the server infers from its values (asked for here only: a server older than that names
+    none, and those fields then take their types from their first write, as before). A field whose type changes
+    while the copy runs is copied by the type read."""
+    dataset = view._dataset
+    if isinstance(view, VersionView):
+        version = dataset.client.get_version(dataset.id, view.version_id, inferred_types=True)
+        snapshot = version.get('dataset_snapshot') or {}
+        fields = [(f.get('field_name'), f.get('field_type'), f.get('origin')) for f in snapshot.get('fields') or []]
+    else:
+        fields = [
+            (f.get('name'), f.get('declared_type'), f.get('origin')) for f in dataset.client.get_schema(dataset.id)
+        ]
+    return {name: kind for name, kind, origin in fields if origin in (None, 'metadata') and kind in FIELD_TYPES}
+
+
+def batch_field_types(types: Dict[str, str], rows: List[Dict[str, Any]]) -> Dict[str, str]:
+    """Of the source's field types, those of the fields these rows (sample dicts) carry."""
+    names = {name for row in rows for name in row.get('metadata') or {}}
+    return {name: kind for name, kind in types.items() if name in names}
 
 
 def parent_sample_id(value: Any) -> Optional[int]:

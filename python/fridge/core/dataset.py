@@ -15,12 +15,14 @@ import requests
 from .client import _check_everyone_level, get_client
 from .copy_objects import (
     OBJECT,
+    batch_field_types,
     copy_passes,
     image_paths,
     listing,
     parent_sample_id,
     parents_in_target,
     refuse_unknown,
+    source_field_types,
 )
 from .path_prefixes import PathRule, check_collisions
 from .sample import Sample, _jsonable
@@ -797,7 +799,14 @@ class Dataset:
         self._array_field_names = [f['name'] for f in fields]
         return list(self._array_field_names)
 
-    def add_samples(self, samples: List[Sample], on_duplicate: str = 'error', *, replace_tags: bool = False):
+    def add_samples(
+        self,
+        samples: List[Sample],
+        on_duplicate: str = 'error',
+        *,
+        replace_tags: bool = False,
+        field_types: Optional[Dict[str, str]] = None,
+    ):
         """Add samples and return the response (includes 'ids' of created samples).
 
         Embeddings AND hashes set on a Sample ride inline in the same request, written
@@ -815,6 +824,10 @@ class Dataset:
             replace_tags: With 'update', an existing sample's tags become exactly the ones given, so tags
                 added in the app are removed too, and a sample sent with no tags has its tags cleared. Off by
                 default.
+            field_types: The type of each field named, one of number, string, boolean, datetime, list and
+                object, which a field with no type yet in the dataset takes whatever this batch's values are:
+                an importer's fields typed alike in every batch. The values are judged by it, so naming number
+                stores a CSV column's "4" as 4. A field that has a type keeps it.
 
         In 'error' mode, a duplicate HTTP 409 is returned as a dictionary, not raised.
         Validation and write failures still raise and roll back the request.
@@ -827,7 +840,13 @@ class Dataset:
             return {"ids": []}
 
         payload = [s.to_dict() for s in samples]
-        result = self.client.add_samples(self._id, payload, on_duplicate=on_duplicate, replace_tags=replace_tags)
+        result = self.client.add_samples(
+            self._id,
+            payload,
+            on_duplicate=on_duplicate,
+            replace_tags=replace_tags,
+            field_types=field_types,
+        )
 
         sample_ids = result.get("ids", [])
         if sample_ids:
@@ -1074,6 +1093,8 @@ class Dataset:
 
         Choose unknown, boolean, number, string, datetime, list, or object.
         Demote indexed fields first. Existing statistics are invalidated and refresh separately.
+        Refused (409) while a bulk job on the dataset is unfinished, a stopped one too: its values
+        were judged by the type the field had when it was asked for.
         """
         result = self.client.set_field_type(self._id, field_name, field_type)
         self._dirty = True
@@ -1286,6 +1307,9 @@ class Dataset:
                 if name not in existing:
                     self.create_array_field(name)
 
+        # The source's field types, read once: each batch names its fields' (field_types), so the copy's fields have
+        # the source's types whatever order and batches the samples are written in (images first, below).
+        types = source_field_types(view)
         # Every image before any object, so each object finds the copy of its image (copy_objects.py).
         has_objects, passes = copy_passes(view, listed, batch_size)
         images_of = image_paths(view, listed)
@@ -1335,7 +1359,12 @@ class Dataset:
                             f"the copy. {added} samples were added before it stopped; run it again to check it whole.",
                         )
                 for (moved, orphan), group in groups.items():
-                    result = self.client.add_samples(self._id, group, on_duplicate='skip')
+                    result = self.client.add_samples(
+                        self._id,
+                        group,
+                        on_duplicate='skip',
+                        field_types=batch_field_types(types, group),
+                    )
                     count = len(result.get("ids", []))
                     added += count
                     skipped += result.get("skipped", 0)

@@ -32,7 +32,16 @@ def test_datetime_measurement_ignores_invalid_values_and_orders_real_instants(re
     async def scenario(database):
         await ingest([{'captured': value}])
         await datasets.set_field_type(1, 'captured', datasets.SetFieldTypeRequest(field_type='datetime'), USER)
-        await ingest([{'captured': 'not-a-date'}, {'captured': '2026-02-30'}, {'captured': None}], prefix='invalid')
+        # Texts that are no datetime, put in by SQL as an older release's writes left them: a write refuses them now.
+        await ingest([{}, {}, {'captured': None}], prefix='invalid')
+        for filepath, text in (('invalid-0.jpg', 'not-a-date'), ('invalid-1.jpg', '2026-02-30')):
+            await database.execute(
+                'UPDATE samples SET metadata = jsonb_build_object($2::text, $3::text) '
+                'WHERE dataset_id = 1 AND filepath = $1',
+                filepath,
+                'captured',
+                text,
+            )
         await run_refresh(database, 1)
         field = await database.fetchrow("SELECT * FROM dataset_field_stats WHERE field_name='captured'")
         assert field['field_type'] == 'datetime' and field['values_complete'] is False

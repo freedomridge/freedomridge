@@ -271,29 +271,37 @@ async def _restore_field_registry(conn, dataset_id: int, version):
         await forget_definitions(conn, dataset_id, [row['field_name'] for row in unheld])
     if snapshot is None or snapshot.get('field_registry_version') != 1:
         await conn.execute(
-            """INSERT INTO dataset_fields (dataset_id, field_name, field_type, origin)
-               SELECT $1, key,
+            f"""INSERT INTO dataset_fields (dataset_id, field_name, field_type, origin)
+               SELECT $2, field_name, field_type, 'metadata' FROM ({_INFERRED_VERSION_TYPES}) inferred
+               ORDER BY field_name
+               ON CONFLICT (dataset_id, field_name) DO UPDATE SET field_type = EXCLUDED.field_type, origin = 'metadata'
+               WHERE dataset_fields.origin = 'system'""",
+            version['id'],
+            dataset_id,
+        )
+
+
+# The type of each key of a version's samples, as its values call for it ($1: the version): what a version saved before
+# field records were kept (no field_registry_version) has in place of its own. A restore registers them, and the
+# version's answer shows them when asked (get_version's inferred_types), which a copy of the version names
+# (field_types).
+_INFERRED_VERSION_TYPES = """SELECT key AS field_name,
                    CASE WHEN count(DISTINCT jsonb_typeof(value)) FILTER (WHERE value <> 'null'::jsonb) > 1
                             THEN 'string'
                         WHEN bool_and(jsonb_typeof(value) = 'string'
                             AND metadata_instant_v1(value #>> '{}') IS NOT NULL)
                             FILTER (WHERE value <> 'null'::jsonb) THEN 'datetime'
-                        ELSE field_type_canonical(min(jsonb_typeof(value)) FILTER (WHERE value <> 'null'::jsonb)) END,
-                   'metadata'
+                        ELSE field_type_canonical(min(jsonb_typeof(value)) FILTER (WHERE value <> 'null'::jsonb))
+                   END AS field_type
                FROM version_snapshots snapshot CROSS JOIN LATERAL jsonb_each(snapshot.metadata)
-               WHERE snapshot.version_id = $2
+               WHERE snapshot.version_id = $1
                  AND key NOT IN ('tags', 'media_type', 'id', 'dataset_id', 'filepath', 'created_at', 'last_modified_at',
                      'detections.label', 'ground_truth.label',
                      'predictions.label', 'polygons.label', 'segmentation.labels', '__heatmap_fields__',
                      '__probability_fields__', '__mask_overlay_fields__', '__keypoint_fields__', '__cuboid_fields__',
                      '__classification_fields__',
                      '__detection_fields__', '__polyline_fields__')
-               GROUP BY key ORDER BY key
-               ON CONFLICT (dataset_id, field_name) DO UPDATE SET field_type = EXCLUDED.field_type, origin = 'metadata'
-               WHERE dataset_fields.origin = 'system'""",
-            dataset_id,
-            version['id'],
-        )
+               GROUP BY key"""
 
 
 # The dataset columns a revert can restore from a version's dataset_snapshot, and the cast each one's value takes.
@@ -958,8 +966,11 @@ async def _create_version(id: int, request: CreateVersionRequest, made_by: Optio
 
 
 @router.get("/{version_id}")
-async def get_version(id: int, version_id: int):
-    """Get details of a specific version."""
+async def get_version(id: int, version_id: int, inferred_types: bool = False):
+    """Get details of a specific version. `inferred_types` (asked for by the SDK's copy of a version, nothing else): a
+    version saved before field records were kept has no type for most of its fields; its dataset_snapshot's fields
+    then also list each other key with the type the server infers from the version's samples, as a restore registers
+    it. That reads every sample of the version, so only when asked: the queries on a version call this too."""
     row = await db.fetchrow(
         """
         SELECT id, name, description, sample_count, include_metadata, created_at, snapshot_format, dataset_snapshot,
@@ -978,8 +989,18 @@ async def get_version(id: int, version_id: int):
         snapshot['fields'] = [
             {key: value for key, value in field.items() if key != 'is_promoted'} for field in snapshot.get('fields', [])
         ]
+        if inferred_types and snapshot.get('field_registry_version') != 1:
+            snapshot['fields'] += await _inferred_version_fields(version_id, snapshot['fields'])
         result['dataset_snapshot'] = snapshot
     return result
+
+
+async def _inferred_version_fields(version_id: int, fields: list) -> list:
+    """The keys of a version saved before field records were kept that its fields don't list, each with the type the
+    server infers from the version's samples, as a restore registers it. Reads every sample of the version."""
+    named = {field.get('field_name') for field in fields}
+    inferred = await db.fetch(f'SELECT field_name, field_type FROM ({_INFERRED_VERSION_TYPES}) inferred', version_id)
+    return [{**dict(row), 'origin': 'metadata'} for row in inferred if row['field_name'] not in named]
 
 
 @router.get("/{version_id}/views")

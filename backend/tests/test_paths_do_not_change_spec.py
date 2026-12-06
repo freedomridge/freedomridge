@@ -239,7 +239,8 @@ def rich_source() -> list[Sample]:
         ),
         Sample(filepath='/media/older/c.jpg', metadata=media('c', OLD), tags=['older']),
         Sample(filepath='x/media/old/d.jpg', metadata={'n': 1, 'same': 'x/media/old/d.jpg'}),
-        Sample(filepath='s3://bucket/e.jpg', metadata={'mask': 's3://bucket/e.png'}, location=(10.0, 20.0)),
+        # `mask_path`, not `mask`: a first write that mixes the others' mask objects with a text is refused now.
+        Sample(filepath='s3://bucket/e.jpg', metadata={'mask_path': 's3://bucket/e.png'}, location=(10.0, 20.0)),
         # (A heading without a location: test_a_heading_without_a_location_is_kept.)
         Sample(
             filepath='/media/old/clips/v.mp4',
@@ -258,7 +259,7 @@ RICH_MOVED = {
     '/media/old/sub/b.png': ('/media/new/sub/b.png', media('b', NEW)),
     '/media/older/c.jpg': ('/media/older/c.jpg', media('c', NEW)),
     'x/media/old/d.jpg': ('x/media/old/d.jpg', {'n': 1, 'same': 'x/media/old/d.jpg'}),
-    's3://bucket/e.jpg': ('s3://bucket/e.jpg', {'mask': 's3://bucket/e.png'}),
+    's3://bucket/e.jpg': ('s3://bucket/e.jpg', {'mask_path': 's3://bucket/e.png'}),
     '/media/old/clips/v.mp4': ('/media/new/clips/v.mp4', {'frames': '/media/new/clips/v/'}),
     '/media/old/My Photos/ü 1.JPG': ('/media/new/My Photos/ü 1.JPG', {'raw': '/media/new/My Photos/ü 1.CR2'}),
     '/media/old/media/old/twice.jpg': ('/media/new/media/old/twice.jpg', {'twice': '/media/new/media/old/twice.png'}),
