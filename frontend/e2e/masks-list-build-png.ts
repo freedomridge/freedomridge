@@ -1,5 +1,6 @@
 // PNG files made in the test, chunk by chunk, so a test says exactly what a mask picture holds: its bit depth, its
 // colour type, its numbers and any colour tag (contract g13, rule 1.3).
+import { expect, type Page } from '@playwright/test';
 import { crc32, deflateSync } from 'node:zlib';
 
 function chunk(type: string, data: Buffer): Buffer {
@@ -97,4 +98,14 @@ export function inRect(x0: number, y0: number, x1: number, y1: number) {
 export function asked(requests: string[]): string[] {
     const sorted = [...requests].sort();
     return process.env.FRIDGE_E2E_PRODUCTION_BUILD === '1' ? sorted : [...new Set(sorted)];
+}
+
+/** The version page's own grid draws its cells' masks too (contract g13, rule 5.5), asking for the same files as the
+ * sample view: wait until each of the `cells` cells holding masks has read all of its files (drawn, or failed and
+ * marked), so what the sample view asks for afterwards can be counted alone. */
+export async function gridMasksRead(page: Page, cells: number) {
+    await expect.poll(() => page.evaluate(() => ({
+        done: document.querySelectorAll('canvas[data-masks="done"]').length,
+        loading: document.querySelectorAll('canvas[data-masks="loading"]').length,
+    })), { timeout: 20_000 }).toEqual({ done: cells, loading: 0 });
 }

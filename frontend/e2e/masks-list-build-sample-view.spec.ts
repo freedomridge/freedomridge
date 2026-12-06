@@ -1,6 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { generateColor } from '../lib/annotation-utils';
-import { asked, gray, inRect, png } from './masks-list-build-png';
+import { asked, gray, gridMasksRead, inRect, png } from './masks-list-build-png';
 
 // A field that holds a list of instance masks, in the sample view (contract g13, section 4), the builder's own tests.
 // Mocked API on the snapshot browser, as mask-overlay.spec.ts: a version's sample opens with every overlay on, and its
@@ -80,8 +80,12 @@ async function mock(
     return requests;
 }
 
-async function open(page: Page, id: number) {
+/** The sample view of a saved sample, opened once the grid's cells holding masks (`cells`) have read theirs; the
+ * requests they made are left out of `requests`. */
+async function open(page: Page, id: number, requests?: string[], cells = 1) {
     await page.goto('/datasets/1/versions/41');
+    await gridMasksRead(page, cells);
+    requests?.splice(0);
     await page.getByRole('button', { name: `Open saved sample ${id}` }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
@@ -132,7 +136,7 @@ test('a masks list is drawn in one canvas, the smaller over the larger, coloured
     const requests = await mock(page, [{ id: 7, metadata: { instances: cupFirst } }], FILES, {
         instances: { valueColors: { cup: '#ff00ff' } },
     }, null);
-    const dialog = await open(page, 7);
+    const dialog = await open(page, 7, requests);
     const canvas = dialog.getByTestId('masks-canvas-instances');
     await expect(canvas).toHaveCount(1);
     expect(await canvas.evaluate((c: HTMLCanvasElement) => [c.width, c.height, getComputedStyle(c).pointerEvents])).toEqual([W, H, 'none']);
@@ -212,7 +216,7 @@ test('the same masks listed in another order, or packed into shared pictures, dr
         }
     }
     for (const id of [7, 8, 9]) {
-        const dialog = await open(page, id);
+        const dialog = await open(page, id, id === 7 ? undefined : requests, 3);
         await expect.poll(() => pixels(dialog.getByTestId('masks-canvas-instances'))).toEqual(want);
     }
     // The shared picture is asked for once, under the first element that names it.
@@ -261,7 +265,7 @@ test('when the page cannot read packed pictures exactly, packed masks are marked
         ...FILES,
         'p1.png': gray(W, H, (x, y) => (SAUCER(x, y) ? 2 : 0)),
     });
-    const dialog = await open(page, 7);
+    const dialog = await open(page, 7, requests);
     const canvas = dialog.getByTestId('masks-canvas-instances');
     await expect.poll(() => at(canvas, 20, 20)).toEqual([...rgb(generateColor('cup')), 255]);
     await expect(dialog.getByTestId('list-element-instances-1').getByTestId('mask-mark'))
@@ -326,7 +330,13 @@ test('a refused mask file is asked for again after its Retry-After and drawn', a
         if (refusals++ < 2) await route.fulfill({ status: 429, headers: { 'Retry-After': '0' }, body: '' });
         else await route.fallback();
     });
-    const dialog = await open(page, 7);
+    // The grid's cell asks first, refused twice too; the sample view's own asking is counted from when it opens.
+    await page.goto('/datasets/1/versions/41');
+    await gridMasksRead(page, 1);
+    expect(refusals).toBe(3);
+    refusals = 0;
+    await page.getByRole('button', { name: 'Open saved sample 7' }).click();
+    const dialog = page.getByRole('dialog');
     const canvas = dialog.getByTestId('masks-canvas-instances');
     await expect.poll(() => at(canvas, 20, 20)).toEqual([...rgb(generateColor('cup')), 255]);
     expect(refusals).toBe(3);

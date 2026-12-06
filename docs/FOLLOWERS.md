@@ -225,7 +225,10 @@ itself after a 429, but not after a 503.
 - **Masks of a list** ([Lists of instance masks](SDK.md#lists-of-instance-masks)) are asked for by their `id`
   (`element`), which the mirror passes on to its primary with the rest of the request. So a mirror shows them only
   when its primary runs a release that knows masks lists too: a primary from before answers 404 for each, and the
-  mirror's sample view shows the image without them, each marked as a file that could not be loaded.
+  mirror's sample view shows the image without them, each marked as a file that could not be loaded; a cell of its
+  grid shows its image without them and a mark that masks are missing. A grid page asks for many files (each cell's
+  masks, at most 16 at once): the primary counts them under its media limits, and a refusal comes back to the
+  mirror's browser as a refusal with its wait, which the page asks again after.
 
 ### Patch scales of its own
 

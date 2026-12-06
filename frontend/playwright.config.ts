@@ -1,7 +1,8 @@
 import { defineConfig } from '@playwright/test';
 
 // The specs whose tests make the server lay out a map for real (a reduce, a managed re-fit). A fit keeps the API busy
-// for seconds (numba's threads and first-call compiles), and a spec waiting on the API meanwhile timed out.
+// for seconds (numba's threads and first-call compiles), and a spec waiting on the API meanwhile timed out. The project
+// also holds the specs that measure the page's own main-thread work (long tasks), which need the machine to themselves.
 const FITS = /\.fits\.spec\.ts$/;
 
 // GUI smoke tests. Requires the Freedom Ridge backend on :8000 (E2E_API_URL to

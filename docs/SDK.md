@@ -1380,12 +1380,28 @@ differ, nor that a number `id` is within 2^53, which the app marks.
   filters and of the query language (`instances.label = "car"`), and its eye switches the masks too. The Overlays
   row's filter is "has the field" or "has not", where an empty list and a null count as having it, as for every
   overlay row; `instances is not empty` finds the samples with at least one mask.
-- **Drawn in the sample view.** The grid draws no masks list, nor a box's mask, in this release. Every mask is drawn
-  in its label's colour, which is the colour a box with that label gets: set in **Dataset Settings > Visualization**
+- **Drawn in the sample view and in the grid's cells.** Every mask is drawn in its label's colour, which is the
+  colour a box with that label gets: set in **Dataset Settings > Visualization**
   (`segmentation_config.color_scheme.fields.<field>.valueColors.<label>`), else the built-in colour of the label. The
   opacity is the field's Mask Overlays setting there (0.6 when none is set). A box's mask is drawn in its box's
   colour, under the boxes; **Hide Labels** hides the boxes and their text and leaves their masks. A masks list draws
-  no text: hovering a mask names its label and its confidence.
+  no text: hovering a mask in the sample view names its label and its confidence.
+- **In the grid** a cell draws its image's masks once its image has loaded, the picture the sample view shows at the
+  cell's size, laid on the image as a single mask is. It asks for each distinct file of its list once, under the same
+  address as the sample view (so the browser's kept answer serves both), and nothing when its image has no mask of a
+  field that is on. A page asks for at most 16 mask files at once across its cells, the cells on the screen first;
+  a refused request (429 or 503) is asked for again after the wait it names, up to 3 times, and a network error
+  once; any other answer counts as failed at once. A cell draws the masks it can and shows one small mark when any
+  of its masks is not drawn: its file could not be loaded (after its last try), its element cannot be drawn (the
+  reasons the properties panel gives, below), or it is packed and this browser cannot read packed pictures exactly.
+  Hovering the mark counts them by kind, for example "2 masks not drawn: 1 could not be loaded, 1 cannot be drawn.
+  Open the sample to see why."; the sample view marks each in its list. The files are decoded and painted in the
+  page's background workers, and the page itself only puts each painted piece on its cell's canvas, so loading masks
+  makes no long pause. Scrolling with masks on costs the browser more than with them off: each cell's masks are a
+  canvas the browser composes as a layer of its own, and on a large screen full of cells some scroll steps take up
+  to about a tenth of a second (against about a fortieth with masks off). A sample opened over a grid that is still
+  loading goes first: the grid starts no further mask request until the sample's masks are drawn or have failed (or
+  it is closed), then goes on where it was. A version's grid draws the version's lists.
 - **The properties panel** lists the masks as a box field's boxes are listed, each with a dot that hides it (a box
   with a mask: the box and its mask together; what was under it shows). A mask that cannot be drawn is marked there
   with why, and the others are drawn: no `id`; an `id` another element of the list has; an `id` that is a number past
@@ -1426,7 +1442,9 @@ NUL character, answers 400.
 - **Packed:** several elements name one picture, and each says which number in it is its own, `pixel_value` (1 to
   255): the mask is the pixels of that number. A pixel holds one number, so masks that overlap go to different
   pictures. The page asks for each distinct picture once and reads all its masks from it, so packing is worth it with
-  many masks an image: each file is a request, and the media route paces a browser at 200 files a second. An element
+  many masks an image: each file is a request, in each cell of the grid as in the sample view, and the media route
+  paces a browser at 200 files a second (a page of 200 cells with 50 masks each, a file each, takes 49 seconds or
+  more; packed, about 9). An element
   without `pixel_value` that names a packed picture takes all its pixels that are not zero. One list may hold both
   forms, element by element.
 

@@ -211,7 +211,7 @@ export interface MediaAnswers {
 export type Answer = Buffer | number | { status: number; retryAfter: string | null } | 'network error';
 
 /** A mask request the test holds: its element, and the answer to send when the test lets it go. */
-export interface HeldAsk { element: string | null; request: Request; answer: () => Promise<void> }
+export interface HeldAsk { element: string | null; request: Request; route: Route; answer: () => Promise<void> }
 
 export interface MediaRoute {
     asked: Asked[];
@@ -267,7 +267,10 @@ export async function routeMedia(page: Page, answers: MediaAnswers): Promise<Med
     const turns: Record<string, number> = {};
     const firstAsked: Record<string, number> = {};
     page.on('requestfailed', request => {
+        const given = media.held.filter(ask => ask.request === request);
         media.held = media.held.filter(ask => ask.request !== request);
+        // Its route is ended too: a route never handled keeps the teardown's unrouteAll({ behavior: 'wait' }) waiting.
+        for (const ask of given) ask.route.abort().catch(() => undefined);
     });
     await page.route('**/api/samples/*/media**', async (route: Route) => {
         const url = new URL(route.request().url());
@@ -304,7 +307,7 @@ export async function routeMedia(page: Page, answers: MediaAnswers): Promise<Med
             await sent.catch(() => undefined);  // a request the page gave up meanwhile
         };
         if (media.holding) {
-            media.held.push({ element, request: route.request(), answer });
+            media.held.push({ element, request: route.request(), route, answer });
             media.maxHeld = Math.max(media.maxHeld, media.held.length);
             media.maxDistinctHeld = Math.max(media.maxDistinctHeld, distinctHeld(media));
         } else {
@@ -521,4 +524,27 @@ export async function watchLongTasks(page: Page) {
 export async function longTasksSince(page: Page, since: number) {
     return page.evaluate(start => (window as unknown as { __longTasks: { start: number; duration: number }[] })
         .__longTasks.filter(task => task.start >= start), since);
+}
+
+/** The samples' metadata by sample id, the ids in the order the samples were planted. */
+export function byId(ids: number[], metadata: Metadata[]): Record<number, Metadata> {
+    return Object.fromEntries(ids.map((id, i) => [id, metadata[i]]));
+}
+
+// --- Many masks on one image (9.9's sizes, and its long-task test) ---
+
+export const LARGE: Size = { width: 600, height: 450 };
+const LABELS = ['cake', 'cup', 'tea', 'pie', 'jam'];
+const LABEL_COLOURS = ['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ff00ff'];
+
+/** `count` masks, each its own file of 600 x 450, in a 10 x 10 arrangement of 60 x 45 blocks. */
+export function manyMasks(count: number) {
+    const rects = Array.from({ length: count }, (_, k): Rect => ({ x: (k % 10) * 60, y: Math.floor(k / 10) * 45, w: 60, h: 45 }));
+    return {
+        rects,
+        metadata: { masks: rects.map((_, k) => ({ maskPath: `m/${k}.png`, label: LABELS[k % 5], id: `m${k}` })) },
+        files: Object.fromEntries(rects.map((rect, k) => [`m/${k}.png`, maskFile(LARGE, rect)])),
+        expected: rects.map((rect, k) => [...centre(rect), LABEL_COLOURS[k % 5]] as [number, number, string]),
+        colors: { masks: Object.fromEntries(LABELS.map((label, k) => [label, LABEL_COLOURS[k]])) },
+    };
 }

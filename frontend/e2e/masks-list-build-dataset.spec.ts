@@ -5,9 +5,9 @@ import { openDataset, openSettings } from './access-helpers';
 import { AUTH_STATE } from './helpers';
 import { asked, gray, inRect, png } from './masks-list-build-png';
 
-// A masks list on a real dataset (contract g13, rules 2, 4.2 and 9.14), the builder's own test: the sidebar's one
-// Overlays row and the eye on `<field>.label`, a grid that draws no masks list yet, the sample view drawing it, and the
-// settings' colour and opacity editors listing it. The pictures are made here and served for its media requests.
+// A masks list on a real dataset (contract g13, rules 2, 4.2, 5 and 9.14), the builder's own test: the sidebar's one
+// Overlays row and the eye on `<field>.label`, the grid's cell and the sample view drawing it, and the settings' colour
+// and opacity editors listing it. The pictures are made here and served for its media requests.
 test.use({ storageState: AUTH_STATE });
 
 const W = 40;
@@ -58,11 +58,14 @@ test('a masks list is one Overlays row with its label eye, drawn in the sample v
         await labelEye.click();
         await expect(sidebar.getByTestId('overlay-toggle-instances')).toHaveAttribute('aria-pressed', 'true');
 
-        // The grid draws no masks list in this release: its cell keeps its own image and asks for no mask.
+        // The grid draws the masks in its cell too, in the label's colour, asking once a file under the same address.
         const cell = page.getByTestId('grid-cell').first();
         await expect(cell.locator('img')).toBeVisible();
-        await expect(cell.locator('canvas')).toHaveCount(0);
-        expect(masksAsked).toEqual([]);
+        const inCell = cell.getByTestId('masks-canvas-instances');
+        await expect(inCell).toHaveAttribute('data-masks', 'done', { timeout: 20_000 });
+        await expect.poll(async () => (await at(inCell, 10, 10)).slice(3)).toEqual([Math.round(0.6 * 255)]);
+        expect(asked(masksAsked)).toEqual(['?field=instances.maskPath&element=2', '?field=instances.maskPath&element=a']);
+        masksAsked.splice(0);
 
         await cell.click();
         const modal = page.getByRole('dialog');
