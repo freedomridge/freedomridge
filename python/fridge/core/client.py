@@ -1864,18 +1864,23 @@ class Client:
         _raise_for_status(resp)
         return resp.json()
 
-    def set_field_type(self, dataset_id, field_name, field_type) -> dict:
-        """Correct a metadata field's declared type without converting its stored values.
+    def set_field_type(self, dataset_id, field_name, field_type, *, wait=True, timeout=3600) -> dict:
+        """Change a metadata field's type. A stored value that converts to the new type is converted (a text written
+        as a plain decimal number to a number, "true" and "false" to yes/no); one that neither fits nor converts
+        refuses the change (HTTPError 422, ``type_change_refused``: how many, and one sample), and nothing changes.
 
-        Types: unknown, boolean, number, string, datetime, list, object.
-        Remove a field's index before changing its type; native/system fields cannot change type.
+        Types: unknown, boolean, number, string, datetime, list, object (unknown only while no value is stored).
+        Remove a field's index before changing its type; native/system fields cannot change type. A change with many
+        values to convert runs in a server job: this waits for it and returns the same answer
+        (``{"field_name", "field_type", "converted"}``); ``wait=False`` returns the Job.
         """
-        resp = self.session.patch(
-            f"{self.base_url}/datasets/{dataset_id}/fields/{field_name}/type",
-            json={"field_type": field_type},
-        )
-        _raise_for_status(resp)
-        return resp.json()
+        params = self._wait_params(wait, timeout)
+        url = f"{self.base_url}/datasets/{dataset_id}/fields/{field_name}/type"
+        if params:
+            resp = self.session.patch(url, json={"field_type": field_type}, params=params)
+        else:
+            resp = self.session.patch(url, json={"field_type": field_type})
+        return self._job_result(resp, wait=wait, timeout=timeout)
 
     def set_field_description(self, dataset_id, field_name, description=None, unit=None) -> dict:
         """Say what a field means: its description (at most 1,000 characters) and unit (at most 40). Needs edit.

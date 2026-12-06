@@ -28,7 +28,8 @@ def test_explicit_type_correction_changes_semantics_not_samples(registry_databas
         before = await database.fetchval('SELECT metadata FROM samples WHERE id = $1', sample_id)
         await database.execute('UPDATE datasets SET stats_full_refreshed_at = now() WHERE id = 1')
         result = await datasets.set_field_type(1, 'score', datasets.SetFieldTypeRequest(field_type='number'), USER)
-        assert result == {'status': 'ok', 'field_name': 'score', 'field_type': 'number'}
+        # Rule 1.12 (a write keeps a field's type): the answer says how many values the change converted; none here.
+        assert result == {'status': 'ok', 'field_name': 'score', 'field_type': 'number', 'converted': 0}
         assert await database.fetchval('SELECT metadata FROM samples WHERE id = $1', sample_id) == before
         assert (await definitions(database))['score']['field_type'] == 'number'
         assert await database.fetchval('SELECT stats_full_refreshed_at FROM datasets WHERE id = 1') is None
@@ -134,7 +135,9 @@ def test_patch_field_remains_visible_if_runner_finishes_before_page_load(registr
 
 def test_type_correction_rolls_back_if_refresh_scheduling_fails(registry_database, monkeypatch):
     async def scenario(database):
-        await ingest([{'score': 'placeholder'}])
+        # A text that converts to a number (rule 1.12 refuses a change that leaves one that doesn't, before it gets
+        # as far as the refresh): the conversion is rolled back with the rest.
+        await ingest([{'score': '4'}])
         before = await definitions(database)
         execute = asyncpg.Connection.execute
 
@@ -149,6 +152,7 @@ def test_type_correction_rolls_back_if_refresh_scheduling_fails(registry_databas
         assert await definitions(database) == before
         assert await database.fetchval(
             "SELECT unique_values FROM dataset_field_stats WHERE dataset_id = 1 AND field_name = 'score'",
-        ) == ['placeholder']
+        ) == ['4']
+        assert await database.fetchval("SELECT metadata->>'score' FROM samples WHERE dataset_id = 1") == '4'
 
     registry_database(scenario)
