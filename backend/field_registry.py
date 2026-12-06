@@ -14,7 +14,14 @@ from fastapi import HTTPException
 from .api_errors import CodedHTTPException
 from .datetimes import parse_instant
 from .field_descriptions import BUILT_IN_FIELDS
-from .label_fields import LABEL_CACHES, LEGACY_GEOMETRY_FIELDS, LEGACY_LABEL_FIELDS, label_context, overlay_type
+from .label_fields import (
+    LABEL_CACHES,
+    LEGACY_GEOMETRY_FIELDS,
+    LEGACY_LABEL_FIELDS,
+    LIST_ONLY_CACHES,
+    label_context,
+    overlay_type,
+)
 
 FIELD_TYPES = frozenset({'unknown', 'boolean', 'number', 'string', 'datetime', 'list', 'object'})
 SYSTEM_FIELDS = frozenset(
@@ -764,12 +771,18 @@ async def merge_annotation_values(connection: Any, dataset_id: int, metadata, in
         name
         for row in metadata
         for name, value in row.items()
-        if isinstance(value, list) and overlay_type(value) in ('detections', 'polygons', 'keypoints', 'classification')
+        if isinstance(value, list)
+        and overlay_type(value) in ('detections', 'polygons', 'keypoints', 'classification', 'masks')
     }
     for parent in sorted({name for row in metadata for name in row}):
-        if parent != 'segmentation' and (parent not in known or f'{parent}.label' in context.registered):
+        # The name `segmentation` is read for its `labels` as a single mask only: a list of that name is a label list
+        # like any other.
+        single_segmentation = parent == 'segmentation' and not any(
+            isinstance(row.get(parent), list) for row in metadata
+        )
+        if not single_segmentation and (parent not in known or f'{parent}.label' in context.registered):
             continue
-        if parent == 'segmentation':
+        if single_segmentation:
             raw_labels = [
                 value
                 for row in metadata
@@ -946,7 +959,7 @@ async def field_stats(connection: Any, dataset_id: int) -> list[dict[str, Any]]:
                      SELECT 1 FROM dataset_field_stats discovery WHERE discovery.dataset_id=s.dataset_id
                      AND discovery.field_name=ANY($3::text[])
                      AND left(s.field_name,-6)=ANY(discovery.unique_values)
-                     AND (discovery.field_name<>'__classification_fields__' OR EXISTS (
+                     AND (NOT discovery.field_name=ANY($6::text[]) OR EXISTS (
                          SELECT 1 FROM dataset_fields parent WHERE parent.dataset_id=s.dataset_id
                          AND parent.field_name=left(s.field_name,-6) AND parent.field_type='list'))))))
              AND ((s.field_name NOT LIKE '%.label' AND s.field_name <> 'segmentation.labels')
@@ -961,5 +974,6 @@ async def field_stats(connection: Any, dataset_id: int) -> list[dict[str, Any]]:
         list(LABEL_CACHES),
         sorted(LEGACY_GEOMETRY_FIELDS),
         sorted(RESERVED_METADATA_KEYS),
+        list(LIST_ONLY_CACHES),
     )
     return [dict(row) for row in rows]

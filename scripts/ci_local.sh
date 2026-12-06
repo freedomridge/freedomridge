@@ -419,7 +419,10 @@ if want e2e; then
   result "e2e frontend start" $?
   # Playwright finds the server on E2E_BASE_URL and reuses it instead of starting `next dev`. This run's database is
   # thrown away, so the region specs may load their boundary fixture into it (ci.yml sets the same).
-  export E2E_BASE_URL=http://localhost:$FEPORT E2E_API_URL=http://localhost:$APIPORT/api FRIDGE_E2E_LOAD_REGIONS=1
+  # FRIDGE_E2E_PRODUCTION_BUILD says the server is a production build (`next start`, not `next dev`): the specs that
+  # time the page or count its requests exactly run only then.
+  export E2E_BASE_URL=http://localhost:$FEPORT E2E_API_URL=http://localhost:$APIPORT/api FRIDGE_E2E_LOAD_REGIONS=1 \
+    FRIDGE_E2E_PRODUCTION_BUILD=1
   # Two commands, the ordinary specs then the fits (playwright.config.ts), so the fits run even when an ordinary spec
   # failed: in one command Playwright skips a project whose dependency failed. With E2E_SPECS, only the specs named
   # (a fits spec named as a plain file would first run the whole default project, its dependency).
@@ -446,7 +449,7 @@ if want e2e; then
   if [ -n "$run_fits" ]; then
     npx playwright test --project=fits --no-deps --output=test-results/fits $fits >> "$L/e2e.log" 2>&1 || status=1
   fi
-  unset E2E_BASE_URL E2E_API_URL FRIDGE_E2E_LOAD_REGIONS
+  unset E2E_BASE_URL E2E_API_URL FRIDGE_E2E_LOAD_REGIONS FRIDGE_E2E_PRODUCTION_BUILD
   # A failed test's trace (its network requests too) and page snapshot, kept with the logs, so they outlive
   # the clone; ci.yml uploads the same folder.
   if [ "$status" != 0 ] && [ -d test-results ]; then cp -r test-results "$L/e2e-test-results"; fi

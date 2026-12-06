@@ -1214,7 +1214,7 @@ upload exactly like dicts with `add_samples`, no conversion needed.
 ```python
 from fridge import (Sample, Detection, Detections, Classification, Classifications,
                     Polyline, Polygon, Polylines, Keypoint, Keypoints,
-                    Segmentation, Heatmap)
+                    Segmentation, InstanceMask, InstanceMasks, Heatmap)
 
 sample = Sample("/img.jpg")
 
@@ -1235,6 +1235,9 @@ sample.regions = [Polygon("field", points=[[0, 0], [1, 0], [1, 1], [0, 1]])]
 sample.pose = Keypoints([Keypoint(points=[[0.5, 0.2], [0.5, 0.5]], label="spine")])
 sample.seg = Segmentation("s3://bucket/mask.png", labels=["road", "car"])
 sample.prob = Heatmap("s3://bucket/heat.png", range=(0, 255), colormap="viridis")
+
+# Instance masks, each with its label, in one field (see "Lists of instance masks")
+sample.instances = InstanceMasks([InstanceMask("s3://bucket/masks/1.png", "car", confidence=0.9)])
 
 dataset.add_samples([sample])
 ```
@@ -1339,6 +1342,151 @@ A prediction field is a value in each predicted sample's metadata. Predicting th
 images you will review (a view of thousands) is cheap; writing a field for every
 model version across millions of samples rewrites all those rows and grows the
 metadata indexes each time.
+
+### Lists of instance masks
+
+When an image has many objects, each with its own mask, one field holds them all: a list of masks, each with its
+label, as a box field holds boxes. Use it in place of a field per mask (`instance_mask_000`, `instance_mask_001`,
+...). A mask that belongs to a box is written on the box itself (a *box with a mask*).
+
+| Form | Value | Drawn in | Use it for |
+|---|---|---|---|
+| A single mask | `{"maskPath": ...}` (`Segmentation`) | the class colours of `segmentation_config` (above) | one picture of class numbers: semantic segmentation |
+| A masks list | `[{"maskPath", "label", "id", ...}, ...]` (`InstanceMasks`) | the colour of each mask's label | instance masks without boxes |
+| Boxes with masks | `[{"label", "bbox", "maskPath", ...}, ...]` (`Detection(..., mask_path=...)`) | each box's colour, under its box | detections with masks: still a box field in everything (objects, export, patches) |
+
+```python
+from fridge import InstanceMask, InstanceMasks, Detection, Detections
+
+sample.instances = InstanceMasks([
+    InstanceMask("s3://bucket/masks/a-1.png", "cake", id=1),
+    InstanceMask("s3://bucket/masks/a-2.png", "strawberry", id=2, confidence=0.81, detection_id="box-7"),
+])
+sample.boxes = Detections([Detection("cake", bbox=[0.1, 0.2, 0.6, 0.5], id="box-7", mask_path="s3://bucket/masks/a-1.png")])
+dataset.add_samples([sample])
+```
+
+A mask has a `maskPath` (one picture, addressed as any media path), a `label`, and an `id`, text or a whole number,
+different for every element of the list (`InstanceMask` makes one when none is given); optionally `confidence`,
+`detection_id` (the `id` of a box in a box field of the same sample), `pixel_value` (below) and other attributes. The
+picture is of the whole image, at any size: it is stretched to the image, as a single mask is, also for a box with a
+mask (a `bbox` never says what part of the image the picture covers). A list is a masks list when its first element
+has a `maskPath` and no `bbox`; with a `bbox` it is a box field. `InstanceMask` refuses (`ValueError`) what the app
+could not draw: an `id` that is neither text nor a whole number (`True`, `7.5`, a list), and a `pixel_value` that is
+no whole number from 1 to 255 (`"3"`, `0`, `2.5`, `True`; `3.0` is 3). It does not check that the ids of a list
+differ, nor that a number `id` is within 2^53, which the app marks.
+
+- **Listed:** the field is one row under **Overlays**, with one eye. `<field>.label` is a field of the sidebar, of the
+  filters and of the query language (`instances.label = "car"`), and its eye switches the masks too. The Overlays
+  row's filter is "has the field" or "has not", where an empty list and a null count as having it, as for every
+  overlay row; `instances is not empty` finds the samples with at least one mask.
+- **Drawn in the sample view.** The grid draws no masks list, nor a box's mask, in this release. Every mask is drawn
+  in its label's colour, which is the colour a box with that label gets: set in **Dataset Settings > Visualization**
+  (`segmentation_config.color_scheme.fields.<field>.valueColors.<label>`), else the built-in colour of the label. The
+  opacity is the field's Mask Overlays setting there (0.6 when none is set). A box's mask is drawn in its box's
+  colour, under the boxes; **Hide Labels** hides the boxes and their text and leaves their masks. A masks list draws
+  no text: hovering a mask names its label and its confidence.
+- **The properties panel** lists the masks as a box field's boxes are listed, each with a dot that hides it (a box
+  with a mask: the box and its mask together; what was under it shows). A mask that cannot be drawn is marked there
+  with why, and the others are drawn: no `id`; an `id` another element of the list has; an `id` that is a number past
+  2^53 (a browser cannot hold it exactly) or is neither text nor a whole number; a `pixel_value` that is no whole
+  number from 1 to 255 (a text `"3"` is not one); a file that could not be loaded.
+- **Where masks lie over each other, a view shows the one on top: the smaller.** A mask's size is counted on one grid
+  of 256 by 256 over the image (each picture taken to it by the nearest pixel, never blended); of two masks with the
+  same count, the one with the smaller share of its own picture inside is on top, and of two with the same share
+  too, the later in the list. So a part is never hidden by its whole, whichever is listed first.
+- **Inside**, for a mask without `pixel_value`: every pixel of its picture that is not fully transparent and has a
+  colour channel that is not zero. The number does not matter, so a picture made for a numbered field (painted with
+  its class number) is a mask as it is. A single index mask reads red only: the two differ only for a colour picture
+  with pixels whose red is 0 and green or blue is not. Masks should use full or no transparency: a partly
+  transparent pixel's colour is what the browser's canvas gives back.
+- **A version's** sample view draws the version's list; a version saved without metadata has none.
+- **A list stored before this release** reads as classifications in the dataset's fields until the first write that
+  holds the field, or a full statistics refresh: its Overlays row is typed as a classification (its eye draws the
+  masks, and `<field>.label` works with the values it had), and the opacity and colour editors don't list it yet.
+  The sample view draws its masks from the start. A field that holds classification lists and masks lists, at once or
+  one after the other, reads as a masks list until a full refresh, and `<field>.label` holds both lists' labels; each
+  value is drawn by its own form.
+- **A list named `segmentation`** is a masks list like any other (`segmentation.label`); the class settings of that
+  name are a single mask's.
+- **A mirror** shows these masks only when its primary runs this release too ([FOLLOWERS.md](FOLLOWERS.md)).
+
+**The file of one mask** is `GET /api/samples/{id}/media?field=<field>.maskPath&element=<id>` (with `version_id` for
+a version's list): the file of the element of that list whose `id` is `<id>`, for a masks list and a box field
+alike. The element is found by its `id`, never by its place in the list. An `id` stored as a number is found by its
+whole number's text (`7` finds `7` and `7.0`); any other `element` is matched as text only (`07` finds the text
+`"07"`, never the number 7). No element with that `id`, two of them, or one whose `maskPath` is missing or no text
+answers 404, as a field with no value does; `element` on any other path, on a field that holds no list, or holding a
+NUL character, answers 400.
+
+#### Two forms: a file a mask, or packed
+
+- **One file a mask:** each element names a picture that is that mask alone, the form Open Images ships and every
+  tool and model writes.
+- **Packed:** several elements name one picture, and each says which number in it is its own, `pixel_value` (1 to
+  255): the mask is the pixels of that number. A pixel holds one number, so masks that overlap go to different
+  pictures. The page asks for each distinct picture once and reads all its masks from it, so packing is worth it with
+  many masks an image: each file is a request, and the media route paces a browser at 200 files a second. An element
+  without `pixel_value` that names a packed picture takes all its pixels that are not zero. One list may hold both
+  forms, element by element.
+
+A packed picture must be one whose numbers a browser reads exactly: **a PNG of bit depth 8 exactly, in gray** (or an
+RGB or RGBA PNG with the number in red and every pixel fully opaque or fully transparent). A fully transparent pixel
+has no number, and a number no element names draws nothing. Pictures other tools make mostly are not packed pictures,
+and are read so:
+
+- a 1-bit picture (what PIL writes for a true/false array): its 1 reads as 255;
+- a palette picture (Pascal VOC's): a pixel reads as its colour's red, never its index;
+- a 16-bit picture (Cityscapes'): a pixel reads as its top byte;
+- COCO panoptic's pictures spread a number over three colours: only the red is read.
+
+The page checks once that the browser reads a picture's numbers exactly. Where it does not, packed masks are marked
+"cannot be read exactly in this browser" and not drawn; masks that are a file of their own are drawn as ever.
+
+#### Packing masks into shared pictures
+
+`pack_masks` packs true/false masks of one image (arrays of one shape) into as few 8-bit gray pictures as their
+overlaps allow: a mask goes to the first picture it does not overlap, and a picture holds at most 255 masks.
+
+```python
+import numpy as np
+from PIL import Image
+
+
+def pack_masks(masks):
+    """Pack true/false masks of one shape into 8-bit pictures. Returns (pictures, placements):
+    mask i is the pixels of pictures[placements[i][0]] equal to placements[i][1], its pixel_value."""
+    pictures, used, placements = [], [], []
+    for mask in masks:
+        mask = np.asarray(mask, dtype=bool)
+        index = next((i for i, picture in enumerate(pictures) if used[i] < 255 and not picture[mask].any()), None)
+        if index is None:  # it overlaps every picture so far, or they are full: start another
+            pictures.append(np.zeros(mask.shape, dtype=np.uint8))
+            used.append(0)
+            index = len(pictures) - 1
+        used[index] += 1
+        pictures[index][mask] = used[index]
+        placements.append((index, used[index]))
+    return pictures, placements
+
+
+def save_picture(picture, path):
+    """An 8-bit gray PNG (mode L). Never save a true/false array: PIL writes it with 1 bit, whose 1 reads as 255."""
+    Image.fromarray(picture.astype(np.uint8)).save(path)
+```
+
+Then each picture is saved and each mask names its picture and number:
+
+```python
+pictures, placements = pack_masks([found["mask"] for found in objects])   # objects: your masks and labels
+paths = [f"/data/masks/{stem}-{i}.png" for i in range(len(pictures))]
+for picture, path in zip(pictures, paths):
+    save_picture(picture, path)
+sample.instances = InstanceMasks([
+    InstanceMask(paths[index], found["label"], id=n, pixel_value=value)
+    for n, (found, (index, value)) in enumerate(zip(objects, placements))
+])
+```
 
 ### Class probabilities
 

@@ -102,7 +102,7 @@ const OPERATORS: Record<string, string[]> = {
 // of falling back to a blank `=`.
 const VALUELESS_OPS = ['exists', 'not_exists', 'is_null', 'is_not_null', 'is_empty', 'is_not_empty'];
 // Overlays, and the derived fields (embeddings / hashes / location), have presence only.
-const PRESENCE_ONLY_TYPES = ['heatmap', 'class_probabilities', 'segmentation', 'keypoints', 'cuboids', 'derived'];
+const PRESENCE_ONLY_TYPES = ['heatmap', 'class_probabilities', 'segmentation', 'masks', 'keypoints', 'cuboids', 'derived'];
 // `is empty` asks whether a list holds nothing (docs/FILTER_QUERY.md). Offered where `is null` is, but not on a field
 // that holds no list (a sample's own columns, its location) nor on a path through a list (`detections.label`: the
 // server asks for the list itself, `detections is empty`). The server's one list of them is backend/filter_query.py

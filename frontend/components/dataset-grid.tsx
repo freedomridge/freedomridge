@@ -50,10 +50,11 @@ const GridCell = memo(function GridCell({
         [activeOverlayFields, sample.metadata],
     );
 
-    // Decide from this sample's annotation types and the field's own toggle.
+    // Decide from this sample's annotation types and the field's own toggle. A cell draws no masks list yet (the
+    // sample view does), so one changes nothing here.
     const cellShowAnnotations = useMemo(
         () => parseAnnotations(sample.metadata || {}).some(ann =>
-            ann.type !== 'heatmap' && isOverlayActive(ann.fieldName, activeOverlayFields, sample.metadata)),
+            ann.type !== 'heatmap' && ann.type !== 'masks' && isOverlayActive(ann.fieldName, activeOverlayFields, sample.metadata)),
         [activeOverlayFields, sample.metadata],
     );
 

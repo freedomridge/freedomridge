@@ -98,6 +98,7 @@ _NO_VALUES = frozenset(
         'cuboids',
         'heatmap',
         'segmentation',
+        'masks',
         'classification',
         'class_probabilities',
     },
