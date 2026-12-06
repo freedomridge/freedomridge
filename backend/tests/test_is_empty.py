@@ -55,8 +55,17 @@ PESTS = {
 
 async def plain(database) -> dict[str, int]:
     names = list(ROWS)
-    await add(2, [(None, ROWS[name]) for name in names], 'plain/row')
+    # The list in the text field `note` is put in by SQL: a write that mixes a list with a text in one field is refused
+    # now; a text field holding one is what an older release's write left.
+    written = {
+        name: {key: value for key, value in ROWS[name].items() if (name, key) != ('empty', 'note')} for name in names
+    }
+    await add(2, [(None, written[name]) for name in names], 'plain/row')
     by_name = dict(zip(names, await ids(database, 2, 'plain/row')))
+    await database.execute(
+        """UPDATE samples SET metadata = metadata || '{"note": []}' WHERE id = $1""",
+        by_name['empty'],
+    )
     await datasets.create_array_field(
         2,
         datasets.CreateArrayFieldRequest(field_name='pests'),

@@ -227,7 +227,15 @@ def test_unowned_array_writes_are_rejected_without_partial_changes(registry_data
 def test_declared_number_histogram_rejects_later_overflow_strings_without_error(registry_database):
     async def scenario(database):
         await ingest([{'score': 1}, {'score': 2}])
-        await ingest([{'score': '0347677e05719710'}, {'score': 'not-a-number'}], prefix='later')
+        # Texts in the number field, put in by SQL as an older release's writes left them: a write refuses them now.
+        await ingest([{}, {}], prefix='later')
+        for filepath, text in (('later-0.jpg', '0347677e05719710'), ('later-1.jpg', 'not-a-number')):
+            await database.execute(
+                "UPDATE samples SET metadata = jsonb_build_object('score', $2::text) "
+                'WHERE dataset_id = 1 AND filepath = $1',
+                filepath,
+                text,
+            )
         histogram = await datasets.get_histogram(1, 'score', bins=5, top=50)
         assert histogram['total'] == 4
         assert sum(bucket['count'] for bucket in histogram['buckets']) == 2

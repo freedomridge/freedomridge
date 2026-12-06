@@ -157,8 +157,16 @@ async def seed_nan(database):
     samples = [{'filepath': f'n-{n}.jpg', 'metadata': {'score': n / 2, 'level': n}} for n in range(1, 41)]
     await datasets.add_samples(1, {'samples': samples}, user=USER)
     await run_refresh(database, 1)
-    odd = [{'filepath': f'odd-{text}.jpg', 'metadata': {'score': text, 'level': 41}} for text in ('NaN', 'Infinity')]
+    odd = [{'filepath': f'odd-{text}.jpg', 'metadata': {'level': 41}} for text in ('NaN', 'Infinity')]
     await datasets.add_samples(1, {'samples': odd}, user=USER)
+    # The texts in the number field put in by SQL, as an older release's writes left them: a write refuses them now.
+    for text in ('NaN', 'Infinity'):
+        await database.execute(
+            "UPDATE samples SET metadata = metadata || jsonb_build_object('score', $2::text) "
+            'WHERE dataset_id = 1 AND filepath = $1',
+            f'odd-{text}.jpg',
+            text,
+        )
     await run_refresh(database, 1)
 
 

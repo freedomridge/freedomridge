@@ -118,7 +118,11 @@ def test_new_fields_visible_without_statistics(registry_database):
 def test_cache_cannot_define_types_or_resurrect_fields(registry_database):
     async def scenario(database):
         await ingest([{'captured': '2026-01-01', 'mixed': 'word', 'cleared': 1, 'renamed': 1}])
-        await ingest([{'captured': 'invalid later value', 'mixed': '2026-01-01'}], prefix='later')
+        # A later text that is no datetime is refused: a write keeps a field's type.
+        with pytest.raises(HTTPException) as refused:
+            await ingest([{'captured': 'invalid later value', 'mixed': '2026-01-01'}], prefix='later')
+        assert refused.value.status_code == 422
+        await ingest([{'mixed': '2026-01-01'}], prefix='later')
         await datasets.clear_field(1, 'cleared', user=USER)
         await datasets.rename_field(1, 'renamed', datasets.FieldRenameRequest(new_name='new_name'), user=USER)
         await database.execute("""INSERT INTO dataset_field_stats (dataset_id, field_name, field_type, unique_values)

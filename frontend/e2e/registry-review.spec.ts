@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { adminLogin, apiFetch, promoteField } from './api';
 import { AUTH_STATE, expectTotal, expandField, fulfillFieldStats } from './helpers';
+import { plantMetadata } from './stored-values';
 
 test.use({ storageState: AUTH_STATE, viewport: { width: 1600, height: 1100 } });
 
@@ -251,11 +252,11 @@ test('embedding colors keep digit-only string identifiers categorical while numb
         await expect(panel.getByText('4.00', { exact: true })).toBeVisible();
         await expect(panel.getByText('0.00', { exact: true })).toBeVisible();
         for (const scores of [['N/A', 'Infinity', '', null, true], [0, 'N/A', 4, 'Infinity', '']]) {
-            for (const [index, sampleId] of sampleIds.entries()) {
-                await apiFetch(cookie, `/datasets/${datasetId}/samples/${sampleId}`, {
-                    method: 'PATCH', body: JSON.stringify({ metadata: { score: scores[index] } }),
-                });
-            }
+            // Values a number field's write refuses now (a write keeps a field's type), as a database holds them until
+            // its repair has run: put in by SQL (stored-values.ts), merged into each sample's metadata as a PATCH would.
+            await plantMetadata(cookie, datasetId, sampleIds.map((sample: number, index: number) => ({
+                sample, metadata: { score: scores[index] },
+            })));
             await page.reload();
             await expectTotal(page, 5);
             await expect(panel.getByTestId('embeddings-point-count')).toHaveText(/^5.*points/);

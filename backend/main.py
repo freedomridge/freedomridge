@@ -105,7 +105,7 @@ app.add_middleware(VersionHeaderMiddleware)
 async def coded_http_error(request: Request, exc: CodedHTTPException):
     return JSONResponse(
         status_code=exc.status_code,
-        content={'detail': exc.detail, 'code': exc.code},
+        content={'detail': exc.detail, 'code': exc.code, **exc.body},
         headers=exc.headers,
     )
 

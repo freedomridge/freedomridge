@@ -6,7 +6,15 @@ from typing import Any, Iterable
 
 from fastapi import HTTPException
 
-from .field_registry import EMPTIED_TO_FLAG, LOCAL_PREFIX, invalidate_values, lock_field_lifecycle, value_type
+from . import field_registry
+from .field_registry import (
+    EMPTIED_TO_FLAG,
+    LOCAL_PREFIX,
+    invalidate_values,
+    lock_field_lifecycle,
+    refuse_type_just_set,
+    value_type,
+)
 from .local_fields import LOCAL_TAGS, local_field
 
 NOT_A_MIRROR = "Only a mirror has fields of its own (@local.): on this dataset, add the field itself"
@@ -63,14 +71,16 @@ async def begin(connection, dataset_id: int, *, exclusive: bool = False) -> None
     await lock_field_lifecycle(connection, dataset_id, exclusive=exclusive, wait=not exclusive)
 
 
-async def register(connection, dataset_id: int, values: list) -> None:
+async def register(connection, dataset_id: int, values: list, judged: dict | None = None) -> dict[str, str]:
     """Register the local fields these written values name (dicts by name, without the prefix), as metadata fields
     are registered: a new field with the type its values have, and only an unknown type made concrete. (As
     field_registry.infer_fields, without its skip of system names: `@local.media_type` is a field of its own.)
     Every write touches the field's row, so a bulk job's walk that started before it sees a new xmin and leaves the
     field registered (bulk_jobs, unregister). Keep the update unconditional: it costs one dead tuple per write and
     makes two writers of one field wait on its row for a unit, both small on this table, and making it conditional
-    reopens that race. A private flag kept when the field went (unregister) is taken over, and stays."""
+    reopens that race. A private flag kept when the field went (unregister) is taken over, and stays.
+    Returns the fields' types by name (without the prefix). `judged`: the types the values were judged by
+    (declared_types, before the write, names without the prefix); as register_fields does with it."""
     kinds: dict[str, str] = {}
     for item in values:
         for name, value in item.items():
@@ -80,20 +90,32 @@ async def register(connection, dataset_id: int, values: list) -> None:
             elif inferred not in ('unknown', previous):
                 kinds[name] = 'string'
     if not kinds:
-        return
+        return {}
     names = sorted(kinds)
-    await connection.execute(
+    rows = await connection.fetch(
         """INSERT INTO dataset_fields (dataset_id, field_name, field_type, origin)
            SELECT $1, $2 || name, kind, 'local' FROM unnest($3::text[], $4::text[]) AS definitions(name, kind)
            ORDER BY name
            ON CONFLICT (dataset_id, field_name) DO UPDATE SET field_type = CASE
                WHEN dataset_fields.field_type = 'unknown' OR dataset_fields.origin = 'system' THEN EXCLUDED.field_type
-               ELSE dataset_fields.field_type END, origin = 'local'""",
+               ELSE dataset_fields.field_type END, origin = 'local'
+           RETURNING field_name, field_type""",
         dataset_id,
         LOCAL_PREFIX,
         names,
         [kinds[name] for name in names],
     )
+    declared = {row['field_name'].removeprefix(LOCAL_PREFIX): row['field_type'] for row in rows}
+    if judged is not None:
+        refuse_type_just_set(kinds, judged, declared, LOCAL_PREFIX)
+    return declared
+
+
+async def declared_types(connection, dataset_id: int, names: Iterable[str]) -> dict[str, str]:
+    """The types of these local fields (names without the prefix), which a write of them is judged by
+    (field_registry.judge, local)."""
+    types = await field_registry.declared_types(connection, dataset_id, [LOCAL_PREFIX + name for name in names])
+    return {name.removeprefix(LOCAL_PREFIX): kind for name, kind in types.items()}
 
 
 async def register_tags(connection, dataset_id: int, tags: list, user_id: int | None) -> None:
