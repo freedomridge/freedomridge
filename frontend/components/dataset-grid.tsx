@@ -226,6 +226,8 @@ export interface GridMore {
 
 interface Props {
     datasetId: number;
+    // false until the dataset's own record has answered: a failure shows as loading (lib/dataset-answer.ts)
+    datasetAnswered?: boolean;
     filters: ComplexFilter;
     filtersReady?: boolean;  // false: the filters' final shape is not known yet; send no count or page
     total: number;
@@ -321,7 +323,7 @@ function JumpBar({ fraction, total, onJump }: {
     );
 }
 
-export function DatasetGrid({ datasetId, filters, filtersReady = true, activeMediaField = 'filepath', activeOverlayFields = [], overlayConfigs, segmentationConfig, onSampleClick, selectedIds = [], selectAllActive = false, deselectedIds = [], onToggleSelection, onRangeSelection, sortBy, sortOrder, rankOrderIds, rankByParent, highlightBoxes, imageScale = 50, selectedPatches, onPatchSelect, gridPatchMode, gridSamplesRef, onTotalChange, onCountFailed, gridMoreRef }: Props) {
+export function DatasetGrid({ datasetId, datasetAnswered = true, filters, filtersReady = true, activeMediaField = 'filepath', activeOverlayFields = [], overlayConfigs, segmentationConfig, onSampleClick, selectedIds = [], selectAllActive = false, deselectedIds = [], onToggleSelection, onRangeSelection, sortBy, sortOrder, rankOrderIds, rankByParent, highlightBoxes, imageScale = 50, selectedPatches, onPatchSelect, gridPatchMode, gridSamplesRef, onTotalChange, onCountFailed, gridMoreRef }: Props) {
     const scrollRef = useRef<HTMLDivElement>(null);
     const [containerWidth, setContainerWidth] = useState(0);
     // Absolute sample index anchored at the top of the rendered window (moved by
@@ -581,9 +583,11 @@ export function DatasetGrid({ datasetId, filters, filtersReady = true, activeMed
     useEffect(() => {
         if (onTotalChange) onTotalChange(countData ?? null);
     }, [countData, onTotalChange]);
+    // A failure is shown once the dataset's own record has answered (lib/dataset-answer.ts): before that, it may be the
+    // refusal of a dataset the user can't open, which the page's one message is about to replace. Until then: loading.
     useEffect(() => {
-        if (onCountFailed) onCountFailed(countFailed);
-    }, [countFailed, onCountFailed]);
+        if (onCountFailed) onCountFailed(countFailed && datasetAnswered);
+    }, [countFailed, datasetAnswered, onCountFailed]);
 
     // --- Virtualized rows -----------------------------------------------------
     // Measure the scroll container so we can compute the real column count and the
@@ -683,7 +687,7 @@ export function DatasetGrid({ datasetId, filters, filtersReady = true, activeMed
         return () => clearTimeout(timer);
     }, [refusedPage, fetchPage]);
     const countProblem = countError ?? (isRescoringRefusal(countFailure) ? countFailure : null);
-    const unavailable = effectiveCount === 0 && !isEmpty
+    const unavailable = datasetAnswered && effectiveCount === 0 && !isEmpty
         ? (countProblem instanceof Error ? countProblem.message : null)
             ?? (firstPageError?.key === queryKeyStr ? firstPageError.message : null)
         : null;
@@ -726,7 +730,7 @@ export function DatasetGrid({ datasetId, filters, filtersReady = true, activeMed
             {windowed && !isEmpty && containerWidth > 0 && effectiveCount > 0 && (
                 <JumpBar fraction={posFraction} total={effectiveCount} onJump={jumpTo} />
             )}
-            {countFailed && effectiveCount > 0 && (
+            {countFailed && datasetAnswered && effectiveCount > 0 && (
                 <div data-testid="grid-count-failed" role="status" className="flex items-center gap-3 px-4 py-2 border-b border-zinc-800 bg-zinc-900/80 shrink-0 text-xs text-zinc-400">
                     <span className="text-amber-300/90">Couldn&apos;t count this view: {countError?.message}</span>
                     <span className="text-zinc-500">The rows keep loading as you scroll.</span>

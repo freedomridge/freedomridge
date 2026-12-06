@@ -52,6 +52,7 @@ import { useUser } from '@/contexts/UserContext';
 import { can, refusal } from '@/lib/access-level';
 import { readMediaFieldPick, rememberMediaFieldPick, shownMediaField } from '@/lib/media-field-pick';
 import { useLiveAddress } from '@/lib/runtime-config';
+import { datasetAnswered } from '@/lib/dataset-answer';
 
 import { LoadingScreen, ProtectedRoute } from '@/components/ProtectedRoute';
 import { Header } from '@/components/header';
@@ -395,7 +396,7 @@ function DatasetPageContent() {
     } = useFilters();
     const { addToast } = useToast();
 
-    const { data: dataset, error: datasetError, isFetchedAfterMount: datasetFetchedOnOpen } = useQuery({
+    const { data: dataset, error: datasetError, status: datasetStatus, isFetchedAfterMount: datasetFetchedOnOpen } = useQuery({
         queryKey: ['dataset', datasetId],
         queryFn: () => getDataset(datasetId!),
         enabled: !!datasetId,
@@ -405,6 +406,8 @@ function DatasetPageContent() {
         staleTime: 0,
         refetchOnWindowFocus: false,
     });
+    // Until the record has answered, a panel shows a failure of its own as loading (lib/dataset-answer.ts).
+    const answered = datasetAnswered(datasetId, datasetStatus);
     // The user's level in this dataset (backend/access.py): what it doesn't allow is disabled and says why.
     const level = dataset?.access_level;
     // Tagging takes tag: `tags`, and on a mirror its own `@local.tags` too.
@@ -1324,6 +1327,7 @@ function DatasetPageContent() {
                     <GridPanel
                         datasetId={datasetId!}
                         dataset={dataset}
+                        datasetAnswered={answered}
                         filters={withGrain(stagedFilters, g.grain, g.pivot, hasObjects)}
                         filtersReady={grainKnown || !stagedFilters.filters?.length}
                         grainMode={g.grain}
@@ -1505,6 +1509,7 @@ function DatasetPageContent() {
                         )}
                         <MapPanel
                             datasetId={datasetId!}
+                            datasetAnswered={answered}
                             filters={mapDisplayFilters}
                             regions={mapRegions}
                             regionsRestored={stagesRestored}
@@ -1530,6 +1535,7 @@ function DatasetPageContent() {
                     <div className="h-full w-full overflow-hidden bg-zinc-900">
                         <HistogramPanel
                             datasetId={datasetId!}
+                            datasetAnswered={answered}
                             schema={schema || []}
                             globalFilters={imageGrainFilters}
                             activeOverlayFields={activeOverlayFields}
@@ -1546,6 +1552,7 @@ function DatasetPageContent() {
                     <div className="h-full w-full overflow-hidden bg-zinc-900">
                         <DuplicatesPanel
                             datasetId={datasetId!}
+                            datasetAnswered={answered}
                             level={level}
                             hasObjects={hasObjects}
                             selectedIds={selectedIds}
@@ -1574,6 +1581,7 @@ function DatasetPageContent() {
                     <div className="h-full w-full overflow-hidden bg-zinc-900">
                         <ConceptsPanel
                             datasetId={datasetId!}
+                            datasetAnswered={answered}
                             level={level}
                             onSampleClick={(s) => openSampleView(s, null)}
                         />
@@ -1584,6 +1592,7 @@ function DatasetPageContent() {
                     <div className="h-full w-full overflow-hidden bg-zinc-900">
                         <SparseSamplePanel
                             datasetId={datasetId!}
+                            datasetAnswered={answered}
                             filters={imageGrainFilters}
                             onSelection={(ids) => {
                                 setSelectionSource('Sparse Sample');
@@ -1917,7 +1926,7 @@ function DatasetPageContent() {
                                     ? `${appliedCount} ${hasObjects ? 'images' : 'samples'}`
                                     : isRescoringRefusal(globalCountFailure)
                                         ? 'Waiting for concept scoring…'
-                                        : globalCountError ? 'Count unavailable' : 'Counting…'}
+                                        : globalCountError && answered ? 'Count unavailable' : 'Counting…'}
                             </div>
                         }
                         activeSearchId={lastSearch?.id ?? null}

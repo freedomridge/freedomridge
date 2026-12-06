@@ -64,6 +64,8 @@ interface MapPanelConfig {
 
 interface Props {
     datasetId: number;
+    // false until the dataset's own record has answered: a failure shows as loading (lib/dataset-answer.ts)
+    datasetAnswered?: boolean;
     filters?: ComplexFilter;
     onSelection: (ids: number[], polygon?: Feature | null) => void;
     selectedIds: number[];
@@ -78,6 +80,7 @@ interface Props {
 
 export function MapPanel({
     datasetId,
+    datasetAnswered = true,
     filters,
     onSelection,
     selectedIds,
@@ -670,9 +673,11 @@ export function MapPanel({
 
     if (!mounted) return <div className="h-full w-full bg-zinc-950" />;
 
+    // A failure before the dataset's own record has answered shows as loading (lib/dataset-answer.ts).
+    const failed = isError && datasetAnswered;
     return (
         <div ref={containerRef} className="h-full w-full min-h-0 relative group">
-            {!resp && isError && (
+            {!resp && failed && (
                 <div className="absolute inset-0 flex items-center justify-center bg-zinc-900/80 backdrop-blur-sm z-40">
                     <div className="text-center">
                         <p className="text-red-300 font-medium mb-3">Failed to load map data</p>
@@ -685,7 +690,7 @@ export function MapPanel({
                     </div>
                 </div>
             )}
-            {!resp && !isError && (
+            {!resp && !failed && (
                 <div className="absolute inset-0 flex items-center justify-center bg-zinc-900/80 backdrop-blur-sm z-40">
                     <div className="text-center">
                         <div className="w-12 h-12 border-4 border-cyan-500 border-t-transparent rounded-full animate-spin mx-auto mb-3"></div>

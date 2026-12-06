@@ -7,11 +7,13 @@ import { Crosshair2Icon, CheckIcon } from '@radix-ui/react-icons';
 
 interface SparseSamplePanelProps {
     datasetId: number;
+    // false until the dataset's own record has answered: a failure shows as loading (lib/dataset-answer.ts)
+    datasetAnswered?: boolean;
     filters: ComplexFilter;
     onSelection: (ids: number[]) => void;
 }
 
-export function SparseSamplePanel({ datasetId, filters, onSelection }: SparseSamplePanelProps) {
+export function SparseSamplePanel({ datasetId, datasetAnswered = true, filters, onSelection }: SparseSamplePanelProps) {
     const [selectedFields, setSelectedFields] = useState<Set<string>>(new Set());
     const [weights, setWeights] = useState<Record<string, number>>({});
     const [mode, setMode] = useState<'count' | 'percentage'>('count');
@@ -19,11 +21,13 @@ export function SparseSamplePanel({ datasetId, filters, onSelection }: SparseSam
     const [percentage, setPercentage] = useState(10);
     const [result, setResult] = useState<{ count: number; candidateCount: number; elapsed: number } | null>(null);
 
-    const { data: availableFields, isLoading } = useQuery({
+    const { data: availableFields, isLoading: fieldsLoading, isError } = useQuery({
         queryKey: ['sparse-sample-fields', datasetId],
         queryFn: () => getSparseSampleFields(datasetId),
         staleTime: 60_000,
     });
+    // A failure before the dataset's own record has answered shows as loading (lib/dataset-answer.ts).
+    const isLoading = fieldsLoading || (isError && !datasetAnswered);
 
     const mutation = useMutation({
         mutationFn: () => {

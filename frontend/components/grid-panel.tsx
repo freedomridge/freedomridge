@@ -53,6 +53,8 @@ export function readGridSort(datasetId: number): { by?: string; order?: 'asc' | 
 interface GridPanelProps {
     datasetId: number;
     dataset: Dataset | undefined;
+    // false until the dataset's own record has answered: a failure shows as loading (lib/dataset-answer.ts)
+    datasetAnswered?: boolean;
     filters: ComplexFilter;
     filtersReady?: boolean;  // false: the filters' final shape is not known yet; hold the grid's requests
     grainMode?: 'image' | 'object';  // 'object' shows per-detection crop rows (the patch view)
@@ -104,6 +106,7 @@ interface GridPanelProps {
 export function GridPanel({
     datasetId,
     dataset,
+    datasetAnswered = true,
     filters,
     filtersReady = true,
     grainMode = 'image',
@@ -574,6 +577,7 @@ export function GridPanel({
             <div className="flex-1 overflow-hidden">
                 <DatasetGrid
                     datasetId={datasetId}
+                    datasetAnswered={datasetAnswered}
                     filters={filters}
                     filtersReady={filtersReady}
                     total={0}
