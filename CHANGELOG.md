@@ -180,6 +180,12 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   storage's length before it is used: files already damaged heal on their first read. A stop or a restart no longer
   leaves temporary files behind in the cache, and a browser leaving early no longer makes a later request for another
   image fail with 502.
+- **A dataset you may not open, or one that doesn't exist, shows only its one message.** Its panels are refused too,
+  and a refusal that came back before the dataset's own showed for a moment: the grid's panel with "Access denied for
+  this dataset", a line about a job and a Retry button that could not help, the histogram's and the map's Retry, the
+  duplicates' failure, "Count unavailable" in the top bar. A panel now shows a failure of its own only once the
+  dataset itself has answered; until then it shows that it is loading. On a dataset you can open, a panel's failure
+  shows as before. The panels ask for what they need as they did, at once.
 
 ## 3.0.0 (2026-11-27)
 
