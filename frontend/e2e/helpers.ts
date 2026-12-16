@@ -1,5 +1,5 @@
 import path from 'path';
-import { BrowserContext, Locator, Page, Route, expect } from '@playwright/test';
+import { APIRequestContext, APIResponse, BrowserContext, Locator, Page, Route, expect } from '@playwright/test';
 import { readState } from './api';
 
 export const AUTH_STATE = path.join(__dirname, '.auth-state.json');
@@ -16,6 +16,24 @@ export async function retryOnReset<T>(send: () => Promise<T>): Promise<T> {
     } catch (error) {
         if (!/ECONNRESET|socket hang up/.test(String(error))) throw error;
         return await send();
+    }
+}
+
+/**
+ * Creates a dataset through a spec's request context, as a person would: a 503 with Retry-After (another spec's index
+ * build or a database cleanup holds the locks a new dataset needs, and the answer names it) is asked again for up to
+ * 45 s, as apiFetch does, each time with its detail in the test output. Still refused after that, it throws with the
+ * last detail. Any other answer is returned as it is.
+ */
+export async function postDataset(request: APIRequestContext, data: Record<string, unknown>): Promise<APIResponse> {
+    const retryUntil = Date.now() + 45_000;
+    for (;;) {
+        const response = await request.post('/api/datasets', { data });
+        if (response.status() !== 503 || !response.headers()['retry-after']) return response;
+        const detail = await response.text();
+        if (Date.now() > retryUntil) throw new Error(`POST /api/datasets -> 503 for 45 s; the last answer: ${detail}`);
+        console.log(`POST /api/datasets -> 503, asking again: ${detail}`);
+        await new Promise(resolve => setTimeout(resolve, 1_000));
     }
 }
 
