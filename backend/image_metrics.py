@@ -36,6 +36,10 @@ How it runs:
   large, for memory or time, or undecodable), so no sample fails the run.
 - Its last step asks the ordinary statistics refresh and waits up to STATISTICS_WAIT_SECONDS for the pass that covers
   its last write, so the sidebar shows the numbers' ranges when the run ends; then it ends all the same.
+- A compute worker started with this kind (python -m fridge.worker --kinds map_refit,image_metrics) that is free and
+  may take the run is offered a unit in place of the server's, computes it on its own machine and answers; the server
+  checks the answer and writes it as its own. An offer no worker claims within OFFER_SECONDS, and any unit a worker
+  does not answer, the server computes ("A compute worker's units", below).
 
 The result counts each of the run's samples once, by the first of these that applies: gone, too large, could not be
 read where the header shows it (Pillow's size guard: never waited for), short of memory, could not be read otherwise
@@ -45,6 +49,8 @@ alone; and says how many of the dataset are video or audio and whether the range
 
 import asyncio
 import copy
+import json
+import math
 import multiprocessing
 import os
 import signal
@@ -54,6 +60,7 @@ import uuid
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 import asyncpg
@@ -62,11 +69,32 @@ from . import field_types, image_metrics_compute, job_queue, job_wait, media_rea
 from .api_errors import CodedHTTPException
 from .field_registry import invalidate_values, register_fields
 from .job_runner import StepResult
+from .map_artifacts import LocalArtifactStore
 
 KIND = 'image_metrics'
+# A compute worker's units (contract g14b). An offer waits OFFER_SECONDS for a worker's claim, counted on the
+# database's clock from the later of the job's available_at and updated_at; then a server runner takes the unit back
+# (job_queue.claim_job, through POLICY: built from it once, here). After an offer that ended without an accepted
+# answer, no unit of the run is offered for OFFER_PAUSE_SECONDS. A worker computes a unit for about
+# WORKER_UNIT_SECONDS; a link to an object lives LINK_SECONDS at most; SERVER_READS reads through the server go at once
+# (routers/workers.py: the pool of those reads, made from it). Each but OFFER_SECONDS is read where it is used.
+OFFER_SECONDS = 60
+OFFER_PAUSE_SECONDS = 600
+WORKER_UNIT_SECONDS = 60
+LINK_SECONDS = 600
+# One (contract g14b, 9.4, measured on two CPUs with 3 MP photos): a worker reading through the server back to back,
+# one read at a time, slows a page's thumbnail by 6% (p95 12%), its reads' threads at the lowest CPU priority
+# (routers/workers.py); at normal priority it was 13% to 19%, and more at two or four at once.
+SERVER_READS = 1
 # A unit aims at UNIT_SECONDS. Its own deadline (unit_deadline) is a little under the limit for one unit here: a unit
 # that reaches it with images still being computed ends those processes and fails its try, naming them (10.7).
-POLICY = job_queue.JobPolicy(max_unit_seconds=120, max_failures=6, retry_seconds=5, max_retry_seconds=300)
+POLICY = job_queue.JobPolicy(
+    max_unit_seconds=120,
+    max_failures=6,
+    retry_seconds=5,
+    max_retry_seconds=300,
+    compute_offer_seconds=OFFER_SECONDS,
+)
 LANE = 'background'
 
 # The eight numbers, in the order compute_image_metrics gives them.
@@ -995,6 +1023,8 @@ def _result(job: dict, checkpoint: dict, ranges: str) -> dict:
     counts = checkpoint['counts']
     total = max(job['args']['total'], checkpoint['examined'])
     found = checkpoint['examined'] - checkpoint['vanished']
+    # How many answers of compute workers were refused, and the last reason (rule 7.3): only when one was.
+    refused = {'answers_refused': dict(checkpoint['answers_refused'])} if 'answers_refused' in checkpoint else {}
     return {
         'computed': counts['computed'],
         'had_numbers': counts['had_numbers'],
@@ -1007,6 +1037,7 @@ def _result(job: dict, checkpoint: dict, ranges: str) -> dict:
         'video_or_audio': job['args']['video_or_audio'],
         'named': checkpoint['named'],
         'ranges': ranges,
+        **refused,
     }
 
 
@@ -1199,6 +1230,378 @@ async def _suspects_unit(
     return _step_result(job, checkpoint, examined, outcomes, recompute, suspects, waits=wait is not None)
 
 
+# --- A compute worker's units (contract g14b) -----------------------------------------------------------------------
+#
+# Where the run would start a unit of its own (no statistics wait, no suspects owed), a free compute worker that may
+# take the run (compute_launcher.free_workers, for this kind), and no offer ended without an accepted answer in the
+# last OFFER_PAUSE_SECONDS: the step scans up to UNIT_SAMPLES candidates from the cursor, decides those it decides
+# without reading, writes the unit's file (UNIT_FILE in the job's work folder) and is published placed for compute,
+# released, the offer named in the checkpoint (`offer`: its number, the job's attempt, how many samples to read). The
+# claim of a worker is the offer's only while no other claim came since (runs_remotely). A worker's answer (ANSWER_FILE)
+# is checked when it completes (finish_answer): accepted, the job goes back to the server, whose step writes it through
+# the one write (_publish), the cursor moved to the answer's `through`; refused, the job goes back to the server
+# (AnswerRefused, rule 4.2). Any other way the offer ends leaves the offer unanswered in the checkpoint; the server's
+# next step records when it ended (`offer_ended_at`, the database's clock: _offer_ended, the one writer of it) and the
+# step after computes a unit of its own. The files go after the publication that moved the cursor committed: at the
+# start of the next step without an offer.
+
+UNIT_FILE = 'unit.json'
+ANSWER_FILE = 'answer.json'
+REMOTE_INPUTS = (UNIT_FILE,)
+REMOTE_OUTPUTS = (ANSWER_FILE,)
+OFFERED_MESSAGE = 'Offered to a compute worker'
+WORKER_MESSAGE = 'A compute worker is computing'
+# The answer's bound (rule 6.3): a sample's entry is at most about 360 bytes as JSON (measured: eight numbers of up to
+# 24 characters each with their names, and a ten-digit id); with room for its layout.
+ANSWER_BYTES_PER_SAMPLE = 512
+ANSWER_BYTES = 4096
+_ENTRIES = ('computed', 'too_large', 'short_of_memory', 'not_read')
+_NOT_READ = ('missing', 'refused', 'size_guard', 'undecodable', 'unidentified')
+
+
+class AnswerRefused(ValueError):
+    """A compute worker's answer that is not written (rules 7.1, 7.3): `reason` says why, and `checkpoint` is the job's
+    with the refusal counted, to publish as the job goes back to the server."""
+
+    def __init__(self, reason: str, checkpoint: dict):
+        super().__init__(reason)
+        self.reason, self.checkpoint = reason, checkpoint
+
+
+class _Refusal(Exception):
+    """Why an answer, or the unit it answers, can't be written."""
+
+
+def _work(job_id: Any) -> Path:
+    return LocalArtifactStore().work_dir(job_id)
+
+
+def runs_remotely(job: dict) -> bool:
+    """Whether a compute worker's claim of the job takes its offer (rule 3.1): the checkpoint names an offered,
+    unanswered unit and no claim took the job between the offer and this one (the offer records the job's attempt,
+    and each claim raises it by one). Otherwise the claim gives the job straight back to the server."""
+    offer = (job.get('checkpoint') or {}).get('offer')
+    return isinstance(offer, dict) and 'answer' not in offer and job['attempt'] == offer['attempt'] + 1
+
+
+def answer_limit(job: dict, name: str) -> int:
+    """The most bytes the offered unit's answer may have (rule 6.3)."""
+    offer = (job.get('checkpoint') or {}).get('offer') or {}
+    return ANSWER_BYTES + ANSWER_BYTES_PER_SAMPLE * int(offer.get('samples', 0))
+
+
+def _unit(folder: Path, offer: Any) -> dict:
+    """The offered unit's file, when it is the offer's (its number) and readable."""
+    try:
+        unit = json.loads((folder / UNIT_FILE).read_bytes())
+    except (OSError, ValueError):
+        raise _Refusal("the unit's file is gone") from None
+    if not isinstance(offer, dict) or not isinstance(unit, dict) or unit.get('unit') != offer.get('unit'):
+        raise _Refusal("the unit's file is not the offered unit's")
+    return unit
+
+
+# The ids a unit asks to read, by (job, unit, the file's change time): the links and reads routes ask at every call.
+_READS: dict[tuple, frozenset[int]] = {}
+
+
+def unit_reads(job: dict) -> frozenset[int]:
+    """The samples the offered unit asks to read (rules 8.2, 9.1), from its file; none when it is gone."""
+    offer = (job.get('checkpoint') or {}).get('offer')
+    folder = _work(job['id'])
+    try:
+        key = (str(job['id']), (offer or {}).get('unit'), (folder / UNIT_FILE).stat().st_mtime_ns)
+    except OSError:
+        return frozenset()
+    if key not in _READS:
+        try:
+            ids = frozenset(_unit(folder, offer)['ids'])
+        except _Refusal:
+            return frozenset()
+        while len(_READS) >= 32:
+            _READS.pop(next(iter(_READS)))
+        _READS[key] = ids
+    return _READS[key]
+
+
+def _whole(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _size(sample_id: int, body: dict) -> dict:
+    """An entry's pixels, or its bytes where it gives no pixels, as the server's own outcome carries them."""
+    if not all(body[key] is None or _whole(body[key]) for key in ('pixels', 'bytes')):
+        raise _Refusal(f'sample {sample_id}: pixels and bytes are whole numbers or null')
+    return {'pixels': body['pixels']} if body['pixels'] is not None else {'bytes': body['bytes']}
+
+
+def _entry(sample_id: int, entry: Any) -> tuple[dict, Optional[str]]:
+    """One answer entry (16.2) as the server's own outcome, with storage's code where it was refused; an entry not
+    identified as an image stays {'kind': 'unidentified'} until the sample's media type decides it (rule 6.2)."""
+    if not isinstance(entry, dict) or len(entry) != 1 or next(iter(entry)) not in _ENTRIES:
+        raise _Refusal(f'sample {sample_id}: an entry is one of {", ".join(_ENTRIES)}')
+    ((kind, body),) = entry.items()
+    keys = {
+        'computed': set(EIGHT),
+        'too_large': {'reason', 'pixels', 'bytes'},
+        'short_of_memory': {'needed', 'free', 'pixels', 'bytes'},
+        'not_read': {'cause', 'code'},
+    }[kind]
+    if not isinstance(body, dict) or set(body) != keys:
+        raise _Refusal(f"sample {sample_id}: {kind} has exactly the keys {', '.join(sorted(keys))}")
+    if kind == 'computed':
+        values = {}
+        for name in EIGHT:
+            value = body[name]
+            try:
+                number = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else math.nan
+            except OverflowError:
+                number = math.nan
+            if not math.isfinite(number):
+                raise _Refusal(f'sample {sample_id}: {name} is not a finite number')
+            values[name] = number
+        return {'kind': 'computed', 'values': values}, None
+    if kind == 'too_large':
+        if body['reason'] not in ('memory', 'time'):
+            raise _Refusal(f'sample {sample_id}: too_large has the reason memory or time')
+        return {'kind': 'too_large', **_size(sample_id, body), 'reason': body['reason']}, None
+    if kind == 'short_of_memory':
+        if not (_whole(body['needed']) and _whole(body['free'])):
+            raise _Refusal(f'sample {sample_id}: short_of_memory has whole numbers needed and free')
+        return {
+            'kind': 'short_of_memory',
+            'needed': body['needed'],
+            'free': body['free'],
+            **_size(sample_id, body),
+        }, None
+    cause, code = body['cause'], body['code']
+    if cause not in _NOT_READ or not (code is None or (cause == 'refused' and isinstance(code, str))):
+        raise _Refusal(f"sample {sample_id}: not_read has a cause of {', '.join(_NOT_READ)}, a code only when refused")
+    if cause == 'unidentified':
+        return {'kind': 'unidentified'}, None
+    return _unread(cause), code if cause == 'refused' else None
+
+
+def _named(ids: list) -> str:
+    return ', '.join(str(i) for i in ids[:5]) + (', ...' if len(ids) > 5 else '')
+
+
+def _checked(unit: dict, data: bytes) -> tuple[int, dict[int, dict]]:
+    """(through, each sample's outcome) of an answer to `unit` (rule 7.1), or _Refusal: `through` one of the unit's
+    ids, an entry for exactly each of the unit's ids up to it, each of 16.2's shapes; and not every read refused the
+    same way (rule 7.3: more than one read, each refused, one code)."""
+    try:
+        answer = json.loads(data)
+    except (ValueError, RecursionError):
+        raise _Refusal('the answer is not JSON') from None
+    if not isinstance(answer, dict) or set(answer) != {'through', 'samples'} or not isinstance(answer['samples'], dict):
+        raise _Refusal('the answer is {"through": <id>, "samples": {"<id>": <entry>, ...}}')
+    through, samples = answer['through'], answer['samples']
+    if not isinstance(through, int) or isinstance(through, bool) or through not in set(unit['ids']):
+        raise _Refusal(f"through ({str(through)[:30]}) is not one of the unit's ids")
+    expected = [i for i in unit['ids'] if i <= through]
+    named = {str(i) for i in expected}
+    extra, missing = sorted(set(samples) - named), [i for i in expected if str(i) not in samples]
+    if extra:
+        raise _Refusal(f"the answer has samples that are not the unit's up to through: {_named(extra)[:200]}")
+    if missing:
+        raise _Refusal(f'the answer lacks samples of the unit up to through: {_named(missing)}')
+    outcomes, codes = {}, []
+    for sample_id in expected:
+        outcomes[sample_id], code = _entry(sample_id, samples[str(sample_id)])
+        codes.append(code)
+    if len(codes) > 1 and None not in codes and len(set(codes)) == 1:
+        raise _Refusal(
+            f'every read of the answer was refused the same way ({str(codes[0])[:100]}): links or keys refused, which '
+            "says nothing of the server's own reads",
+        )
+    return through, outcomes
+
+
+def _answer(path: Path, limit: int) -> bytes:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        raise _Refusal('no answer was uploaded') from None
+    if size > limit:
+        raise _Refusal(f'the answer has {size} bytes, over its bound of {limit}')
+    return path.read_bytes()
+
+
+def finish_answer(job: dict, staged: Path, result: Any) -> dict:
+    """A compute worker's `complete` (routers/workers.py, RemoteKind.finish), in a thread: the answer staged in
+    `staged` checked against the unit's file before anything is written (rule 7.1). Accepted: the checkpoint that names
+    it, for the server's step to write. Otherwise AnswerRefused, with the refusal counted in the checkpoint (rule 4.2):
+    the offer stays unanswered, so the server computes the unit itself."""
+    checkpoint = copy.deepcopy(job['checkpoint'] or {})
+    offer = checkpoint.get('offer')
+    try:
+        if not isinstance(offer, dict) or 'answer' in offer:
+            raise _Refusal('this job has no unit waiting for an answer')
+        _checked(_unit(staged.parent, offer), _answer(staged / ANSWER_FILE, answer_limit(job, ANSWER_FILE)))
+    except _Refusal as refusal:
+        reason = str(refusal)
+        count = int((checkpoint.get('answers_refused') or {}).get('count', 0)) + 1
+        raise AnswerRefused(reason, {**checkpoint, 'answers_refused': {'count': count, 'last_reason': reason}})
+    offer['answer'] = staged.name
+    return checkpoint
+
+
+def _write_unit(job_id: Any, unit: dict) -> None:
+    folder = _work(job_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    written = folder / f'.{UNIT_FILE}.{uuid.uuid4().hex}'
+    written.write_text(json.dumps(unit))
+    os.replace(written, folder / UNIT_FILE)
+
+
+async def _now(pool: Any) -> float:
+    return float(await pool.fetchval('SELECT extract(epoch FROM clock_timestamp())::float8'))
+
+
+async def _offer(pool: Any, job: dict, checkpoint: dict, recompute: bool) -> Optional[StepResult]:
+    """The unit offered to a compute worker (rules 1.1 to 2.3), or None where the server computes it as today: no free
+    worker that may take the run, an offer that ended without an accepted answer in the last OFFER_PAUSE_SECONDS, or
+    nothing to read. A sample waiting for memory (10.1) is where it starts: the offer drops the server's wait."""
+    from . import compute_launcher
+
+    ended = checkpoint.get('offer_ended_at')
+    if ended is not None and await _now(pool) - ended < OFFER_PAUSE_SECONDS:
+        return None
+    if not await compute_launcher.free_workers(pool, [job], (KIND,)):
+        return None
+    dataset_id = job['dataset_id']
+    rules = media_read.once_a_bucket()  # one read of the storage configurations a bucket in an offer
+    ahead = set(checkpoint.get('ahead', []))
+    scanned = checkpoint['cursor']
+    candidates: list[int] = []
+    decided: dict[str, dict] = {}
+    reads: list[int] = []
+    while len(candidates) < UNIT_SAMPLES:
+        limit = min(_WINDOW, UNIT_SAMPLES - len(candidates))
+        rows = await pool.fetch(
+            f"""SELECT id, filepath, media_type, {_KINDS_SQL} FROM samples
+                WHERE dataset_id = $1 AND id > $3 AND id <= $4 AND media_type = ANY($5::text[])
+                ORDER BY id LIMIT $6""",
+            dataset_id,
+            list(EIGHT),
+            scanned,
+            job['barrier']['max_id'],
+            list(RUN_KINDS),
+            limit,
+            timeout=POLICY.max_unit_seconds,
+        )
+        for sample in rows:
+            scanned = sample['id']
+            if sample['id'] in ahead:
+                continue
+            candidates.append(sample['id'])
+            missing, other = _held(sample['kinds'])
+            if not recompute and not missing:  # nothing to write: not read
+                decided[str(sample['id'])] = {'kind': 'holds_something_else' if other else 'had_numbers'}
+                continue
+            try:
+                await media_read.locate(dataset_id, sample['filepath'], source=pool, rules=rules)
+            except media_read.RemotePath:
+                decided[str(sample['id'])] = _unread('remote_path')
+            except (media_read.NotAllowed, media_read.UnsafePath):
+                decided[str(sample['id'])] = _unread('not_allowed')
+            except media_read.MalformedPath:  # no bucket or no key: no object
+                decided[str(sample['id'])] = _unread('missing')
+            else:
+                reads.append(sample['id'])
+        if len(rows) < limit:
+            break
+    if not reads:  # every candidate decided without reading: the server's unit publishes them as today
+        return None
+    number = checkpoint.get('offers', 0) + 1
+    unit = {
+        'unit': number,
+        'ids': reads,
+        'seconds': WORKER_UNIT_SECONDS,
+        'image_seconds': unit_deadline(),
+        'memory_wait_seconds': MEMORY_WAIT_SECONDS,
+        'server_reads': SERVER_READS,
+        # The server's own, which a worker ignores: the candidates in order, and what the offer decided without reading.
+        'candidates': candidates,
+        'decided': decided,
+    }
+    await asyncio.to_thread(_write_unit, job['id'], unit)
+    checkpoint.pop('waiting', None)
+    checkpoint['offers'] = number
+    checkpoint['offer'] = {'unit': number, 'attempt': job['attempt'], 'samples': len(reads)}
+    total = max(job['args']['total'], checkpoint['examined'])
+    return StepResult(
+        checkpoint=checkpoint,
+        done=checkpoint['examined'],
+        total=total,
+        message=OFFERED_MESSAGE,
+        placement='compute',
+    )
+
+
+async def _answered(pool: Any, job: dict, checkpoint: dict, recompute: bool) -> Optional[StepResult]:
+    """An accepted answer written (rule 7.4): the unit's samples up to `through` read again and written through the one
+    write, with the outcomes the offer decided before `through`; the cursor moves to `through`. None where the files are
+    gone (7.8): the unit is then the server's."""
+    offer = checkpoint['offer']
+    folder = _work(job['id'])
+    try:
+        unit = await asyncio.to_thread(_unit, folder, offer)
+        data = await asyncio.to_thread(_answer, folder / offer['answer'] / ANSWER_FILE, answer_limit(job, ANSWER_FILE))
+        through, answered = _checked(unit, data)
+    except _Refusal:
+        return None
+    candidates = [i for i in unit['candidates'] if i <= through]
+    rows = await pool.fetch(
+        f'SELECT id, filepath, media_type, {_KINDS_SQL} FROM samples WHERE dataset_id = $1 AND id = ANY($3::int[])',
+        job['dataset_id'],
+        list(EIGHT),
+        candidates,
+        timeout=POLICY.max_unit_seconds,
+    )
+    found = {row['id']: row for row in rows}
+    examined: list[Any] = []
+    outcomes: dict[int, dict] = {}
+    for sample_id in candidates:
+        # One deleted since the offer is examined and found gone at writing, as a server unit's is.
+        sample = found.get(sample_id) or {'id': sample_id, 'filepath': None, 'media_type': None, 'kinds': []}
+        outcome = answered.get(sample_id) or unit['decided'][str(sample_id)]
+        if outcome['kind'] == 'unidentified':  # rule 6.2, as the server's own unit decides it
+            outcome = {'kind': 'not_an_image'} if sample['media_type'] == 'unknown' else _unread('undecodable')
+        examined.append(sample)
+        outcomes[sample_id] = outcome
+    del checkpoint['offer']
+    checkpoint['cursor'] = through
+    if 'ahead' in checkpoint:
+        checkpoint['ahead'] = [i for i in checkpoint['ahead'] if i > through]
+        if not checkpoint['ahead']:
+            del checkpoint['ahead']
+    checkpoint['examined'] += len(examined)
+    return _step_result(job, checkpoint, examined, outcomes, recompute)
+
+
+async def _offer_ended(pool: Any, job: dict, checkpoint: dict) -> StepResult:
+    """An offer that ended without an accepted answer (rules 4.2 to 4.6), or whose files are gone (7.8), found by the
+    server's step: its end recorded first, from the database's clock, in a step that writes only the checkpoint
+    (17.13: the one writer of the pause's start). The next step computes the server's own unit from the cursor, and no
+    unit is offered for OFFER_PAUSE_SECONDS from that end (4.9); whatever that unit does cannot undo the record."""
+    del checkpoint['offer']
+    checkpoint['offer_ended_at'] = await _now(pool)
+    total = max(job['args']['total'], checkpoint['examined'])
+    return StepResult(
+        checkpoint=checkpoint,
+        done=checkpoint['examined'],
+        total=total,
+        message=_progress_message(checkpoint['examined'], total),
+    )
+
+
+def _remove_unit_files(job_id: Any) -> None:
+    """A unit's files, once the publication that wrote it (or the server's unit in its place) committed (rule 7.8)."""
+    LocalArtifactStore().remove_work(job_id)
+
+
 def handler(pool: Any):
     async def step(job: dict) -> StepResult:
         dataset_id, args = job['dataset_id'], job['args']
@@ -1206,7 +1609,20 @@ def handler(pool: Any):
         if 'statistics' in checkpoint:
             return await _statistics_step(pool, job, checkpoint)
         recompute = bool(args.get('recompute'))
+        offer = checkpoint.get('offer')
+        if offer is not None:
+            if 'answer' in offer:
+                written = await _answered(pool, job, checkpoint, recompute)
+                if written is not None:
+                    return written
+            return await _offer_ended(pool, job, checkpoint)
+        if _work(job['id']).is_dir():
+            await asyncio.to_thread(_remove_unit_files, job['id'])
         suspects = _suspects(job, checkpoint)
+        if not suspects:
+            offered = await _offer(pool, job, checkpoint, recompute)
+            if offered is not None:
+                return offered
         decided: dict[int, dict] = {}  # by sample id: one whose wait for memory ran out (10.1)
         free: Optional[int] = None
         if 'waiting' in checkpoint:

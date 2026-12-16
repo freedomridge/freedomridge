@@ -13,6 +13,16 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ### Added
 
+- **A compute worker can compute image metrics** ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#image-metrics)).
+  A worker started with `python -m fridge.worker --kinds map_refit,image_metrics`, connected and free, whose owner may
+  edit the dataset, takes a run's units over from the server, so a run of days on a small server takes about an hour
+  on a machine with many cores. The server checks each answer and writes it as its own, and computes any unit no
+  worker takes within a minute or a worker stops or loses. Objects in S3 and MinIO reach the worker by links signed for
+  that object alone that live ten minutes at most; local files and `gcs` go through the server. Nothing changes on a
+  deployment until such a worker connects: the job runner computes image metrics whatever `JOB_RUNNER_PLACEMENTS` says
+  (it governs map re-fits only), a worker started without the kind takes map re-fits only, as before, and on-demand
+  machines never take image metrics. A worker registered for image metrics alone does not count as one that can run
+  a map re-fit (a queued re-fit's lane, its 12 hours, "nothing can run a map re-fit").
 - **The Schedules tab says when nothing can run a map re-fit**
   ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#sizing)). Where compute work is left to compute workers, no
   worker is connected and on-demand workers are off, Run now answered "Queued" and nothing ever ran the job. Now the

@@ -17,10 +17,16 @@ model explainer, is built on the same pattern.
 | Token | `api_tokens.scope = 'worker'` | `api_tokens.scope = 'follower'`, bound to the first installation that used it | the follower's token |
 | How it gets work | claims a job and holds a lease | polls a change feed per dataset | long-polls for searches (pending, claimed, then answered, failed or cancelled) |
 | Liveness | heartbeat on the worker row | `followers.last_seen_at`. `follower_datasets.acked_txid` is progress per dataset, and bounds how long the change logs are kept | the primary waits a fixed time (30 seconds) for an answer |
-| What it may do | whatever its owner may do on the job's dataset | Per dataset: read its samples, vectors, coordinates, fields and settings. Send tag and view changes back when `tags` or `views` is `both`, acting as its account, which deletes only the views it made. Get the images when `images` is true. Its own (`@local.`) fields never leave it | Answer searches the primary queued for datasets it follows, with the primary's sample ids only. The primary shows rows from its own tables under the asking user's access, so the follower is trusted for ids and nothing more |
+| What it may do | whatever its owner may do on the job's dataset; for a unit of image metrics it holds, read the unit's images by links that expire (below) | Per dataset: read its samples, vectors, coordinates, fields and settings. Send tag and view changes back when `tags` or `views` is `both`, acting as its account, which deletes only the views it made. Get the images when `images` is true. Its own (`@local.`) fields never leave it | Answer searches the primary queued for datasets it follows, with the primary's sample ids only. The primary shows rows from its own tables under the asking user's access, so the follower is trusted for ids and nothing more |
 
 All three are pull-only: the server never connects to the remote party. A shared request channel would have to keep
 that property.
+
+Links that expire (2026-12, image metrics on a compute worker): a worker holding a unit asks the server for links to
+the unit's objects in S3 or MinIO, each signed for that one object and living ten minutes at most, and never past the
+keys that signed it. Every call is checked (the live lease, the owner's edit on the dataset, the unit's own ids), and
+links are never stored or logged. What a link escapes: it keeps working for its life even if the worker's token is
+revoked or its owner loses access in that time. The worker's token still opens nothing but the worker routes.
 
 ## The decision
 

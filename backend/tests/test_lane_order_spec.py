@@ -329,8 +329,9 @@ class _RunnerHandlers(Exception):
 
 def test_13_pin_every_kind_queued_for_compute_today_is_one_the_server_runner_runs(monkeypatch):
     """Rule 2, test 13's pin, the server's side: the only code that queues work for compute (a `placement='compute'`
-    in a call) is the map re-fit's, and the server's runner has a handler for the map re-fit (the handlers the job
-    service starts its runner with)."""
+    in a call) is the map re-fit's and the image metrics run's (contract g14b, rule 2.2 and 17.17: a run places its
+    offers for compute), and the server's runner has a handler for both kinds (the handlers the job service starts
+    its runner with)."""
     backend = Path(job_queue.__file__).parent
     queuing = set()
     for path in sorted(backend.rglob('*.py')):
@@ -340,7 +341,7 @@ def test_13_pin_every_kind_queued_for_compute_today_is_one_the_server_runner_run
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Call) and any(_compute(keyword) for keyword in node.keywords):
                 queuing.add(where.as_posix())
-    assert queuing == {Path(map_refit.__file__).name}
+    assert queuing == {Path(map_refit.__file__).name, 'image_metrics.py'}
 
     given = {}
 
@@ -360,7 +361,7 @@ def test_13_pin_every_kind_queued_for_compute_today_is_one_the_server_runner_run
     monkeypatch.delenv('JOB_RUNNER_PLACEMENTS', raising=False)
     monkeypatch.setattr(job_service, 'local_runner', local_runner)
     asyncio.run(start())
-    assert REFIT in given['handlers']
+    assert {REFIT, 'image_metrics'} <= set(given['handlers'])
 
 
 def test_13_pin_a_compute_worker_takes_a_map_refit_queued_for_compute(registry_database, monkeypatch):

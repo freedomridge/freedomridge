@@ -24,7 +24,7 @@ def start() -> None:
     """Each process's start: the lowest CPU priority, Pillow's size guard off, the SDK loaded."""
     try:
         os.nice(19)
-    except OSError:  # a platform without it: the priority stays as it is
+    except (OSError, AttributeError):  # a platform without it (Windows has no os.nice): the priority stays as it is
         pass
     from PIL import Image
 

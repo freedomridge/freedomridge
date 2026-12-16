@@ -59,7 +59,7 @@ RUNNABLE_KINDS: dict[str, frozenset[str]] = {
             'image_metrics',
         },
     ),
-    'compute': frozenset({'map_refit'}),
+    'compute': frozenset({'map_refit', 'image_metrics'}),
 }
 # The kinds claim_job's candidate read holds back while restore recovery is pending (its own list, written there).
 RESTORE_RECOVERY_KINDS = ('statistics', 'concept_scoring', 'duplicate_maintenance', 'concept_rescore', 'field_kinds')
@@ -134,9 +134,13 @@ _EARLIER_EXCLUSIVE_OWNED = """EXISTS(SELECT 1 FROM jobs owner
 # python/fridge/worker.py): 45 seconds. Busy, its job's heartbeat comes every JOB_HEARTBEAT_SECONDS (30). A shorter
 # window would hold and release a lane by turns.
 COMPUTE_WORKER_LIVE_SECONDS = 90
-# A compute worker live, or the on-demand launcher switched on (its saved setting, the one its schedule reads): what
-# can come to start a job queued for compute where the server's runner leaves compute work to compute workers.
+# A compute worker live that takes map re-fits, or the on-demand launcher switched on (its saved setting, the one its
+# schedule reads): what can come to start a job queued for compute where the server's runner leaves compute work to
+# compute workers. Only a map re-fit is ever queued for compute before it starts (a run of image metrics is offered
+# only after its start), so a worker registered for image metrics alone counts for nothing here; a row that records no
+# kinds counts, as compute_launcher.free_workers reads it.
 COMPUTE_REACHABLE = f"""(EXISTS(SELECT 1 FROM workers WHERE placement='compute'
+        AND (NOT capabilities ? 'kinds' OR capabilities->'kinds' ? 'map_refit')
         AND heartbeat_at>clock_timestamp()-{COMPUTE_WORKER_LIVE_SECONDS}*interval '1 second')
     OR COALESCE((SELECT enabled FROM compute_launcher), FALSE))"""
 # Something can start a job queued for compute: a server slot heard from in the last 60 seconds (as system status
@@ -232,10 +236,16 @@ class JobPolicy:
     max_failures: int = 5
     retry_seconds: float = 5
     max_retry_seconds: float = 300
+    # The seconds a step of this kind placed for compute is left to compute workers (an offer): a server runner's
+    # claim takes it back after them, whatever its placements (claim_job's `offered`). None: a step placed for compute
+    # is compute work as any other (a map re-fit's fit).
+    compute_offer_seconds: float | None = None
 
     def __post_init__(self):
         for duration in (self.max_unit_seconds, self.retry_seconds, self.max_retry_seconds):
             _seconds(duration)
+        if self.compute_offer_seconds is not None:
+            _seconds(self.compute_offer_seconds)
         if not isinstance(self.max_failures, int) or isinstance(self.max_failures, bool) or self.max_failures < 1:
             raise ValueError('max_failures must be a positive integer')
         if self.max_retry_seconds < self.retry_seconds:
@@ -416,13 +426,20 @@ async def claim_job(
     lease_seconds: float = 60,
     dataset_ids: Sequence[int] | None = None,
     unscoped: bool = True,
+    offered: Mapping[str, float] | None = None,
 ) -> Job | None:
     """Lease a slot without overtaking an unfinished operation in its dataset lane. `dataset_ids` limits it to
     jobs on those datasets (a remote worker's: what its owner can access), and then a job on no dataset only
-    with `unscoped`."""
+    with `unscoped`. `offered` is a server runner's: the kinds whose steps placed for compute are left to compute
+    workers for so many seconds (JobPolicy.compute_offer_seconds). Such a step is not read until those seconds have
+    passed on the database's clock since the later of its available_at and updated_at; then it is read whatever
+    `placements` say, and the statement that takes it places it for the server."""
     _seconds(lease_seconds)
     if not worker_id:
         raise ValueError('worker_id is required')
+    offered = dict(offered or {})
+    for seconds in offered.values():
+        _seconds(seconds)
     runnable = runnable_kinds()
     # In the candidate read, in the snapshot of its owners, a never-started job is a candidate only when no earlier job
     # holds it back, so a job held back is never one of the 32: its lane's head, or a job ahead of it that this claimer
@@ -436,6 +453,17 @@ async def claim_job(
     if kinds is None or not set(kinds) <= listed:
         unlisted = f"""(jobs.placement||':'||jobs.kind<>ALL($7::text[])
                        AND NOT EXISTS (SELECT 1 FROM {earlier_holds(_RUNNABLE.format(7), owned)}))"""
+    # Without `offered` the read is the one every claim made before offers were: its text, and so its plan.
+    scan, held, offers = list(placements), '', []
+    if offered:
+        if 'compute' not in scan:
+            scan.append('compute')
+        held = """
+                  AND CASE WHEN jobs.placement='compute' AND jobs.kind=ANY($9::text[])
+                      THEN GREATEST(jobs.available_at,jobs.updated_at)<=clock_timestamp()
+                           -($10::float8[])[array_position($9::text[],jobs.kind)]*interval '1 second'
+                      ELSE jobs.placement=ANY($8::text[]) END"""
+        offers = [list(placements), list(offered), [float(seconds) for seconds in offered.values()]]
     async with _transaction(pool) as connection:
         recovering = await connection.fetchval('SELECT restored_work_pending()')
         await connection.execute(
@@ -491,7 +519,7 @@ async def claim_job(
                 lanes AS ({WAITING_LANES}),
                 heads AS MATERIALIZED ({heads})
                 SELECT {JOB_COLUMNS} FROM {JOB_TABLE}
-                WHERE placement=ANY($1::text[]) AND ($2::text[] IS NULL OR kind=ANY($2::text[]))
+                WHERE placement=ANY($1::text[]) AND ($2::text[] IS NULL OR kind=ANY($2::text[])){held}
                   AND ($3::text[] IS NULL OR lane=ANY($3::text[]))
                   AND (NOT $4 OR (kind NOT IN ('statistics','concept_scoring','duplicate_maintenance','concept_rescore',
                                               'field_kinds')
@@ -508,13 +536,14 @@ async def claim_job(
                   AND (dataset_id IS NULL OR jobs.started_at IS NOT NULL OR jobs.id IN (SELECT id FROM heads)
                        OR {unlisted})
                 ORDER BY available_at,created_at,id LIMIT 32 FOR UPDATE OF jobs SKIP LOCKED""",
-            list(placements),
+            scan,
             None if kinds is None else list(kinds),
             None if lanes is None else list(lanes),
             recovering,
             None if dataset_ids is None else list(dataset_ids),
             unscoped,
             runnable,
+            *offers,
         )
         for candidate in candidates:
             if candidate['cancel_requested']:
@@ -566,11 +595,15 @@ async def claim_job(
                 ) or await exclusive_owned(connection, exclusive, candidate['id']):
                     continue
             policy = (policies or {}).get(candidate['kind'], JobPolicy())
+            # An offered step taken back (its hold is over, as the read checked): the server's from now on.
+            taken_back = (
+                ",placement='server'" if candidate['placement'] == 'compute' and candidate['kind'] in offered else ''
+            )
             row = await connection.fetchrow(
-                """UPDATE jobs SET state='running',worker_id=$2,lease_token=$3,
+                f"""UPDATE jobs SET state='running',worker_id=$2,lease_token=$3,
                    lease_expires_at=clock_timestamp()+$4::float8*interval '1 second',
                    heartbeat_at=clock_timestamp(),updated_at=clock_timestamp(),attempt=attempt+1,
-                   max_failures=$5,retry_seconds=$6,max_retry_seconds=$7,
+                   max_failures=$5,retry_seconds=$6,max_retry_seconds=$7{taken_back},
                    started_at=COALESCE(started_at,clock_timestamp()) WHERE id=$1 RETURNING *""",
                 candidate['id'],
                 worker_id,
@@ -800,7 +833,10 @@ async def _end_attempt(
     delay_seconds: float | None,
     *,
     count_failure: bool = True,
+    placement: str | None = None,
 ) -> Job:
+    if placement not in (None, 'server', 'compute'):
+        raise ValueError("placement is 'server' or 'compute'")
     async with _transaction(pool) as connection:
         current = await _locked_job(connection, job_id, lease_token)
         if current['cancel_requested']:
@@ -813,13 +849,15 @@ async def _end_attempt(
         row = await connection.fetchrow(
             """UPDATE jobs SET state=$2,error=$3,lease_token=NULL,lease_expires_at=NULL,failures=$5,contentions=$6,
                updated_at=clock_timestamp(),available_at=clock_timestamp()+$4::float8*interval '1 second',
-               finished_at=CASE WHEN $2='failed' THEN clock_timestamp() ELSE NULL END WHERE id=$1 RETURNING *""",
+               finished_at=CASE WHEN $2='failed' THEN clock_timestamp() ELSE NULL END,
+               placement=COALESCE($7,placement) WHERE id=$1 RETURNING *""",
             job_id,
             'failed' if terminal else 'queued',
             error,
             delay,
             failures,
             contentions,
+            placement,
         )
         return {**dict(row), 'cancel_requested': False}
 
@@ -836,9 +874,21 @@ async def defer_job(
     *,
     delay_seconds: float = 5,
     count_failure: bool = True,
+    placement: str | None = None,
 ) -> Job:
+    """End the attempt and queue the job again after the delay (one failed try unless `count_failure` is false),
+    until its failure budget is spent. `placement` hands its next step to the server's runners or to compute workers
+    in the same statement (a compute worker's unit of image metrics, given back to the server)."""
     _seconds(delay_seconds, positive=False)
-    return await _end_attempt(pool, job_id, lease_token, error, delay_seconds, count_failure=count_failure)
+    return await _end_attempt(
+        pool,
+        job_id,
+        lease_token,
+        error,
+        delay_seconds,
+        count_failure=count_failure,
+        placement=placement,
+    )
 
 
 async def cancel_job(pool: asyncpg.Pool, job_id: UUID) -> Job | None:

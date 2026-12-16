@@ -45,7 +45,8 @@ class StepResult:
     # The handler already ended the job in its own fenced transaction (job_queue.finish_locked).
     committed: bool = False
     # Where the next step runs ('server' or 'compute'). A runner that doesn't take that placement gives the job
-    # back to the queue for one that does; one that does carries on.
+    # back to the queue for one that does; one that does carries on, but for a step placed for compute of a kind
+    # that offers it (JobPolicy.compute_offer_seconds), which it gives back too.
     placement: Optional[str] = None
 
 
@@ -92,6 +93,14 @@ class ServerWorker:
         self.fit = fit
         self.handlers = dict(handlers)
         self.policies = {kind: (policies or {}).get(kind, JobPolicy(retry_seconds=retry_seconds)) for kind in handlers}
+        # The kinds whose steps placed for compute are offers (JobPolicy.compute_offer_seconds): the claim leaves
+        # them to compute workers for so many seconds, then takes them back; a step this slot hands to compute as an
+        # offer is released, never carried on here.
+        self.offered = {
+            kind: policy.compute_offer_seconds
+            for kind, policy in self.policies.items()
+            if policy.compute_offer_seconds is not None
+        }
         self.heartbeat_connect = heartbeat_connect
         self.worker_id = worker_id or f'{socket.gethostname()}:{uuid.uuid4()}'
         self.lease_seconds = lease_seconds
@@ -197,7 +206,10 @@ class ServerWorker:
                 if outcome.committed:
                     return
                 should_yield = self.stopping.is_set() or time.monotonic() - started >= self.step_budget_seconds
-                handed_off = outcome.placement is not None and outcome.placement not in self.placements
+                handed_off = outcome.placement is not None and (
+                    outcome.placement not in self.placements
+                    or (outcome.placement == 'compute' and job['kind'] in self.offered)
+                )
                 # The job's own renewal must not hold its row when the publication's fence arrives.
                 async with monitor.paused():
                     job = await run_isolated(
@@ -293,6 +305,7 @@ class ServerWorker:
                 policies=self.policies,
                 lanes=self.lanes,
                 lease_seconds=self.lease_seconds,
+                offered=self.offered or None,
             ),
             name='Job claim',
         )

@@ -4,6 +4,10 @@ A server can start a compute worker itself when a compute job, such as a map re-
 to take it, and the worker's machine powers off once it has been idle. A deployment without a machine of its own for
 heavy jobs pays only for the minutes they run: a spot machine with 64 GB of RAM costs cents an hour.
 
+On-demand machines take map re-fits only. A run of image metrics never starts one and never waits for one: the server
+computes it, and a worker someone started with the kind named takes its units over
+([DOCKER_DEPLOYMENT.md](DOCKER_DEPLOYMENT.md#image-metrics)).
+
 It's off until an admin turns it on under **Settings → Compute Workers → On-demand workers**. AWS EC2 is the only
 provider so far.
 

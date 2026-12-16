@@ -97,7 +97,9 @@ browsing. It is read-only: it does not convert synchronous operations or change 
      exclusive resource was freed meanwhile is seen, or something that can start a compute job that came meanwhile.
    - A job queued for compute (a map re-fit) holds its place only while something can start it
      (`job_queue.COMPUTE_CAN_START`, the same whoever asks): a runner slot heard from in the last 60 seconds whose
-     recorded placements include compute (one machine, where nothing of this changes); a compute worker heard from
+     recorded placements include compute (one machine, where nothing of this changes); a compute worker that takes
+     map re-fits (registered for `map_refit`, or a row that records no kinds; one registered for image metrics alone
+     counts for nothing here) heard from
      within `job_queue.COMPUTE_WORKER_LIVE_SECONDS` (90: twice the longer of a worker's two cadences, each of which
      moves its `heartbeat_at`: while idle a claim at most 45 seconds after the last, a claim waiting 25 seconds at
      most and, after an error or a job it gave back, a pause of 20 first; while busy its job's heartbeat every 30);
@@ -477,8 +479,55 @@ kind, each read from its own file through `backend/media_read.py`, the path rule
 - **Field operations.** A rename or a clear of one of the eight, or a rename or clone onto one, is refused while a run
   is unfinished (409 `image_metrics_running`: inline, as a job, and when a stopped field job is resumed), and the run's
   request is refused while such a field job is unfinished (409 `field_job_unfinished`); both under the field gate.
-- Recorded for later: a second runner that takes only the computing (its own weight and memory limit), which a remote
-  worker taking the kind would make natural.
+- **A compute worker's units** (contract g14b). The kind is compute work too (`REMOTE_KINDS`), with two placements:
+  a run is queued for the server and stays the server's on every deployment, whatever `JOB_RUNNER_PLACEMENTS` says
+  (that setting governs map re-fits only); a unit goes to a compute worker only as an offer.
+  - Where the run would start a unit of its own (no statistics wait, no suspects owed), the step asks
+    `compute_launcher.free_workers` for this kind: a worker registered for `image_metrics`, heard from in the last 60
+    seconds, holding no job, whose owner is an active administrator or an active power user with edit on the
+    dataset. With one, and no offer of the run ended without an accepted answer in the last `OFFER_PAUSE_SECONDS`
+    (600), it scans up to 10,000 candidates from the cursor, decides those it decides without reading, writes
+    `unit.json` (the ids to read; the time box, `WORKER_UNIT_SECONDS`; `unit_deadline()`; `MEMORY_WAIT_SECONDS`;
+    `SERVER_READS`) into the job's work folder and is published placed for compute, released (a runner with both
+    placements releases it too), the checkpoint naming the offer with the job's `attempt`. A sample waiting for memory
+    is where it starts. A unit with nothing to read is not offered. The message is "Offered to a compute worker",
+    and from a worker's claim "A compute worker is computing".
+  - `JobPolicy.compute_offer_seconds` (`OFFER_SECONDS`, 60): a server runner's claim (`claim_job`'s `offered`) leaves
+    an offered step alone until those seconds have passed on the database's clock since the later of its
+    `available_at` and `updated_at`, then takes it whatever its placements, and the statement that takes it places
+    it for the server. A worker's claim and a runner's at the same moment are settled by the row lock.
+  - An offer is a worker's once: a claim takes it only when no claim came since the offer (its `attempt` is the
+    offer's plus one); any other claim gives the job straight back to the server.
+  - Every way an offer ends: an accepted answer (`complete` checks it against `unit.json`; the server's next step
+    reads both files and the samples' rows again, writes through the one write, moves the cursor to `through`, and
+    the step after it removes the files); a refused answer (`complete` answers 422 `answer_refused` and places the job
+    for the server in the same call, the count and the last reason in the checkpoint and the result's
+    `answers_refused`, no failed try); the worker's `fail`, whether it may pass or not (one failed try with the queue's
+    own retry delay, placed for the server in that call, never the run's end); its `release` (placed for the server,
+    no failed try); its lease running out, or its owner losing edit (one failed try; a worker's claim gives it back, or
+    a runner takes it after the 60 seconds); a cancel or the dataset's deletion (cancelled, nothing of the unit
+    written). After any of them but the first, the server's step first records when the offer ended
+    (`offer_ended_at`, the database's clock) in a step that writes only that, the one writer of it, and the next step
+    computes a unit of its own from the cursor; no unit is offered for `OFFER_PAUSE_SECONDS` from that record, which
+    nothing the server's unit does moves. That record resets the failed tries once per ended offer, and six of the
+    server's own failures fit inside the ten minutes, so a run still ends after six failed tries in a row, and a run
+    never waits for a worker longer than a lease, the queue's delay and the 60 seconds.
+  - An answer is checked before anything is written: `through` one of the unit's ids, an entry for exactly each id up
+    to it, each one of four shapes with finite numbers (JSON's `NaN` and `Infinity` refused, a true or false too), and
+    at most `ANSWER_BYTES` plus `ANSWER_BYTES_PER_SAMPLE` a sample. An answer whose reads (two or more) were all refused
+    with one code is refused too: storage as a whole is judged only on the server's own units.
+  - A worker reads a sample by a link (`POST .../links`, signed for the object's own bucket and key with the keys and
+    region of its storage configuration, `LINK_SECONDS` at most and never past the keys' expiry; a public bucket's
+    plain address) or through the server (`GET .../media/{sample}`, streamed, in a pool of `SERVER_READS` threads of its
+    own, apart from the page's). Local files and `gcs` go through the server. The bound is each API process's own: the
+    SDK's worker keeps to the unit's `server_reads` in all, and a worker that ignores it can have `SERVER_READS` reads
+    at once in each API process. `SERVER_READS` is 1, and the pool's threads run at the lowest CPU priority (each
+    lowers its own as it starts; Linux). What a worker reading through the server costs the page, measured on two CPUs
+    with 3 MP photos and a worker reading back to back (about 200 reads a second, the API about 0.4 core more and the
+    database about 0.16): a lone thumbnail's median +6% and its p95 +12%, eight thumbnails at once +8% each. At
+    normal priority it was +13% to +19% (p95 +36% to +60%), and more at two or four reads at once.
+  - `map_refit.sweep` keeps the work folder of every unfinished job, whatever its kind.
+- Recorded for later: a second runner that takes only the computing (its own weight and memory limit).
 
 ## Incremental exact-duplicate upkeep
 
@@ -855,7 +904,12 @@ functions above, so their semantics are the same as a local slot's:
   progress through `publish_step`. It returns `cancel_requested`.
 - `.../complete {lease_token, result}`: `publish_step(finished=True)`. `.../fail {lease_token, error,
   retryable}`: `defer_job` (the kind's retry delay) or `fail_job`. `.../release {lease_token}`:
-  `publish_step(release=True)`, queued again or cancelled when a cancel came in.
+  `publish_step(release=True)`, queued again or cancelled when a cancel came in. For a kind that falls back to the
+  server (`RemoteKind.falls_back`, image metrics), `fail` is always one failed try, and `fail` and `release` place
+  the job for the server in the same statement.
+- `POST .../links {lease_token, ids ≤ 1,000}` and `GET .../media/{sample}` (lease in `X-Fridge-Lease`): the samples
+  of the unit a worker of image metrics holds (`RemoteKind.reads`), by link or read through the server ([Image
+  metrics](#image-metrics)); 422 for an id the unit does not ask to read.
 - Each checks that the job's `worker_id` is the caller's worker. A lost lease is 409 (`lease_lost`: stop
   without reporting), and a busy queue is 503 with Retry-After. A worker that stops renewing loses the job
   when its lease expires: the next claim requeues it with a failure, as for a local slot.

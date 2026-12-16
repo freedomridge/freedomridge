@@ -553,7 +553,9 @@ def test_a_compute_workers_claim_makes_it_live_before_the_read_so_its_first_clai
         monkeypatch.setitem(job_queue.RUNNABLE_KINDS, 'compute', job_queue.RUNNABLE_KINDS['compute'] | {leases.KIND})
         await worker_heartbeat(database.pool, 'slot-0', SERVER_KINDS, placements=('server',))
         async with leases.client() as api:
-            worker = await leases.register(api, headers[13])
+            # Registered for map re-fits too: only a worker that takes them counts as one that can start compute work
+            # queued before it starts (contract g14b, 3.6); the route test's made-up kind stands for the re-fit here.
+            worker = await leases.register(api, headers[13], kinds=(leases.KIND, 'map_refit'))
             stale = f"clock_timestamp() - interval '{job_queue.COMPUTE_WORKER_LIVE_SECONDS + 60} seconds'"
             await database.execute(f'UPDATE workers SET heartbeat_at = {stale} WHERE id = $1', worker)
             job = await leases.enqueue(database)

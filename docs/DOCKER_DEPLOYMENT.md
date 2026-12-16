@@ -105,7 +105,9 @@ the SDK on the machine that calls it, which only uploads the results (image metr
 runner: [below](#image-metrics)). Run those from a machine
 with the RAM, CPU or GPU for them; the server does not need to be sized for that work. Map re-fits can
 work the same way: set `JOB_RUNNER_PLACEMENTS=server` in `.env` and run `python -m fridge.worker` on a
-machine with the memory ([SDK](SDK.md), "Compute workers"). The server still exports the vectors and swaps
+machine with the memory ([SDK](SDK.md), "Compute workers"). `JOB_RUNNER_PLACEMENTS` governs map re-fits only: the job
+runner computes image metrics whatever it says, and a worker can take that over too
+([below](#image-metrics)). The server still exports the vectors and swaps
 the new map in; only the fit moves, so the server needs no `JOB_RUNNER_MEMORY_LIMIT` for it. A dataset's jobs
 start in the order they were asked, so while a compute worker is connected (or on-demand workers are on) a queued
 re-fit holds that dataset's maintenance jobs (statistics, map placement of new samples, duplicate and concept upkeep)
@@ -141,6 +143,19 @@ and object file itself, as the backend does to serve it:
 - **Time.** One 8-megapixel photo takes about 0.17 s of one core of a desktop CPU, so 500,000 take about a day on one
   core, longer on the live server's slower shared cores, plus reading from S3. The run goes on in the background; no
   other job of the dataset waits for it (it has a job lane of its own), and the page stays usable.
+- **A compute worker.** The job runner computes image metrics on every deployment, whatever
+  `JOB_RUNNER_PLACEMENTS` says (that setting governs map re-fits only). A compute worker started with the kind named
+  (`--kinds map_refit,image_metrics`), connected and free, whose owner may edit the dataset, takes the run's units
+  over, one run a worker at a time: a run of days on a 2-CPU server takes about an hour on a machine with many cores.
+  When no worker takes a unit within a minute, or one stops or is lost, the server computes it; after such a unit no
+  worker is offered one for ten minutes. On-demand workers never take image metrics.
+  - Objects in S3 or MinIO reach the worker by links signed for that object alone that live ten minutes at most; local
+    files and `gcs` go through the server, one at a time, in a thread apart from the page's at the lowest CPU
+    priority; a worker reading so without pause slows a thumbnail by about 6% (its p95 12%) on a 2-CPU server. A worker that cannot reach a storage
+    endpoint the server reaches reads that endpoint's images through the server, after one try a unit; no setting is
+    needed.
+  - Data transfer: a worker outside the storage's network downloads every image once. AWS charges for data that leaves
+    it (outside the free allowance), so for a large dataset in S3 a worker in the same region costs least.
 
 #### CPU and memory
 

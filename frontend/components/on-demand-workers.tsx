@@ -124,8 +124,8 @@ export function OnDemandWorkers() {
                     When a compute job, such as a map re-fit, has waited with no worker free to take it, start an AWS spot
                     machine that runs the worker and powers off once it has been idle (on-demand only when AWS has no spot
                     capacity). For this, the server&apos;s job runner must leave compute jobs to workers:{' '}
-                    <code className="text-zinc-300">JOB_RUNNER_PLACEMENTS=server</code>. The machines&apos; AWS setup is in
-                    docs/ON_DEMAND_WORKERS.md.
+                    <code className="text-zinc-300">JOB_RUNNER_PLACEMENTS=server</code>. On-demand machines take map re-fits
+                    only, never image metrics. The machines&apos; AWS setup is in docs/ON_DEMAND_WORKERS.md.
                 </p>
             </div>
             <label className="flex items-center gap-2 text-sm text-zinc-200">

@@ -473,6 +473,28 @@ class Client:
         """Give a claimed job back, queued again at its last checkpoint (or cancelled, if that was asked)."""
         return self._worker_job(worker_id, job_id, "release", {"lease_token": lease_token})
 
+    def worker_sample_links(self, worker_id, job_id, lease_token, ids):
+        """Links to read samples of the claimed unit of image metrics by, at most 1,000 ids a call: by id (as text),
+        ``{"url", "seconds"}`` (the link and how long it lives), or ``{"via": "server"}``: read it through the
+        server (``open_worker_sample``). A link is an address to read and nothing else: never print or store it."""
+        body = {"lease_token": lease_token, "ids": [int(sample_id) for sample_id in ids]}
+        return self._worker_job(worker_id, job_id, "links", body)["links"]
+
+    def open_worker_sample(self, worker_id, job_id, lease_token, sample_id):
+        """A sample of the claimed unit of image metrics read through the server: the response, its body streamed
+        (close it when done). 404, 403 and 503 come back as they are, their detail naming what storage answered
+        (``{"code", "storage_code"}``); WorkerLeaseLost when the job is no longer this worker's."""
+        url = f"{self.base_url}/workers/{worker_id}/jobs/{job_id}/media/{int(sample_id)}"
+        resp = self.session.get(url, headers={"X-Fridge-Lease": str(lease_token)}, stream=True)
+        if resp.status_code in (200, 403, 404, 503):
+            return resp
+        try:
+            _raise_lease_lost(resp)
+            _raise_for_status(resp)
+        finally:
+            resp.close()
+        return resp
+
     def download_worker_file(self, worker_id, job_id, lease_token, name, path, block_bytes=8 * 1024**2):
         """Download one of a claimed job's inputs to ``path``, resuming a partial file with a Range request.
         Returns its size."""
