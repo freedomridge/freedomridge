@@ -234,9 +234,10 @@ class S3Cache(Protocol):
 async def s3_client(target: S3Object, source: Any = None, rules: Rules = DEFAULT_RULES) -> Any:
     """The S3 client of the storage configuration that serves `target` (NotConfigured if it has none)."""
     backend = await (rules.backend or backend_for_route)(target.route, source)
-    if backend is None or not backend.s3_client:
+    client = None if backend is None else await backend.get_s3_client()
+    if not client:
         raise NotConfigured('S3 backend not configured for this dataset')
-    return backend.s3_client
+    return client
 
 
 def read_s3_object(client: Any, bucket: str, key: str) -> tuple[bytes, str, Optional[int]]:

@@ -81,7 +81,7 @@ async def s3_client(source, dataset_id: int, bucket: str):
             status_code=403,
             detail=f'No storage configuration serves s3://{bucket} to this dataset (Settings → Storage Configuration)',
         )
-    return backend.s3_client
+    return await backend.get_s3_client()
 
 
 def read_info(client, bucket: str, path: str) -> dict:

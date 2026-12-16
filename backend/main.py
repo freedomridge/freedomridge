@@ -1019,10 +1019,11 @@ def _s3_length_question(dataset_id: int, bucket: str, key: str, route=None) -> C
     async def asked() -> int | None:
         served = route if route is not None else await route_s3_bucket(dataset_id, bucket)
         backend = None if served is None else await backend_for_route(served)
-        if backend is None or not backend.s3_client:
+        client = None if backend is None else await backend.get_s3_client()
+        if not client:
             return None
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(_LENGTH_QUESTIONS, _s3_object_length, backend.s3_client, bucket, key)
+        return await loop.run_in_executor(_LENGTH_QUESTIONS, _s3_object_length, client, bucket, key)
 
     async def ask() -> int | None:
         return await asyncio.wait_for(asked(), _LENGTH_QUESTION_SECONDS)
@@ -1279,9 +1280,10 @@ async def _is_high_bit_depth(dataset_id: int, path: str) -> bool:
         if source is None:  # none cached, or the copy is a miss: the header is read from storage
             route = await route_s3_bucket(dataset_id, bucket)
             backend = None if route is None else await backend_for_route(route)
-            if backend is None or not backend.s3_client:
+            client = None if backend is None else await backend.get_s3_client()
+            if not client:
                 return False  # the full view says what is wrong
-            source = io.BufferedReader(_S3ObjectFile(backend.s3_client, bucket, key), 64 * 1024)
+            source = io.BufferedReader(_S3ObjectFile(client, bucket, key), 64 * 1024)
     else:
         source = _resolve_local_path(path)
         if not os.path.exists(source):
@@ -2027,7 +2029,8 @@ async def serve_media(
     # route_s3_bucket picks credentials by the bucket in the s3:// path, among
     # the storage configs this dataset may use.
     backend = await backend_for_route(route)
-    if backend is None or not backend.s3_client:
+    client = None if backend is None else await backend.get_s3_client()
+    if not client:
         raise HTTPException(status_code=500, detail="S3 backend not configured for this dataset")
 
     # IMPORTANT: boto3 is synchronous. Calling it directly from an async def
@@ -2037,7 +2040,7 @@ async def serve_media(
     # blocking work in the default thread pool so requests actually parallelise.
     # Only the first chunk is read here (its first bytes decide the type); the rest streams (_s3_media_chunks).
     def _fetch_blocking():
-        resp = backend.s3_client.get_object(Bucket=bucket, Key=key)
+        resp = client.get_object(Bucket=bucket, Key=key)
         stream = _S3MediaBody(resp['Body'])
         try:
             first = stream.read()

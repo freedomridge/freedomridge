@@ -133,7 +133,8 @@ def media(monkeypatch, tmp_path):
     monkeypatch.setattr(main, '_readable_here', AsyncMock(return_value=True))  # not a mirror's
     monkeypatch.setattr(main, 'route_s3_bucket', AsyncMock(return_value=StorageRoute(7, None)))
     store = Store({})
-    monkeypatch.setattr(main, 'backend_for_route', AsyncMock(return_value=Mock(s3_client=store)))
+    backend = Mock(get_s3_client=AsyncMock(return_value=store))
+    monkeypatch.setattr(main, 'backend_for_route', AsyncMock(return_value=backend))
 
     def sample(key):
         path = f's3://images/{key}'

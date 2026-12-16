@@ -64,9 +64,12 @@ END_REASONS = {
 
 
 def ec2_client(settings):
-    """An EC2 client for the configured region, with the configured keys or else the server's own credentials."""
-    import boto3
+    """An EC2 client for the configured region, with the configured keys or else the server's own credentials.
+    Blocking (looking for the server's own credentials can wait on the network for seconds): the API's check runs it in
+    a worker thread."""
     from botocore.config import Config
+
+    from .storage import make_aws_client
 
     keys = {}
     if settings['access_key_id']:
@@ -76,7 +79,7 @@ def ec2_client(settings):
         }
     # Short timeouts: the job runner's schedules run one after another, and AWS not answering mustn't hold them.
     config = Config(connect_timeout=5, read_timeout=30, retries={'max_attempts': 2})
-    return boto3.client('ec2', region_name=settings['region'], config=config, **keys)
+    return make_aws_client('ec2', region_name=settings['region'], config=config, **keys)
 
 
 def image_of(settings) -> str:
@@ -543,7 +546,7 @@ async def _schedule(pool, client_factory) -> None:
 
 async def check(settings, client_factory=ec2_client) -> str:
     """A dry-run launch with these settings: AWS answers whether it would have been allowed."""
-    ec2 = client_factory(settings)
+    ec2 = await asyncio.to_thread(client_factory, settings)
     script = user_data(settings, 'dry-run', 'on-demand-check')
     image_id = await image_for(ec2, settings['instance_type'])
     try:
