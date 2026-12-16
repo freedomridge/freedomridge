@@ -52,6 +52,25 @@ test('a queued job that has not started says what it waits for, from when it was
     assert.equal(waitingNote({ state: 'queued', created_at, waiting_for: null }), null);
 });
 
+const { jobName, waitingFor } = require('../lib/job-status.ts');
+
+test('an earlier job of its lane is named beside the reason, as the page names jobs; without a kind, the reason alone', () => {
+    const waiting_for = 'for an earlier job on this dataset to start';
+    assert.equal(waitingFor({ waiting_for, waiting_for_kind: 'statistics' }), `${waiting_for} (Updating statistics)`);
+    assert.equal(
+        waitingNote({ state: 'queued', created_at, waiting_for, waiting_for_kind: 'map_refit' }, at(5)),
+        `Waiting 5 min: ${waiting_for} (Re-fitting the map)`,
+    );
+    // A private guest's answer names no job; nor does any other reason.
+    assert.equal(waitingFor({ waiting_for }), waiting_for);
+    assert.equal(waitingFor({ waiting_for, waiting_for_kind: null }), waiting_for);
+    assert.equal(waitingNote({ state: 'queued', created_at, waiting_for }, at(5)), `Waiting 5 min: ${waiting_for}`);
+    // A kind the page has no name for reads as jobName reads it.
+    assert.equal(waitingFor({ waiting_for, waiting_for_kind: 'retired_kind' }), `${waiting_for} (retired kind)`);
+    assert.equal(jobName('retired_kind'), 'retired kind');
+    assert.equal(waitingFor({ waiting_for: null, waiting_for_kind: 'statistics' }), null);
+});
+
 const { notRebuilt } = require('../lib/job-status.ts');
 
 test('a rebuild that ended without building is not shown as a finished build', () => {

@@ -1928,6 +1928,10 @@ CREATE INDEX IF NOT EXISTS idx_jobs_expired ON jobs(lease_expires_at) WHERE stat
 CREATE INDEX IF NOT EXISTS idx_jobs_dataset_created ON jobs(dataset_id,created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_queued_dataset
     ON jobs(dataset_id,available_at,created_at,id) WHERE state='queued' AND dataset_id IS NOT NULL;
+-- (0048) A lane's never-started queued jobs in the queue's order: each lane's head, and whether an earlier job holds a
+-- later one back (job_queue.claim_job).
+CREATE INDEX IF NOT EXISTS idx_jobs_lane_unstarted ON jobs(dataset_id,lane,available_at,created_at,id)
+    WHERE state='queued' AND started_at IS NULL AND dataset_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_jobs_global_created ON jobs(created_at DESC,id DESC) WHERE dataset_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_statistics_failure_cooldown ON jobs(dataset_id, finished_at)
     WHERE kind='statistics' AND state='failed';
@@ -4415,5 +4419,6 @@ INSERT INTO schema_migrations (filename) VALUES
     ('baseline_2.14.0.sql'),
     ('0045_list_columns_hold_never_set.sql'),
     ('0046_stored_values_fit.sql'),
-    ('0047_background_lane.sql')
+    ('0047_background_lane.sql'),
+    ('0048_lane_order_index.sql')
 ON CONFLICT (filename) DO NOTHING;

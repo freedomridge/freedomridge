@@ -106,8 +106,13 @@ runner: [below](#image-metrics)). Run those from a machine
 with the RAM, CPU or GPU for them; the server does not need to be sized for that work. Map re-fits can
 work the same way: set `JOB_RUNNER_PLACEMENTS=server` in `.env` and run `python -m fridge.worker` on a
 machine with the memory ([SDK](SDK.md), "Compute workers"). The server still exports the vectors and swaps
-the new map in; only the fit moves, so the server needs no `JOB_RUNNER_MEMORY_LIMIT` for it. A fit that no
-worker claims within 12 hours is cancelled, and the old map stays. Without a machine of your own, the server
+the new map in; only the fit moves, so the server needs no `JOB_RUNNER_MEMORY_LIMIT` for it. A dataset's jobs
+start in the order they were asked, so while a compute worker is connected (or on-demand workers are on) a queued
+re-fit holds that dataset's maintenance jobs (statistics, map placement of new samples, duplicate and concept upkeep)
+until a worker that may take it starts it; the Jobs panel says they wait for an earlier job, and the re-fit "for a
+compute worker". With no worker connected and on-demand workers off, nothing can start it: it holds nothing, those
+jobs run as before, and the re-fit says that no worker is connected. A re-fit no worker starts, or a fit no worker
+claims, within 12 hours is cancelled, and the old map stays. Without a machine of your own, the server
 can start one on AWS for the waiting fits and let it power off afterwards ([On-demand compute
 workers](ON_DEMAND_WORKERS.md)).
 

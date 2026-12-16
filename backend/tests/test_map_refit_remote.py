@@ -18,6 +18,7 @@ from backend.crypto import hash_token
 from backend.map_artifacts import LocalArtifactStore, sha256
 from backend.routers import auth, workers
 from backend.tests import test_field_registry_postgres
+from backend.tests.lane_order_spec_helpers import slot_on_record
 from backend.tests.test_job_runner import make_worker
 from backend.tests.test_map_refit import fake_reducer, map_points, map_state, seed, submit
 
@@ -256,7 +257,9 @@ def test_a_runner_that_leaves_fits_to_workers_does_not_measure_its_own_memory(re
         await seed(database, n=120)
         monkeypatch.setattr(map_refit, 'fit_allowance', lambda: (1024**2, 1024**3))  # far too little to fit here
         skipped = await submit(database)
-        await (await server_runner(database, store, fits_here=True)).run_once()
+        both = await server_runner(database, store, fits_here=True)
+        await slot_on_record(database, both)  # as its runner's run() writes it first: compute can start (g22 test 20)
+        await both.run_once()
         row = await job_row(database, skipped)
         assert row['state'] == 'succeeded' and 'Not enough memory' in row['result']['skipped']
         waiting = await submit(database)

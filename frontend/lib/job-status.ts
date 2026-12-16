@@ -1,17 +1,60 @@
+// How the page names each kind of job: the one place for the names.
+const NAMES: Record<string, string> = {
+    dataset_deletion: 'Deleting dataset',
+    bulk_mutation: 'Editing or deleting samples',
+    concept_rescore: 'Scoring concept',
+    field_index_build: 'Building field index',
+    ann_index_build: 'Building ANN index',
+    statistics: 'Updating statistics',
+    concept_scoring: 'Scoring concepts',
+    duplicate_maintenance: 'Updating duplicate groups',
+    field_kinds: 'Updating which kinds of sample have each field',
+    refresh_stats: 'Updating statistics',
+    statistics_refresh: 'Updating statistics',
+    create_version: 'Creating version',
+    revert_version: 'Reverting version',
+    bulk_tag: 'Bulk tagging',
+    umap_fit: 'Fitting UMAP',
+    map_refit: 'Re-fitting the map',
+    map_place: 'Placing new points on the map',
+    backup: 'Backing up the database',
+    index_review: 'Reviewing indexes',
+    index_drop: 'Removing an index',
+    index_restore: 'Restoring an index',
+    region_load: 'Loading region boundaries',
+    list_field_registration: 'Adding a list field',
+    field_type_change: "Changing a field's type",
+    image_metrics: 'Image metrics',
+};
+
+export function jobName(kind: string) {
+    return NAMES[kind] || kind.replace(/[_-]+/g, ' ');
+}
+
+type Waiting = { waiting_for?: string | null; waiting_for_kind?: string | null };
+
+// What a queued job that hasn't started waits for, as the server says it (waiting_for), with the earlier job of its
+// dataset's lane it waits for named as the page names jobs (waiting_for_kind).
+export function waitingFor(job: Waiting): string | null {
+    if (!job.waiting_for) return null;
+    return job.waiting_for_kind ? `${job.waiting_for} (${jobName(job.waiting_for_kind)})` : job.waiting_for;
+}
+
 // A job put back because something it needs is busy (QueueContended: another index build, a database lock, a backup)
 // is waiting, not failing. Its last "error" is a status, and its attempts only count how often it looked. How long it
 // has waited tells a stuck wait from a fresh one.
 // A queued job that hasn't started yet while another job owns what it needs (one index build at a time, one map
 // re-fit) is waiting too: the server says what for (waiting_for).
 export function waitingNote(
-    job: { state: string; error?: unknown; started_at?: string | null; created_at: string; waiting_for?: string | null },
+    job: { state: string; error?: unknown; started_at?: string | null; created_at: string } & Waiting,
     now: number = Date.now(),
 ): string | null {
     if (job.state !== 'queued' && job.state !== 'running') return null;
     const since = Date.parse(job.started_at ?? job.created_at);
     const error = job.error as { type?: unknown; message?: unknown } | null | undefined;
     if (error == null || typeof error !== 'object' || error.type !== 'QueueContended') {
-        return job.waiting_for ? `Waiting ${waitedFor(now - since)}: ${job.waiting_for}` : null;
+        const reason = waitingFor(job);
+        return reason ? `Waiting ${waitedFor(now - since)}: ${reason}` : null;
     }
     const reason = String(error.message ?? 'something it needs is busy').replace(/^waiting\s+/i, '');
     return `Waiting ${waitedFor(now - since)}: ${reason}`;

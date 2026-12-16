@@ -27,6 +27,42 @@ IDLE_TRANSACTION_TIMEOUT_MS = int(PUBLISH_TIMEOUT_SECONDS * 2 * 1000)
 # A dataset's job lanes (docs/architecture/JOBS.md): user work, maintenance, and background, which only the image
 # metrics job uses, so that a run of hours holds up no other job of its dataset (backend/image_metrics.py).
 LANES = ('maintenance', 'user', 'background')
+# The job kinds this release can run, by the placement a job is queued for: the server runner's handlers
+# (job_service.run_service refuses to start unless its own are these) and what compute workers take
+# (routers/workers.py, REMOTE_KINDS). A queued job of a kind not listed at its placement is one no worker of this
+# release starts (left by a newer release after a roll-back, or a kind a release removed): it holds no place in its
+# lane (claim_job). Read when asked (runnable_kinds), so a test that queues a made-up kind can list it.
+RUNNABLE_KINDS: dict[str, frozenset[str]] = {
+    'server': frozenset(
+        {
+            'selection_cleanup',
+            'statistics',
+            'concept_scoring',
+            'duplicate_maintenance',
+            'field_kinds',
+            'backup',
+            'dataset_deletion',
+            'bulk_mutation',
+            'concept_rescore',
+            'field_index_build',
+            'ann_index_build',
+            'map_refit',
+            'map_place',
+            'index_review',
+            'patch_vector_import',
+            'region_load',
+            'follower_sync',
+            'index_drop',
+            'index_restore',
+            'list_field_registration',
+            'field_type_change',
+            'image_metrics',
+        },
+    ),
+    'compute': frozenset({'map_refit'}),
+}
+# The kinds claim_job's candidate read holds back while restore recovery is pending (its own list, written there).
+RESTORE_RECOVERY_KINDS = ('statistics', 'concept_scoring', 'duplicate_maintenance', 'concept_rescore', 'field_kinds')
 JOB_COLUMNS = 'jobs.*, controls.cancel_requested'
 JOB_TABLE = 'jobs JOIN job_controls controls ON controls.job_id=jobs.id'
 logger = logging.getLogger(__name__)
@@ -69,6 +105,91 @@ _EXCLUSIVE_OWNED = """EXISTS(SELECT 1 FROM jobs WHERE resources->>'exclusive'=$1
 async def exclusive_owned(connection: asyncpg.Connection, resource: str, job_id: UUID | None = None) -> bool:
     """Whether a job other than `job_id` owns the exclusive `resource` (started, unfinished)."""
     return bool(await connection.fetchval(f'SELECT {_EXCLUSIVE_OWNED}', resource, job_id))
+
+
+# A lane's jobs start in its order (available_at, created_at, id): a job that never started does not start while an
+# earlier job of its lane is still going to. That earlier job is queued, never started and ahead in the order; not
+# asked to be cancelled; of a kind this release runs at its placement; on a dataset not being deleted, unless it is
+# the deletion; its exclusive resource, if it names one, is not owned by another job; and, queued for compute,
+# something can start it (COMPUTE_CAN_START). Otherwise it holds nothing: it will not start, or not until something
+# comes that can start it, or it waits for another job's exclusive resource. What a claimer may take never changes it.
+# `earlier` is read without a lock: a row another claim holds as one of its candidates still holds its place. A job put
+# back after it started owns its lane and is not held.
+_EARLIER = 'jobs earlier JOIN job_controls earlier_controls ON earlier_controls.job_id=earlier.id'
+# `earlier`, queued and never started, holds its place in its lane. Its dataset, `{dataset}` (the lane's), is read by
+# its key once for the lane, not once for each earlier job; no plan scans the datasets table for those being deleted.
+_HOLDS_ITS_PLACE = """earlier.state='queued' AND earlier.started_at IS NULL
+      AND NOT earlier_controls.cancel_requested AND ({runnable})
+      AND (earlier.kind='dataset_deletion'
+           OR NOT COALESCE((SELECT datasets.deleting FROM datasets WHERE datasets.id={dataset}), FALSE))
+      AND NOT (earlier.resources ? 'exclusive' AND {owned})
+      AND (earlier.placement<>'compute' OR {compute})"""
+# The earlier job's exclusive resource owned by another job, read from the jobs table.
+_EARLIER_EXCLUSIVE_OWNED = """EXISTS(SELECT 1 FROM jobs owner
+    WHERE owner.resources->>'exclusive'=earlier.resources->>'exclusive'
+      AND (owner.state='running' OR (owner.state='queued' AND owner.started_at IS NOT NULL)))"""
+# How long a compute worker stays live after it was last heard from: twice the longer of its two cadences, each of
+# which moves its heartbeat_at. Idle, it claims again as soon as a claim ends, and a claim waits CLAIM_WAIT_SECONDS
+# (25, routers/workers.py) at most; after an error, or a job it gave back, it first pauses RETRY_SECONDS (20,
+# python/fridge/worker.py): 45 seconds. Busy, its job's heartbeat comes every JOB_HEARTBEAT_SECONDS (30). A shorter
+# window would hold and release a lane by turns.
+COMPUTE_WORKER_LIVE_SECONDS = 90
+# A compute worker live, or the on-demand launcher switched on (its saved setting, the one its schedule reads): what
+# can come to start a job queued for compute where the server's runner leaves compute work to compute workers.
+COMPUTE_REACHABLE = f"""(EXISTS(SELECT 1 FROM workers WHERE placement='compute'
+        AND heartbeat_at>clock_timestamp()-{COMPUTE_WORKER_LIVE_SECONDS}*interval '1 second')
+    OR COALESCE((SELECT enabled FROM compute_launcher), FALSE))"""
+# Something can start a job queued for compute: a server slot heard from in the last 60 seconds (as system status
+# counts them) whose recorded placements include compute, or COMPUTE_REACHABLE. Only then does such a job hold its
+# place (a job nothing can start would hold its lane for good); it is the same whoever asks.
+COMPUTE_CAN_START = f"""(EXISTS(SELECT 1 FROM workers WHERE placement='server'
+        AND capabilities->'placements' ? 'compute' AND heartbeat_at>clock_timestamp()-interval '60 seconds')
+    OR {COMPUTE_REACHABLE})"""
+
+
+def earlier_holds(runnable: str, owned: str = _EARLIER_EXCLUSIVE_OWNED, compute: str = COMPUTE_CAN_START) -> str:
+    """`FROM` and `WHERE` of the earlier jobs of `jobs`'s lane that hold it back. `runnable` is SQL true for an earlier
+    job of a kind this release runs at its placement (`earlier.placement||':'||earlier.kind` in runnable_kinds());
+    `owned` true while another job owns its exclusive resource; `compute` true while something can start a job queued
+    for compute."""
+    return f"""{_EARLIER} WHERE earlier.dataset_id=jobs.dataset_id AND earlier.lane=jobs.lane
+      AND (earlier.available_at,earlier.created_at,earlier.id)<(jobs.available_at,jobs.created_at,jobs.id)
+      AND {_HOLDS_ITS_PLACE.format(runnable=runnable, owned=owned, dataset='jobs.dataset_id', compute=compute)}"""
+
+
+# The lanes that have a queued job that never started, taken from idx_jobs_lane_unstarted itself by a skip over it, one
+# step a lane: a claim costs nothing for the lanes with nothing waiting (a deployment's lanes ever made, in
+# dataset_job_lanes, may be many), and a job whose lane has lost its dataset_job_lanes row is still found, so the claim
+# that reaches it fails it MissingLane. A recursive CTE named `lanes`.
+WAITING_LANES = """(SELECT dataset_id,lane FROM jobs
+                    WHERE state='queued' AND started_at IS NULL AND dataset_id IS NOT NULL
+                    ORDER BY dataset_id,lane LIMIT 1)
+                   UNION ALL
+                   SELECT further.dataset_id,further.lane FROM lanes CROSS JOIN LATERAL (
+                     SELECT dataset_id,lane FROM jobs WHERE state='queued' AND started_at IS NULL
+                       AND dataset_id IS NOT NULL AND (dataset_id,lane)>(lanes.dataset_id,lanes.lane)
+                     ORDER BY dataset_id,lane LIMIT 1) further"""
+
+
+def lane_heads(runnable: str, owned: str, compute: str = COMPUTE_CAN_START) -> str:
+    """Each lane's head: its first job in its order that holds its place, read through idx_jobs_lane_unstarted, for
+    each lane of WAITING_LANES (the statement defines it). No earlier job holds a head back, and every later job of its
+    lane is held, so a claim reads each lane only up to its head, never the lane's queued tail. A head is whatever job
+    holds its place, whether or not the asking claimer can take it. Arguments as earlier_holds'."""
+    return f"""SELECT head.id FROM lanes CROSS JOIN LATERAL (
+          SELECT earlier.id FROM {_EARLIER} WHERE earlier.dataset_id=lanes.dataset_id AND earlier.lane=lanes.lane
+            AND {_HOLDS_ITS_PLACE.format(runnable=runnable, owned=owned, dataset='lanes.dataset_id', compute=compute)}
+          ORDER BY earlier.available_at,earlier.created_at,earlier.id LIMIT 1) head"""
+
+
+# An earlier job of a kind this release runs at its placement: runnable_kinds() as parameter ${}.
+_RUNNABLE = "earlier.placement||':'||earlier.kind=ANY(${}::text[])"
+
+
+def runnable_kinds() -> list[str]:
+    """RUNNABLE_KINDS as 'placement:kind', read when asked. It alone says which earlier jobs hold their place: never
+    what the asking claimer takes, which would make "earlier" depend on who asks."""
+    return sorted(f'{placement}:{kind}' for placement, names in RUNNABLE_KINDS.items() for kind in names)
 
 
 # asyncpg reports a session that is gone with client errors that carry no SQL state.
@@ -302,6 +423,19 @@ async def claim_job(
     _seconds(lease_seconds)
     if not worker_id:
         raise ValueError('worker_id is required')
+    runnable = runnable_kinds()
+    # In the candidate read, in the snapshot of its owners, a never-started job is a candidate only when no earlier job
+    # holds it back, so a job held back is never one of the 32: its lane's head, or a job ahead of it that this claimer
+    # may take. Such a job holds nothing; one asked to be cancelled is ended by the claim's first sweep, and any other
+    # is of a kind the list lacks. Only a claimer that takes such a kind asks for it, job by job (the runner and compute
+    # workers take kinds the list has): asked of every waiting job, it would make the read cost each of them.
+    owned = "EXISTS(SELECT 1 FROM owners WHERE owners.exclusive=earlier.resources->>'exclusive')"
+    heads = lane_heads(_RUNNABLE.format(7), owned)
+    listed = {kind for placement in placements for kind in RUNNABLE_KINDS.get(placement, ())}
+    unlisted = 'FALSE'
+    if kinds is None or not set(kinds) <= listed:
+        unlisted = f"""(jobs.placement||':'||jobs.kind<>ALL($7::text[])
+                       AND NOT EXISTS (SELECT 1 FROM {earlier_holds(_RUNNABLE.format(7), owned)}))"""
     async with _transaction(pool) as connection:
         recovering = await connection.fetchval('SELECT restored_work_pending()')
         await connection.execute(
@@ -346,14 +480,16 @@ async def claim_job(
                FROM expired WHERE jobs.id=expired.id""",
         )
         candidates = await connection.fetch(
-            f"""WITH owners AS MATERIALIZED (
+            f"""WITH RECURSIVE owners AS MATERIALIZED (
                     SELECT dataset_id,lane,resources->>'exclusive' AS exclusive FROM jobs WHERE dataset_id IS NOT NULL
                       AND (state='running' OR (state='queued' AND started_at IS NOT NULL))
                     -- A job of no dataset owns no lane, only its exclusive resource (an index restore's).
                     UNION ALL
                     SELECT NULL,NULL,resources->>'exclusive' FROM jobs
                     WHERE dataset_id IS NULL AND resources ? 'exclusive'
-                      AND (state='running' OR (state='queued' AND started_at IS NOT NULL)))
+                      AND (state='running' OR (state='queued' AND started_at IS NOT NULL))),
+                lanes AS ({WAITING_LANES}),
+                heads AS MATERIALIZED ({heads})
                 SELECT {JOB_COLUMNS} FROM {JOB_TABLE}
                 WHERE placement=ANY($1::text[]) AND ($2::text[] IS NULL OR kind=ANY($2::text[]))
                   AND ($3::text[] IS NULL OR lane=ANY($3::text[]))
@@ -369,6 +505,8 @@ async def claim_job(
                       SELECT 1 FROM owners WHERE owners.dataset_id=jobs.dataset_id AND owners.lane=jobs.lane))
                   AND (jobs.started_at IS NOT NULL OR NOT jobs.resources ? 'exclusive' OR NOT EXISTS (
                       SELECT 1 FROM owners WHERE owners.exclusive=jobs.resources->>'exclusive'))
+                  AND (dataset_id IS NULL OR jobs.started_at IS NOT NULL OR jobs.id IN (SELECT id FROM heads)
+                       OR {unlisted})
                 ORDER BY available_at,created_at,id LIMIT 32 FOR UPDATE OF jobs SKIP LOCKED""",
             list(placements),
             None if kinds is None else list(kinds),
@@ -376,6 +514,7 @@ async def claim_job(
             recovering,
             None if dataset_ids is None else list(dataset_ids),
             unscoped,
+            runnable,
         )
         for candidate in candidates:
             if candidate['cancel_requested']:
@@ -407,6 +546,13 @@ async def claim_job(
                     candidate['dataset_id'],
                     candidate['lane'],
                     candidate['id'],
+                ):
+                    continue
+                # Again with the lane held: an earlier job may hold it now (its exclusive resource freed meanwhile).
+                if candidate['started_at'] is None and await connection.fetchval(
+                    f'SELECT EXISTS(SELECT 1 FROM {earlier_holds(_RUNNABLE.format(2))}) FROM jobs WHERE id=$1',
+                    candidate['id'],
+                    runnable,
                 ):
                     continue
             exclusive = candidate['resources'].get('exclusive')

@@ -206,6 +206,14 @@ def test_nothing_is_placed_while_the_map_is_re_fitted_or_on_a_map_replaced_meanw
             barrier={'upper': 1002},
             lane='maintenance',
         )
+        # Ahead of the re-fit in the lane: one behind a never-started re-fit waits for it to start (g22 rule 2).
+        await database.execute(
+            """UPDATE jobs SET created_at = refit.created_at - interval '1 millisecond',
+                   available_at = refit.available_at - interval '1 millisecond'
+               FROM jobs refit WHERE jobs.id = $1 AND refit.id = $2""",
+            job['id'],
+            refit['id'],
+        )
         worker = await placer(database)
         finished = await run_to_end(database, worker, job)
         assert finished['state'] == 'succeeded' and finished['result']['placed'] == 0

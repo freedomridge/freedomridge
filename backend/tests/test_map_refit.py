@@ -16,6 +16,7 @@ from backend import coordinates, job_queue, map_placement, map_refit
 from backend.map_artifacts import LocalArtifactStore, model_key
 from backend.routers import embeddings
 from backend.tests import test_field_registry_postgres
+from backend.tests.lane_order_spec_helpers import compute_worker, slot_on_record
 from backend.tests.test_job_runner import make_worker
 
 registry_database = test_field_registry_postgres.registry_database
@@ -102,6 +103,7 @@ async def run_job(database, job, store, *, max_units=50, **worker_options):
         step_budget_seconds=0.001,
         **worker_options,
     )
+    await slot_on_record(database, worker)  # as its runner's run() writes it before its first claim (g22 test 20)
     for _ in range(max_units):
         state = await database.fetchrow(
             'SELECT state, available_at > clock_timestamp() AS later FROM jobs WHERE id=$1',
@@ -294,6 +296,7 @@ def test_placement_pauses_during_a_refit_and_resumes_after_cancel(registry_datab
             lease_seconds=4,
             heartbeat_seconds=0.2,
         )
+        await slot_on_record(database, worker)  # as its runner's run() writes it first: compute can start (g22 test 20)
         running = asyncio.create_task(worker.run_once())
         await asyncio.wait_for(started.wait(), 30)
         assert (await map_state(database))['active']
@@ -366,6 +369,7 @@ def test_cancel_stops_the_real_fit_process(registry_database, tmp_path, monkeypa
             lease_seconds=4,
             heartbeat_seconds=0.2,
         )
+        await slot_on_record(database, worker)  # as its runner's run() writes it first: compute can start (g22 test 20)
         running = asyncio.create_task(worker.run_once())
         for _ in range(300):
             if alive():
@@ -622,6 +626,7 @@ def test_one_fit_at_a_time_even_across_yields_and_concurrent_claims(registry_dat
     async def scenario(database):
         await seed(database, n=10)
         await seed(database, n=10, dataset_id=2, start=101)
+        await compute_worker(database)  # the compute workers that claim below, on record (g22 test 20)
         first = await submit(database)
         second = await submit(database, dataset_id=2)
         other = await job_queue.enqueue_job(database.pool, 'example', dataset_id=2, placement='compute')

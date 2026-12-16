@@ -86,6 +86,8 @@ export interface ActiveDatasetJob {
     dataset_lane?: boolean;
     // a queued job not started yet: what it waits for ("for another index build to finish ...")
     waiting_for?: string | null;
+    // the kind of the earlier job of its lane it waits for, if that is what it waits for (named with jobName)
+    waiting_for_kind?: string | null;
 }
 
 export interface ActiveDatasetJobs {
@@ -120,6 +122,7 @@ export interface JobRecord {
     field?: string | null; // an index build's field
     cancel_requested: boolean;
     waiting_for?: string | null; // a queued job not started yet: what it waits for
+    waiting_for_kind?: string | null; // the earlier job of its lane it waits for, if that is it (named with jobName)
     can_control?: boolean; // the job lists only: whether the caller may stop, resume or discard it
     result?: unknown; // only sent to admins and the job's submitter
     error?: unknown; // only sent to admins and the job's submitter
@@ -948,12 +951,13 @@ function jobFailure(job: JobRecord, fallbackMsg: string): string {
 }
 
 // Follows a job to its end. Leaving the page stops nothing: the job keeps running on the server.
-// `onWaiting` hears what the job waits for before it starts (another index build, say), or null once it doesn't.
+// `onWaiting` hears what the job waits for before it starts (another index build, say), or null once it doesn't, and
+// the kind of the earlier job of its lane when that is what it waits for (to name it with job-status's waitingFor).
 // A poll that gets no answer, a 5xx or a 429 is no news (a server restarting, a dropped connection, a poll refused for
 // its pace): it polls on at its own pace, with no count of tries, until the job ends. Only the job's end or another
 // 4xx ends the action (contract g18, rule 4).
 export async function waitForJob<T>(
-    jobId: string, fallbackMsg: string, intervalMs = 1000, onWaiting?: (waitingFor: string | null) => void,
+    jobId: string, fallbackMsg: string, intervalMs = 1000, onWaiting?: (waitingFor: string | null, kind: string | null) => void,
 ): Promise<T> {
     for (;;) {
         let job: JobRecord;
@@ -964,7 +968,7 @@ export async function waitForJob<T>(
             await new Promise(resolve => setTimeout(resolve, intervalMs));
             continue;
         }
-        onWaiting?.(job.waiting_for ?? null);
+        onWaiting?.(job.waiting_for ?? null, job.waiting_for_kind ?? null);
         if (job.state === 'succeeded') return job.result as T;
         if (job.state === 'failed' || job.state === 'cancelled') {
             throw new ApiError(job.state === 'cancelled' ? 409 : 500, jobFailure(job, fallbackMsg));
@@ -1020,7 +1024,7 @@ export function rescoringRetryTurn(attempt: number, signal?: AbortSignal): Promi
 }
 
 async function jobResult<T>(
-    res: Response, datasetId: number, fallbackMsg: string, onWaiting?: (waitingFor: string | null) => void,
+    res: Response, datasetId: number, fallbackMsg: string, onWaiting?: (waitingFor: string | null, kind: string | null) => void,
 ): Promise<T> {
     await ensureOk(res, fallbackMsg);
     if (res.status !== 202) return res.json();
@@ -2086,7 +2090,7 @@ export async function saveOverlayConfig(
 
 // The index builds in a server job; this resolves when it is ready (or rejects if it failed).
 export async function promoteField(
-    datasetId: number, fieldName: string, onWaiting?: (waitingFor: string | null) => void,
+    datasetId: number, fieldName: string, onWaiting?: (waitingFor: string | null, kind: string | null) => void,
 ): Promise<void> {
     const res = await fetch(`${API_BASE}/datasets/${datasetId}/fields/${fieldName}/promote`, {
         method: 'POST',

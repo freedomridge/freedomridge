@@ -335,6 +335,11 @@ async def run_service(dsn=DATABASE_URL):
         field_types.KIND: handle_field_type,
         image_metrics.KIND: handle_image_metrics,
     }
+    # The queue's list of what this release runs decides which earlier jobs hold a lane's later ones (claim_job).
+    if set(handlers) != job_queue.RUNNABLE_KINDS['server']:
+        raise RuntimeError(
+            f"job_queue.RUNNABLE_KINDS['server'] must be the runner's handlers: {sorted(handlers)}",
+        )
     try:
         async with local_runner(
             dsn,

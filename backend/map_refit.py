@@ -1375,11 +1375,62 @@ def remote_fit_checkpoint(job, staged: Path, result: Any) -> Dict[str, Any]:
     }
 
 
+# The jobs of a re-fit's lane that hold it back, as a pass's count of its wait sees them, by whether something can
+# start it (job_queue.COMPUTE_CAN_START, read once a pass). Something can: its lane's owner holds it back, whichever
+# job that is, and so did every job of its lane that started, or was ahead of it, until it ended. Nothing can: it
+# holds nothing, so the lane's later jobs run past it and their time counts as waiting for a worker; only a job ahead
+# of it holds it back, told from the job's own times:
+# - its place, (available_at, created_at, id), is ahead of the re-fit's. A job put back after it started has a later
+#   available_at than the one it started from, so this never makes a later job ahead;
+# - it started before the re-fit was ready: it owned the lane then (or had ended, long before the count's hours);
+# - it was put back after it started (available_at after started_at), so the place it started from is gone, and it
+#   was made before the re-fit was ready, so that place may have been ahead: it counts as ahead, so that the re-fit
+#   is never ended early (at worst later, once for each such job, all made before the re-fit was ready).
+_HELD_IN_ITS_LANE = {
+    True: """(other.state = 'running' OR (other.state = 'queued' AND other.started_at IS NOT NULL)
+               OR (other.finished_at > clock_timestamp() - $2 * interval '1 hour'
+                   AND (other.started_at IS NOT NULL
+                        OR (other.available_at, other.created_at, other.id)
+                           < (jobs.available_at, jobs.created_at, jobs.id))))""",
+    False: """((other.available_at, other.created_at, other.id) < (jobs.available_at, jobs.created_at, jobs.id)
+           OR other.started_at <= jobs.available_at
+           OR (other.available_at > other.started_at AND other.created_at <= jobs.available_at))
+          AND (other.state = 'running' OR (other.state = 'queued' AND other.started_at IS NOT NULL)
+               OR other.finished_at > clock_timestamp() - $2 * interval '1 hour')""",
+}
+# A re-fit queued for compute that never started, waits now for nothing but a compute worker, and has for $2 hours:
+# since it was ready, and since the last job that held it back ended (of its lane, as _HELD_IN_ITS_LANE says, or one
+# that owned its exclusive resource). Time behind those does not count; it is read from their own end times, so no
+# pass has to have seen it. $3: job_queue.runnable_kinds(). By whether something can start it.
+_UNSTARTED_FOR_A_WORKER = {
+    can_start: f"""SELECT {job_queue.JOB_COLUMNS} FROM {job_queue.JOB_TABLE}
+    WHERE jobs.kind = $1 AND jobs.state = 'queued' AND jobs.placement = 'compute' AND jobs.started_at IS NULL
+      AND jobs.dataset_id IS NOT NULL AND NOT controls.cancel_requested
+      AND jobs.available_at < clock_timestamp() - $2 * interval '1 hour'
+      AND EXISTS (SELECT 1 FROM datasets WHERE datasets.id = jobs.dataset_id AND NOT datasets.deleting)
+      AND NOT EXISTS (SELECT 1 FROM jobs other WHERE other.dataset_id = jobs.dataset_id AND other.lane = jobs.lane
+          AND other.id <> jobs.id AND {held})
+      AND NOT EXISTS (SELECT 1 FROM {job_queue.earlier_holds("earlier.placement||':'||earlier.kind = ANY($3::text[])")})
+      AND NOT EXISTS (SELECT 1 FROM jobs other
+          WHERE other.resources->>'exclusive' = jobs.resources->>'exclusive' AND other.id <> jobs.id
+            AND (other.state = 'running' OR (other.state = 'queued' AND other.started_at IS NOT NULL)
+                 OR (other.started_at IS NOT NULL
+                     AND other.finished_at > clock_timestamp() - $2 * interval '1 hour')))"""
+    for can_start, held in _HELD_IN_ITS_LANE.items()
+}
+
+
 async def expire_unclaimed_fits(pool) -> int:
-    """End each re-fit whose fit no compute worker claimed for UNCLAIMED_FIT_HOURS: the old
-    map stays, and projection resumes with its model (a map's re-fit is active only while its job is queued or
+    """End each re-fit no compute worker took for UNCLAIMED_FIT_HOURS: one whose fit none claimed, and, where compute
+    work is left to separate workers (job_heartbeat.COMPUTE_LEFT_TO_WORKERS; unknown is never), one that never started
+    and has waited that long for nothing but a worker, whether or not it held its dataset's maintenance lane meanwhile
+    (a lane's jobs start in order, a job queued for compute only while something can start it: job_queue.claim_job).
+    The old map stays, and projection resumes with its model (a map's re-fit is active only while its job is queued or
     running). Returns how many."""
     reason = f'No compute worker took the fit within {UNCLAIMED_FIT_HOURS} hours; the current map is unchanged'
+    unstarted_reason = (
+        f'No compute worker started the re-fit within {UNCLAIMED_FIT_HOURS} hours; the current map is unchanged'
+    )
     async with pool.acquire(timeout=5) as connection:
         stale = await connection.fetch(
             f"""SELECT {job_queue.JOB_COLUMNS} FROM {job_queue.JOB_TABLE}
@@ -1389,14 +1440,24 @@ async def expire_unclaimed_fits(pool) -> int:
             UNCLAIMED_FIT_HOURS,
             timeout=30,
         )
+        unstarted: list = []
+        if await connection.fetchval(job_heartbeat.COMPUTE_LEFT_TO_WORKERS, timeout=30):
+            can_start = bool(await connection.fetchval(f'SELECT {job_queue.COMPUTE_CAN_START}', timeout=30))
+            unstarted = await connection.fetch(
+                _UNSTARTED_FOR_A_WORKER[can_start],
+                KIND,
+                UNCLAIMED_FIT_HOURS,
+                job_queue.runnable_kinds(),
+                timeout=30,
+            )
     ended = 0
-    for job in stale:
+    for job, why in [*((job, reason) for job in stale), *((job, unstarted_reason) for job in unstarted)]:
         cancelled = await job_queue.cancel_job(pool, job['id'])
         if cancelled is None or cancelled['state'] != 'cancelled':
             continue  # claimed meanwhile
         async with pool.acquire(timeout=5) as connection:
-            await connection.execute('UPDATE jobs SET message = $2 WHERE id = $1', job['id'], f'Skipped: {reason}')
-            await _record_schedule_result(connection, dict(job), {'skipped': reason})
+            await connection.execute('UPDATE jobs SET message = $2 WHERE id = $1', job['id'], f'Skipped: {why}')
+            await _record_schedule_result(connection, dict(job), {'skipped': why})
         ended += 1
     return ended
 

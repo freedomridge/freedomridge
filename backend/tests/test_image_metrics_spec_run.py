@@ -524,7 +524,8 @@ def test_2_1_a_sample_deleted_and_one_added_mid_run(regions_world):
         deleted = await r.call(ADMIN, 'DELETE', f'/api/datasets/{f.dataset_id}/samples/{f.ids[GRADIENT]}')
         assert deleted.is_success, deleted.text
         late = await add_image(r, f, 'late.png')
-        async with upkeep(r):
+        # The delete leaves a note, so a statistics pass queues a field kinds check the next waits behind (g22 rule 2).
+        async with upkeep(r, field_kinds_too=True):
             assert await run_out(r, worker, job_id) == 'succeeded'
             found = await result_of(r, job_id)
             assert (found.computed, found.gone) == (3, 1), found

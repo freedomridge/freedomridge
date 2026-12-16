@@ -6,6 +6,11 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ## Unreleased
 
+### Upgrade notes
+
+- **An index for the order of a dataset's jobs** by migration `0048_lane_order_index.sql` (a partial index of the
+  queued jobs that never started); apply it with `scripts/apply_migrations.sh` as usual.
+
 ### Fixed
 
 - **A reload just after a filter change opens on that filter**, as a reload at any other moment does. Within about
@@ -14,6 +19,27 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 - **A server without AWS credentials no longer stops for about two seconds** at the first picture it reads from S3
   after a start, at the on-demand workers' Check and at the storage page's Test. Looking for credentials that aren't
   there takes that long, and it held up every other request meanwhile; now only the request that needs them waits.
+- **A dataset's jobs start in the order they were asked**
+  ([JOBS.md](docs/architecture/JOBS.md#execution-contract), "Claiming"). Two jobs of one dataset's lane (a bulk edit,
+  then a revert of it; a concept's rescore, then a bulk edit filtered by that concept) could start the other way
+  round: when two of the runner's slots claimed at the same moment, or when the first was for a compute worker and
+  the server's runner took the second. Now a job that hasn't started waits for the earlier ones of its lane, whoever
+  can take them. A job of a kind this version can't run, one asked to be cancelled, and one waiting for another
+  job's index build or map fit still hold nothing.
+- **The Jobs panel says what more waiting jobs wait for**: "for an earlier job on this dataset to start", naming that
+  job as the panel names jobs ("Waiting for an earlier job on this dataset to start (Updating statistics)"; a job's
+  status gives its kind as `waiting_for_kind`), "for a compute worker" (where compute work is left to compute
+  workers; where none is connected and on-demand workers are off, it says so and that it is cancelled if none starts
+  it within 12 hours), "for database restore recovery to finish", "for another index build to finish" while an array field's
+  index is being built, and, for a job this version can't run, that it waits for a version that can.
+- **Where compute work is left to compute workers (`JOB_RUNNER_PLACEMENTS=server`), a map re-fit no worker starts
+  within 12 hours is cancelled**, as a fit no worker claims already was, and the old map stays. Until then it holds
+  its dataset's maintenance jobs behind it only while something can start it: a compute worker connected (heard from
+  in the last minute and a half) or on-demand workers on. With neither, those jobs run as before and the re-fit waits, saying
+  that nothing will start it ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#sizing),
+  [On-demand compute workers](docs/ON_DEMAND_WORKERS.md#how-it-works)). Only time spent waiting for nothing but a
+  worker counts; while nothing can start it, that includes the time its dataset's later jobs ran past it. On one
+  machine, where the server's runner fits maps itself, nothing changes.
 
 ## 3.1.0 (2026-12-06)
 

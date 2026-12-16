@@ -6,34 +6,10 @@ import { Activity } from 'lucide-react';
 import { useToast } from '@/contexts/ToastContext';
 import { ApiError, cancelJob, getActiveDatasetJobs, getDatasetJobHistory, JOB_SUBMITTED_EVENT, notifySamplesMutated, type ActiveDatasetJob } from '@/lib/api';
 import { SAMPLE_COUNT_KEY } from '@/hooks/useSampleCount';
+import { jobName, waitingFor } from '@/lib/job-status';
 
-const NAMES: Record<string, string> = {
-    dataset_deletion: 'Deleting dataset',
-    bulk_mutation: 'Editing or deleting samples',
-    concept_rescore: 'Scoring concept',
-    field_index_build: 'Building field index',
-    ann_index_build: 'Building ANN index',
-    statistics: 'Updating statistics',
-    concept_scoring: 'Scoring concepts',
-    duplicate_maintenance: 'Updating duplicate groups',
-    field_kinds: 'Updating which kinds of sample have each field',
-    refresh_stats: 'Updating statistics',
-    statistics_refresh: 'Updating statistics',
-    create_version: 'Creating version',
-    revert_version: 'Reverting version',
-    bulk_tag: 'Bulk tagging',
-    umap_fit: 'Fitting UMAP',
-    map_refit: 'Re-fitting the map',
-    map_place: 'Placing new points on the map',
-    backup: 'Backing up the database',
-    index_review: 'Reviewing indexes',
-    index_drop: 'Removing an index',
-    index_restore: 'Restoring an index',
-    region_load: 'Loading region boundaries',
-    list_field_registration: 'Adding a list field',
-    field_type_change: "Changing a field's type",
-    image_metrics: 'Image metrics',
-};
+// How jobs are named lives with how they read (lib/job-status); the job history takes it from here.
+export { jobName };
 
 // Jobs whose end changes what the page shows: their completion refreshes the dataset's views,
 // including jobs submitted elsewhere (SDK, another tab) that finish between active-job polls.
@@ -41,10 +17,6 @@ const REFRESHING_KINDS = new Set(['bulk_mutation', 'concept_rescore', 'field_ind
 
 // The lane a job runs in (docs/architecture/JOBS.md): its dataset's jobs of one lane go one at a time.
 const LANE_LABELS: Record<string, string> = { user: 'User work', maintenance: 'Maintenance', background: 'Background' };
-
-export function jobName(kind: string) {
-    return NAMES[kind] || kind.replace(/[_-]+/g, ' ');
-}
 
 function name(job: ActiveDatasetJob) {
     return jobName(job.kind);
@@ -54,7 +26,8 @@ function stateLabel(job: ActiveDatasetJob, owners: ActiveDatasetJob[]) {
     if (job.stalled) return job.cancel_requested ? 'Stalled — cancellation pending' : 'Stalled — waiting for a worker';
     if (job.cancel_requested) return 'Cancellation requested';
     if (job.state === 'running') return 'Running';
-    if (job.waiting_for) return `Waiting ${job.waiting_for}`;
+    const waiting = waitingFor(job);
+    if (waiting) return `Waiting ${waiting}`;
     if (job.retry_delayed) return 'Waiting to retry';
     if (owners.some(owner => owner.id === job.id)) {
         return job.placement === 'compute' ? 'Waiting to resume on compute' : 'Waiting to resume';
