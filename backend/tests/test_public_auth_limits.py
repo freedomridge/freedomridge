@@ -1,14 +1,15 @@
 """Guest admission must protect expensive queries without throttling browsing."""
 
 import asyncio
+import dataclasses
 import os
-import time
 
 import pytest
 from fastapi import Depends
 from PIL import Image
 
-from backend.request_limits import _guest_slots, guest_heavy
+from backend import public_settings
+from backend.request_limits import _guest_slots, guest_heavy, set_request_user
 from backend.routers import auth
 from backend.tests.test_public_auth import account, login_as
 from backend.tests.test_public_auth import auth_database as _auth_database
@@ -19,10 +20,36 @@ auth_database = _auth_database
 pytestmark = pytest.mark.skipif(not os.getenv('FRIDGE_TEST_POSTGRES_DSN'), reason='Disposable PostgreSQL required')
 
 
-async def wait_for_requests(user_id, count):
-    async with asyncio.timeout(2):
-        while user_id not in _guest_slots or _guest_slots[user_id].requests != count:
-            await asyncio.sleep(0.001)
+async def until(what, condition, seen, *requests):
+    """Waits until `condition()` holds; one of `requests` that ends first fails the wait with its answer. The time
+    limit only ends a hung test, and then says `what` was awaited and what `seen()` saw instead."""
+    limit = asyncio.timeout(30)
+    try:
+        async with limit:
+            while not condition():
+                for request in requests:
+                    if request.done():
+                        response = request.result()
+                        raise AssertionError(f'a request ended first: {response.status_code} {response.text[:200]}')
+                await asyncio.sleep(0.001)
+    except TimeoutError:
+        if not limit.expired():
+            raise
+        raise AssertionError(f'{what}: not within 30 s; {seen()}') from None
+
+
+def counted(user_id):
+    """The guest's requests the queue counts now: the ones holding a slot and the ones waiting for one."""
+    return _guest_slots[user_id].requests if user_id in _guest_slots else 0
+
+
+async def wait_for_requests(user_id, count, *requests):
+    await until(
+        f"{count} of the guest's requests counted",
+        lambda: user_id in _guest_slots and _guest_slots[user_id].requests == count,
+        lambda: f'requests counted: {counted(user_id)}',
+        *requests,
+    )
 
 
 def test_media_variants_and_session_reads_bypass_busy_guest(auth_database, monkeypatch, tmp_path):
@@ -82,14 +109,21 @@ def test_media_variants_and_session_reads_bypass_busy_guest(auth_database, monke
 
 def test_queued_query_succeeds_without_holding_database_connection(auth_database, monkeypatch):
     monkeypatch.setenv('FRIDGE_GUEST_CONCURRENCY', '1')
-    monkeypatch.setenv('FRIDGE_GUEST_QUEUE_WAIT_SECONDS', '1')
-    monkeypatch.setenv('FRIDGE_DB_ACQUIRE_TIMEOUT_SECONDS', '0.03')
+    monkeypatch.setenv('FRIDGE_GUEST_QUEUE_WAIT_SECONDS', '30')  # only ends a hung test
 
     async def scenario(database, client):
         user_id = await account(database, 'queued-guest')
         finish = asyncio.Event()
         entered = 0
         app = client._transport.app
+        settings = public_settings.settings
+
+        async def admission(user):
+            if entered:  # the second request, past its session read: it queues while the DB budget is 0.03 s
+                monkeypatch.setattr(public_settings, 'settings', dataclasses.replace(settings, acquire_seconds=0.03))
+            await set_request_user(user)
+
+        monkeypatch.setattr(auth, 'set_request_user', admission)
 
         @app.post('/api/search')
         @guest_heavy
@@ -103,20 +137,25 @@ def test_queued_query_succeeds_without_holding_database_connection(auth_database
         first = asyncio.create_task(client.post('/api/search'))
         second = None
         try:
-            await wait_for_requests(user_id, 1)
-            started = time.monotonic()
+            # The holder is in its handler: past its session update, so its checkouts are back.
+            await until(
+                'the first request in its handler',
+                lambda: entered == 1,
+                lambda: f'entered: {entered}, requests counted: {counted(user_id)}',
+                first,
+            )
             second = asyncio.create_task(client.post('/api/search'))
-            await wait_for_requests(user_id, 2)
+            await wait_for_requests(user_id, 2, first, second)
             # A queue wait longer than the DB acquire budget is safe: no checkout
             # belongs to the waiter, and the holder can still acquire to finish.
             await asyncio.sleep(0.06)
             assert entered == 1 and not second.done()
             assert database.pool.get_idle_size() == database.pool.get_size()
+            monkeypatch.setattr(public_settings, 'settings', settings)  # the 0.03 s was for the queue wait alone
             assert await database.fetchval('SELECT 1') == 1
             finish.set()
-            response = await asyncio.wait_for(second, 1)
+            response = await asyncio.wait_for(second, 30)
             assert response.status_code == 200 and response.json() == {'value': 42}
-            assert time.monotonic() - started >= 0.06
         finally:
             finish.set()
             await first
@@ -168,11 +207,22 @@ def test_cancelled_waiter_does_not_leak_or_split_guest_slots(auth_database, monk
 
 @pytest.mark.parametrize('demo,role,expected_peak', [(True, 'guest', 2), (False, 'guest', 6), (True, 'admin', 6)])
 def test_heavy_burst_preserves_concurrency_and_local_development(auth_database, monkeypatch, demo, role, expected_peak):
+    monkeypatch.setenv('FRIDGE_GUEST_QUEUE_WAIT_SECONDS', '30')  # only ends a hung test
+
     async def scenario(database, client):
         monkeypatch.setenv('DEMO_MODE', str(demo).lower())
         await account(database, 'burst-user', role=role)
-        active = peak = 0
+        arrived = admitted = active = peak = 0
+        finish = asyncio.Event()
         app = client._transport.app
+
+        async def counted_admission(user):
+            nonlocal arrived, admitted
+            arrived += 1
+            await set_request_user(user)  # a guest's heavy query waits here for one of their slots
+            admitted += 1
+
+        monkeypatch.setattr(auth, 'set_request_user', counted_admission)
 
         @app.post('/api/search')
         @guest_heavy
@@ -181,13 +231,25 @@ def test_heavy_burst_preserves_concurrency_and_local_development(auth_database, 
             active += 1
             peak = max(peak, active)
             try:
-                await asyncio.sleep(0.1)
+                await finish.wait()
                 return {'ok': True}
             finally:
                 active -= 1
 
         login_as(client, 'burst-user')
-        responses = await asyncio.gather(*(client.post('/api/search') for _ in range(6)))
+        requests = [asyncio.create_task(client.post('/api/search')) for _ in range(6)]
+        try:
+            # Every request runs or waits for a slot: none moves on until the running ones finish.
+            await until(
+                'all six arrived, every one let through running',
+                lambda: arrived == 6 and active == admitted,
+                lambda: f'requests: 6, arrived: {arrived}, admitted: {admitted}, active: {active}',
+                *requests,
+            )
+            assert active == expected_peak
+        finally:
+            finish.set()
+            responses = await asyncio.gather(*requests)
         assert [r.status_code for r in responses] == [200] * 6
         assert peak == expected_peak
         assert not _guest_slots
