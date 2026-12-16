@@ -11,6 +11,21 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 - **An index for the order of a dataset's jobs** by migration `0048_lane_order_index.sql` (a partial index of the
   queued jobs that never started); apply it with `scripts/apply_migrations.sh` as usual.
 
+### Added
+
+- **The Schedules tab says when nothing can run a map re-fit**
+  ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#sizing)). Where compute work is left to compute workers, no
+  worker is connected and on-demand workers are off, Run now answered "Queued" and nothing ever ran the job. Now the
+  tab says so at its top and in a re-fit schedule's form, to who can edit in the dataset, and so does Run now's
+  answer, with the 12 hours after which such a re-fit is cancelled. Run now still queues it: a worker may be about to
+  come.
+- **Run on this server**: an administrator can run one map re-fit on the server's own job runner, from its schedule's
+  row, where compute work is left to compute workers (`POST …/schedules/{id}/run` with `{"on_server": true}`). Every
+  step runs in the job runner, within the memory the job runner may use (`JOB_RUNNER_MEMORY_LIMIT` in Docker), and a
+  re-fit of that map waiting for a compute worker that has not started is cancelled for it. Where the runner cannot
+  contain a fit (in Docker, without `JOB_RUNNER_MEMORY_LIMIT`), administrators see why instead; a map too large for
+  that memory is refused with both sizes. A schedule's timed runs stay compute work.
+
 ### Fixed
 
 - **A reload just after a filter change opens on that filter**, as a reload at any other moment does. Within about

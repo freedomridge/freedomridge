@@ -907,6 +907,31 @@ worker whose lease ended can never mix its files into a later attempt's.
     may have been behind; it counts as ahead, so a re-fit is never ended early.
 
   Its message says no compute worker started it.
+- While nothing can run a re-fit queued now (compute work left to compute workers, no compute worker live, on-demand
+  workers off: the job row's second wording; the one definition is `nothing_can_run_compute` in `routers/jobs.py`),
+  the Schedules list says so (`refit_warning`), and so does Run now's answer (`warning`) when the job it returns waits
+  for compute and has not started.
+- **Run on this server** (`POST /api/datasets/{id}/schedules/{schedule_id}/run` with `{"on_server": true}`,
+  administrators only; 422 on an index review) queues the re-fit with `placement='server'` and `args.on_server`
+  (absent on every other re-fit), in the maintenance lane, holding `map_fit`, with no start window. The handler then
+  fits here whatever the runner's placements (`fits_here or args.on_server`): its start measures this machine (the
+  memory and containment checks, unchanged), and its export hands the fit to `server`, so no compute worker can claim
+  any step. By its placement alone it holds its place in its lane as any server job, the 12-hour ending never ends it,
+  and its waiting reason never names a compute worker.
+  - Each server slot records in its `workers` capabilities, beside its placements, `fit`:
+    `map_refit.fit_capability()`, found once when the runner starts (`containment()`, and the ceiling of every
+    allowance: RAM less 20%, and no more than the runner's own memory limit). Before anything is queued or cancelled,
+    the request is refused (409 `server_cannot_fit`) unless a slot was heard from in the last minute and every such
+    slot can contain a fit, and (409 `map_too_large_for_server`) when the map's least need, worked out as its start
+    works it out, is above the smallest ceiling. The list offers it (`can_run_on_server`) to an administrator where
+    compute work is left to compute workers and the server can contain a fit, and otherwise tells them why not
+    (`run_on_server_refusal`).
+  - In the transaction that queues it, under the map's admission lock, a re-fit of the map queued for compute that
+    never started is cancelled ("Replaced by a re-fit run on this server"; the answer's `replaced_job_id`). Its row is
+    locked waiting, then decided from `started_at`, not through `cancel_job`: a claim holding it either starts it
+    (returned untouched, `created: false`) or lets go, and it is cancelled. One that started, or is itself on the
+    server, is returned as today. The new job takes its lane's end. A release without this runs a left-over on-server
+    re-fit as any re-fit (its export hands the fit to compute).
 
 **Remote fencing (design, not built yet).** The lease fence covers only SQL inside the
 publication transaction. A remote worker uploads results over HTTP, so a laptop whose lease

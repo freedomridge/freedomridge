@@ -341,10 +341,19 @@ async def run_service(dsn=DATABASE_URL):
             f"job_queue.RUNNABLE_KINDS['server'] must be the runner's handlers: {sorted(handlers)}",
         )
     try:
+        # What this machine says about fitting a map, found once (off the event loop: it can run a probe) and
+        # recorded by every slot beside its placements, for "Run on this server" (routers/schedules.py). It only
+        # decides that offer, so no failure of it stops the runner: the slots then record that it could not be checked.
+        try:
+            fit = await asyncio.to_thread(map_refit.fit_capability)
+        except Exception as error:
+            logger.warning('Could not check whether this machine can contain a map fit', exc_info=True)
+            fit = {'contained': False, 'reason': f'could not be checked: {error}'}
         async with local_runner(
             dsn,
             handlers,
             placements=placements,
+            fit=fit,
             policies={
                 SELECTION_CLEANUP: JobPolicy(max_unit_seconds=15),
                 statistics.KIND: statistics.POLICY,

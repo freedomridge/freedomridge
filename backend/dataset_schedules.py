@@ -328,11 +328,35 @@ async def run_now(pool, schedule: Dict[str, Any], user_id: Optional[int]) -> Tup
                 created_by=user_id,
                 wait=False,
             )
-        if created:
-            await connection.execute(
-                """UPDATE dataset_job_schedules SET last_run_at=clock_timestamp(), last_job_id=$2, last_result=NULL
-                   WHERE id=$1""",
-                schedule['id'],
-                job['id'],
-            )
+        await _ran_now(connection, schedule, job, created)
         return job, created
+
+
+async def run_on_server(pool, schedule: Dict[str, Any], user_id: Optional[int]) -> Tuple[Dict[str, Any], bool, Any]:
+    """An administrator's "Run on this server" of a map re-fit schedule: as Run now, the job queued for the server's
+    runner (map_refit.submit's `on_server`), replacing a re-fit of the map that waits for a compute worker and never
+    started (map_refit.replace_waiting_refit), in the one transaction that queues it. (job, created, the id of the
+    replaced job or None)."""
+    async with job_queue._transaction(pool) as connection:
+        replaced = await map_refit.replace_waiting_refit(connection, schedule['dataset_id'], schedule['target'])
+        job, created = await map_refit.submit(
+            connection,
+            schedule['dataset_id'],
+            schedule['target'],
+            schedule=schedule,
+            created_by=user_id,
+            wait=False,
+            on_server=True,
+        )
+        await _ran_now(connection, schedule, job, created)
+        return job, created, replaced
+
+
+async def _ran_now(connection, schedule: Dict[str, Any], job: Dict[str, Any], created: bool) -> None:
+    if created:
+        await connection.execute(
+            """UPDATE dataset_job_schedules SET last_run_at=clock_timestamp(), last_job_id=$2, last_result=NULL
+               WHERE id=$1""",
+            schedule['id'],
+            job['id'],
+        )

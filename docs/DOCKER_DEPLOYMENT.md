@@ -112,9 +112,19 @@ re-fit holds that dataset's maintenance jobs (statistics, map placement of new s
 until a worker that may take it starts it; the Jobs panel says they wait for an earlier job, and the re-fit "for a
 compute worker". With no worker connected and on-demand workers off, nothing can start it: it holds nothing, those
 jobs run as before, and the re-fit says that no worker is connected. A re-fit no worker starts, or a fit no worker
-claims, within 12 hours is cancelled, and the old map stays. Without a machine of your own, the server
-can start one on AWS for the waiting fits and let it power off afterwards ([On-demand compute
+claims, within 12 hours is cancelled, and the old map stays. The dataset's Schedules tab (Jobs panel) says so too while
+nothing can run a re-fit, to who can edit there, and so does Run now's answer. Without a machine of your own, the
+server can start one on AWS for the waiting fits and let it power off afterwards ([On-demand compute
 workers](ON_DEMAND_WORKERS.md)).
+
+An administrator can also run one re-fit on the server itself: **Run on this server** on a map re-fit schedule's row
+(it asks first). Every step of it, the fit too, runs in the job runner, beside its other work and within the memory
+the job runner may use (`JOB_RUNNER_MEMORY_LIMIT` in Docker); a re-fit of that map waiting for a compute worker that
+has not started is cancelled for it. It is offered where compute work is left to compute workers and the runner can
+contain a fit, which in Docker needs that limit (above): without it, administrators see why it is not offered. A map
+whose least need is above the most a fit can use within that memory is refused at the click, with both sizes; one that
+finds too little memory free when it starts is skipped there, as any re-fit is. A schedule's own timed runs stay
+compute work.
 
 ### Image metrics
 

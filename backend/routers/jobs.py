@@ -283,23 +283,36 @@ def _with_waits(query: str) -> str:
     return f'SELECT jobs.*, {_waits()} FROM ({query}) jobs'
 
 
+# What the compute signal says (_compute_status), in one read: compute_left, whether this deployment leaves compute
+# work to separate workers (job_heartbeat.COMPUTE_LEFT_TO_WORKERS); compute_reachable, whether a compute worker is live
+# or the on-demand launcher is on (job_queue.COMPUTE_REACHABLE); compute_can_start, whether a job queued for compute
+# holds its place (job_queue.COMPUTE_CAN_START). The Schedules tab reads it too (routers/schedules.py).
+COMPUTE_SIGNAL = (
+    f'SELECT ({COMPUTE_LEFT_TO_WORKERS}) AS compute_left, {COMPUTE_REACHABLE} AS compute_reachable, '
+    f'{COMPUTE_CAN_START} AS compute_can_start'
+)
+
+
+def nothing_can_run_compute(status) -> bool:
+    """Whether nothing can run a job queued for compute now, waiting for nothing else, from what COMPUTE_SIGNAL read:
+    this deployment leaves compute work to separate workers, no compute worker is live and the on-demand launcher is
+    off. Unknown (no server slot heard from in the last minute, or one that records no placements) is not this. The
+    one definition of that state: the job row's second wording (_NO_COMPUTE_WORKER), and the Schedules tab's warning
+    and Run now's (routers/schedules.py)."""
+    return status.get('compute_left') is True and status.get('compute_reachable') is False
+
+
 async def _compute_status(rows) -> list[dict]:
-    """`rows`, each with what the compute signal says: compute_left, whether this deployment leaves compute work to
-    separate workers (job_heartbeat.COMPUTE_LEFT_TO_WORKERS); compute_reachable, whether a compute worker is live or
-    the on-demand launcher is on (job_queue.COMPUTE_REACHABLE); compute_can_start, whether a job queued for compute
-    holds its place (job_queue.COMPUTE_CAN_START). They read the workers table, which no index of a list's own query
-    serves, so once, and only when a row needs them: a queued compute job that never started, or one queued for
-    compute that is the earliest job ahead of another."""
+    """`rows`, each with what the compute signal says (COMPUTE_SIGNAL). It reads the workers table, which no index of a
+    list's own query serves, so once, and only when a row needs it: a queued compute job that never started, or one
+    queued for compute that is the earliest job ahead of another."""
     status: dict = {'compute_left': None, 'compute_reachable': None, 'compute_can_start': None}
     if any(
         (row['state'] == 'queued' and row['started_at'] is None and row['placement'] == 'compute')
         or row.get('held_by') != row.get('held_by_unless_compute')
         for row in rows
     ):
-        found = await db.fetchrow(
-            f'SELECT ({COMPUTE_LEFT_TO_WORKERS}) AS compute_left, {COMPUTE_REACHABLE} AS compute_reachable, '
-            f'{COMPUTE_CAN_START} AS compute_can_start',
-        )
+        found = await db.fetchrow(COMPUTE_SIGNAL)
         status = {key: found[key] for key in status}
     return [{**row, **status} for row in rows]
 
@@ -338,7 +351,7 @@ def waiting_for(job, user: dict) -> str | None:
         return _EARLIER
     alone = job.get('ready') and job.get('lane_owned') is False
     if job['placement'] == 'compute' and job.get('compute_left') and alone:
-        return _COMPUTE_WORKER if job.get('compute_reachable') else _NO_COMPUTE_WORKER
+        return _NO_COMPUTE_WORKER if nothing_can_run_compute(job) else _COMPUTE_WORKER
     return None
 
 

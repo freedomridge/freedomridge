@@ -308,8 +308,19 @@ def test_13_a_first_job_queued_where_no_worker_runs_its_kind_holds_nothing(regis
     registry_database(scenario)
 
 
+def _is_compute(value):
+    return isinstance(value, ast.Constant) and value.value == 'compute'
+
+
 def _compute(keyword):
-    return keyword.arg == 'placement' and isinstance(keyword.value, ast.Constant) and keyword.value.value == 'compute'
+    """A `placement` keyword that is the constant 'compute', or a conditional expression with that constant in either
+    branch (an on-server re-fit's placement, contract g25 rule 8: 'server' if on the server, else 'compute')."""
+    if keyword.arg != 'placement':
+        return False
+    value = keyword.value
+    if isinstance(value, ast.IfExp):
+        return _is_compute(value.body) or _is_compute(value.orelse)
+    return _is_compute(value)
 
 
 class _RunnerHandlers(Exception):
