@@ -2,9 +2,9 @@ import { test, expect, type Page } from '@playwright/test';
 import { AUTH_STATE, expectTotal, gotoDataset } from './helpers';
 import { adminLogin, apiFetch, deleteDatasetAndWait } from './api';
 import {
-    TOTAL, addIdxStage, asksFor, atStart, chips, createDataset, createView, drawSquare, expectAddress, historyLength, hold,
-    holdReload, parameters, recordAtStart, recordHistoryWrites, releaseAll, reloadWithStateDropped, shown, showMap,
-    writesQuery,
+    TOTAL, addIdxStage, asksFor, atStart, chips, createDataset, createView, drawSquare, expectAddress, expectEntry,
+    historyLength, hold, holdReload, parameters, recordAtStart, recordHistoryWrites, releaseAll, reloadWithStateDropped,
+    shown, showMap, writesQuery,
 } from './reload-keeps-filters-helpers';
 
 // A reload keeps the filters just applied. The dataset page keeps its filters in the browser's history entry and
@@ -59,7 +59,8 @@ test('a reload as a filter\'s entry is written, before its address, opens on the
     const format = await hold(page, '**/filter_query/format');
     await addIdxStage(page, '>=', '6');
     await expectTotal(page, 6);
-    await expect.poll(format.asked).toBeGreaterThan(0);  // the entry is written: its address is being made
+    await expectEntry(page, { stages: ['idx >= 6'] });  // the entry is written
+    await expect.poll(() => format.asked((route) => asksFor(route, '>=', 6))).toBeGreaterThan(0);  // its address is being made
     expect(parameters(page)).toEqual({ q: '' });
 
     await reloadWithStateDropped(page);
@@ -94,7 +95,8 @@ test('an address written after the reload began: the reload opens on the entry\'
     const parse = await hold(page, '**/filter_query/parse');
     await addIdxStage(page, '>=', '6');
     await expectTotal(page, 6);
-    await expect.poll(parse.asked).toBeGreaterThan(0);  // the entry is written, its address's text asked for
+    await expectEntry(page, { stages: ['idx >= 6'] });  // the entry is written
+    await expect.poll(() => parse.asked((route) => asksFor(route, '>=', 6))).toBeGreaterThan(0);  // its address's text asked for
     expect(parameters(page)).toEqual({ q: '' });
     const before = await shown(page);
 
@@ -164,7 +166,8 @@ test('another tab\'s filters do not leak into the fault\'s reload', async ({ pag
     const format = await hold(page, '**/filter_query/format');
     await addIdxStage(page, '>=', '6');
     await expectTotal(page, 6);
-    await expect.poll(format.asked).toBeGreaterThan(0);
+    await expectEntry(page, { stages: ['idx >= 6'] });
+    await expect.poll(() => format.asked((route) => asksFor(route, '>=', 6))).toBeGreaterThan(0);
     expect(parameters(page)).toEqual({ q: '' });
 
     // Tab B, the same dataset, opens on the saved filters (idx >= 6) and adds idx >= 9: the saved filters are B's now,
@@ -199,6 +202,8 @@ test('another tab\'s filters do not leak into the fault\'s reload', async ({ pag
 // entry holds comes back, and the dataset's default view is not put on top. Opened from a saved view's link, a filter
 // added (its text held, so the address stays the view's), then what each part adds.
 test.describe('everything the entry holds comes back', () => {
+    // The view's stages and idx != 4, as the entry holds them.
+    const stages = ['idx >= 2', 'idx < 8', 'idx != 4'];
     // The view of idx 2 to 7 opened, and idx != 4 added: 5 samples, three chips, the view's link still the address.
     async function openTheViewAndAddAFilter(page: Page) {
         await recordAtStart(page);
@@ -208,7 +213,8 @@ test.describe('everything the entry holds comes back', () => {
         const format = await hold(page, '**/filter_query/format');
         await addIdxStage(page, '!=', '4');
         await expectTotal(page, 5);
-        await expect.poll(format.asked).toBeGreaterThan(0);  // its entry is written
+        await expectEntry(page, { stages });  // its entry is written
+        await expect.poll(() => format.asked((route) => asksFor(route, '!=', 4))).toBeGreaterThan(0);  // its address is being made
         await expect(page.getByTestId('panel-grid').getByTestId('grid-cell')).toHaveCount(5, { timeout: 15_000 });
         return format;
     }
@@ -221,10 +227,9 @@ test.describe('everything the entry holds comes back', () => {
 
     test('a selection, and the saved view the filters came from', async ({ page }) => {
         await openTheViewAndAddAFilter(page);
-        const length = await historyLength(page);
         await page.getByTestId('panel-grid').getByTestId('grid-cell').first().click({ modifiers: ['ControlOrMeta'] });
         await expect(page.getByTestId('grid-selection-count')).toContainText('1 selected');
-        await expect.poll(() => historyLength(page)).toBeGreaterThan(length);  // the selection's entry
+        await expectEntry(page, { stages, selected: 1 });  // the selection's entry
         expect(parameters(page)).toEqual({ view: middle.slug });
 
         await reloadWithStateDropped(page);
@@ -259,12 +264,12 @@ test.describe('everything the entry holds comes back', () => {
         const format = await hold(page, '**/filter_query/format');
         await addIdxStage(page, '!=', '4');
         await expectTotal(page, 5);
-        await expect.poll(format.asked).toBeGreaterThan(0);
-        const length = await historyLength(page);
+        await expectEntry(page, { stages });
+        await expect.poll(() => format.asked((route) => asksFor(route, '!=', 4))).toBeGreaterThan(0);
         await drawSquare(page, map!);
         const region = page.getByTestId('draft-filters').getByText('Map region', { exact: true });
         await expect(region).toBeVisible();
-        await expect.poll(() => historyLength(page)).toBeGreaterThan(length);  // the polygon's entry
+        await expectEntry(page, { stages, polygon: true });  // the polygon's entry
         expect(parameters(page)).toEqual({ view: middle.slug });
 
         await reloadWithStateDropped(page);

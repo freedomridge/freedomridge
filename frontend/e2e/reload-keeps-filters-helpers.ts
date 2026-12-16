@@ -3,7 +3,7 @@ import { apiFetch } from './api';
 
 // Helpers of e2e/reload-keeps-filters*.spec.ts: a reload keeps the filters just applied. Everything here reads what a
 // person or another page can see (totals, chips, the address, a new tab), what a script at a document's start reads,
-// or the browser's own history; nothing reads the page's internals.
+// or the browser's own history (the state the page wrote on its entries included); nothing reads the page's internals.
 
 export const TOTAL = 12;  // each dataset these specs make
 export const chips = (page: Page) => page.getByTestId('query-stage-chip');
@@ -105,10 +105,10 @@ export async function hold(page: Page, url: string, which: (route: Route) => boo
 
 type Filter = { field?: string; operator?: string; value?: unknown; filters?: Filter[] };
 
-/** Whether a filter_query/format request's filters hold `idx <operator> <value>`, at any depth (a stage's filter may be
- * a group). */
+/** Whether a filter_query/format request's filters (a parse request's: the filters it reads back) hold
+ * `idx <operator> <value>`, at any depth (a stage's filter may be a group). */
 export function asksFor(route: Route, operator: string, value: number): boolean {
-    let body: { filters?: Filter[] } | null = null;
+    let body: { filters?: Filter[]; current?: Filter[] } | null = null;
     try {
         body = route.request().postDataJSON();
     } catch {
@@ -116,7 +116,42 @@ export function asksFor(route: Route, operator: string, value: number): boolean 
     }
     const holds = (f: Filter): boolean => (f.field === 'idx' && f.operator === operator && String(f.value) === String(value))
         || (f.filters ?? []).some(holds);
-    return (body?.filters ?? []).some(holds);
+    return (body?.filters ?? body?.current ?? []).some(holds);
+}
+
+// --- The current entry ---
+
+/** The current history entry, as the page wrote it. */
+export interface Entry {
+    // The entry is the page's (marked `_fridge`); the rest is empty when it isn't.
+    own: boolean;
+    // Its applied stages, each as its rules ("idx >= 6"; a stage's filter may be a group, its rules joined with AND).
+    stages: string[];
+    // How many samples it holds selected.
+    selected: number;
+    // Whether it holds a map region drawn.
+    polygon: boolean;
+}
+export const entry = (page: Page) => page.evaluate((): Entry => {
+    const rules = (f: Filter | undefined): string[] => (
+        !f ? [] : f.field ? [`${f.field} ${f.operator} ${String(f.value)}`] : (f.filters ?? []).flatMap(rules)
+    );
+    const state = window.history.state;
+    const own = state?._fridge === true;
+    return {
+        own,
+        stages: own ? (state.viewStages ?? []).map((stage: { filter?: Filter }) => rules(stage.filter).join(' AND ')) : [],
+        selected: own ? (state.selectedIds ?? []).length : 0,
+        polygon: own && state.currentPolygon != null,
+    };
+});
+/**
+ * Waits until the current entry is the page's and holds `expected`: the entry of the change just made is written. The
+ * page writes it a while after the change (its writes are debounced), so neither a longer history (an earlier change's
+ * entry pushed meanwhile) nor a request the page made says that it is.
+ */
+export async function expectEntry(page: Page, expected: Partial<Omit<Entry, 'own'>>) {
+    await expect.poll(() => entry(page)).toMatchObject({ own: true, ...expected });
 }
 
 /**
