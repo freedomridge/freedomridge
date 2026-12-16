@@ -53,7 +53,9 @@ export default function WorkersPage() {
                     </Link>
                     <h1 className="text-3xl font-bold text-white">Compute Workers</h1>
                     <p className="text-zinc-400 mt-1 mb-6">
-                        Machines that run heavy jobs, such as map re-fits, for this server. An admin sees every worker; you see yours.
+                        Machines that run heavy jobs, such as map re-fits, for this server. A worker started with{' '}
+                        <code className="text-zinc-300">--kinds map_refit,image_metrics</code> also computes image metrics. An admin
+                        sees every worker; you see yours.
                     </p>
                     <PermissionGate
                         role="power_user"

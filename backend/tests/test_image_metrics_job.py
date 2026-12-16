@@ -78,8 +78,11 @@ async def world(r, objects: dict[str, Any], paths: list[str], s3: Any = None) ->
         )
     s3 = s3 or StandInS3(objects)
 
+    async def get_s3_client():
+        return s3
+
     async def backend(route, source=None):
-        return SimpleNamespace(s3_client=s3)
+        return SimpleNamespace(get_s3_client=get_s3_client)
 
     r.monkeypatch.setattr(media_read, 'backend_for_route', backend)
     return s3

@@ -4,6 +4,10 @@ A server can start a compute worker itself when a compute job, such as a map re-
 to take it, and the worker's machine powers off once it has been idle. A deployment without a machine of its own for
 heavy jobs pays only for the minutes they run: a spot machine with 64 GB of RAM costs cents an hour.
 
+On-demand machines take map re-fits only. A run of image metrics never starts one and never waits for one: the server
+computes it, and a worker someone started with the kind named takes its units over
+([DOCKER_DEPLOYMENT.md](DOCKER_DEPLOYMENT.md#image-metrics)).
+
 It's off until an admin turns it on under **Settings → Compute Workers → On-demand workers**. AWS EC2 is the only
 provider so far.
 
@@ -18,6 +22,12 @@ Once a minute, the job runner:
    it, no started machine is still connecting, and the limits allow it. The job says "Starting a compute worker".
    A free worker counts only for the jobs it can take: an admin's worker takes any, a power user's only jobs on
    datasets that user has edit in.
+
+While a re-fit waits for a worker that is connected or that on-demand workers can start, its dataset's later
+maintenance jobs (statistics, map placement of new samples, duplicate and concept upkeep) wait behind it: a dataset's
+jobs start in the order they were asked. The Jobs panel says the re-fit waits "for a compute worker" and the others
+"for an earlier job on this dataset to start". With on-demand workers off and no worker connected, the re-fit holds
+nothing and says so. A re-fit no worker starts within 12 hours is cancelled, and the old map stays.
 
 A machine is a spot instance of the configured type, launched on-demand only when AWS has no spot capacity for it.
 It boots AWS's current Amazon Linux 2023 (read from AWS's public SSM parameter, so there is no image to maintain),

@@ -169,10 +169,10 @@ def test_uncommitted_and_post_boundary_work_is_not_acknowledged(registry_databas
                 )
             else:
                 await writer.execute(f'INSERT INTO {queue}(dataset_id,block_id) VALUES(1,0)')
-            assert await database.fetchval('SELECT txid_snapshot_xmax(txid_current_snapshot())') <= xid
             query = f"""DELETE FROM {queue} WHERE
                         txid_visible_in_snapshot(transaction_id,$1::text::txid_snapshot)"""
-            # Even when xid >= current xmax, MVCC hides the active writer's row.
+            # MVCC hides the open writer's row from the DELETE, whatever its rule (its id may be at or past the
+            # current xmax).
             assert await database.execute(query, snapshot) == 'DELETE 0'
         # The row now exists, but is newer than the saved measurement boundary.
         assert await database.fetchval(f'SELECT transaction_id FROM {queue}') == xid

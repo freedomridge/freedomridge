@@ -2,9 +2,9 @@
 
 import { useState, type FormEvent } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { X } from 'lucide-react';
-import { createDataset } from '@/lib/api';
+import { createDataset, getDatasetCreation } from '@/lib/api';
 
 export function CreateDatasetModal({ onClose }: { onClose: () => void }) {
     const queryClient = useQueryClient();
@@ -17,12 +17,28 @@ export function CreateDatasetModal({ onClose }: { onClose: () => void }) {
             onClose();
         },
     });
+    // While something holds the locks creation needs (an index build, a database cleanup), Create waits with the
+    // reason; the dialog asks again every 3 s. If asking fails, creating isn't blocked: the server still decides.
+    const creation = useQuery({
+        queryKey: ['dataset-creation'],
+        queryFn: getDatasetCreation,
+        refetchInterval: 3_000,
+        refetchIntervalInBackground: false,
+        gcTime: 0,
+        // The poll is the retry: a failed check says so at once, and the next poll asks again 3 s later.
+        retry: false,
+        // The note says it; no "Couldn't load data" toast on every failed poll (providers.tsx).
+        meta: { errorHandledLocally: true },
+    });
+    // A failed check keeps the last answer's data (React Query), so its reason is stale then: Create isn't held by it.
+    const waitReason = !creation.isError && creation.data && !creation.data.ready ? creation.data.message : null;
+    const note = waitReason ?? (creation.isError ? "Couldn't check whether a dataset can be created now." : null);
     const close = () => {
         if (!mutation.isPending) onClose();
     };
     const submit = (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
-        if (name.trim() && !mutation.isPending) mutation.mutate();
+        if (name.trim() && !mutation.isPending && !waitReason) mutation.mutate();
     };
 
     return (
@@ -71,6 +87,7 @@ export function CreateDatasetModal({ onClose }: { onClose: () => void }) {
                                 className="w-full bg-zinc-800 border border-zinc-700 rounded px-3 py-2"
                             />
                         </div>
+                        {note && <p role="status" className="text-sm text-amber-300">{note}</p>}
                         {mutation.error && <p role="alert" className="text-sm text-red-400">{mutation.error.message}</p>}
                         <div className="flex justify-end gap-3">
                             <button
@@ -83,7 +100,8 @@ export function CreateDatasetModal({ onClose }: { onClose: () => void }) {
                             </button>
                             <button
                                 type="submit"
-                                disabled={!name.trim() || mutation.isPending}
+                                disabled={!name.trim() || mutation.isPending || !!waitReason}
+                                title={waitReason ?? undefined}
                                 className="px-4 py-2 rounded bg-cyan-600 hover:bg-cyan-700 disabled:opacity-50"
                             >
                                 {mutation.isPending ? 'Creating…' : 'Create Dataset'}

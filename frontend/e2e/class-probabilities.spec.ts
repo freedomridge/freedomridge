@@ -38,6 +38,11 @@ test('a class-probability field draws its class map, follows a rule live, and sa
                 },
             }),
         });
+        // The page reads that a field is a class-probability overlay from the statistics' record of the fields: until
+        // the statistics job a write starts has counted it, the schema may call it a plain object and the sidebar then
+        // shows no row for it. That job can still be waiting its turn when the page opens (the page asks for its
+        // fields once), so wait for it here.
+        await apiFetch(cookie, `/datasets/${dataset.id}/refresh-stats`, { method: 'POST' });
 
         // Two pixels: the left is soil for certain (255 | 0), the right a weed at 200/255 = 0.78 (55 | 200).
         const [image, planes] = await page.evaluate(() => {

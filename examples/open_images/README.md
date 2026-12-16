@@ -100,7 +100,7 @@ rerun deliberately leaves already imported samples unchanged.
 | Bounding boxes | `detections`: `Detection` labels named by class, normalized XYWH, with `confidence`, `source` and the five flags as booleans: `is_occluded`, `is_truncated`, `is_group_of`, `is_depiction`, `is_inside` (the CSV's -1, "unknown", is no value) |
 | Both verified image-label CSVs | `positive_labels`: positive classifications; `negative_classes`: plain filterable strings. `verified_absent` retains class/source provenance without classification-shaped `label` keys. Repeated verification records across CSVs are retained, never silently deduplicated |
 | V7 point labels | `points`: one `Keypoint` per row named by class, including **yes, no and unsure**: `answer` (yes, no or unsure), `source`, `yes_votes`, `no_votes`, `unsure_votes` |
-| Instance masks | `instance_mask_000`, etc.: independent full-frame `Segmentation` overlays pointing to indexed local PNGs; `mask_instances`: matching detection IDs, box ID, `predicted_iou`, `clicks` and mask field. No compositing that loses overlaps |
+| Instance masks | `masks`: one list of `InstanceMask`, each with its class `label`, its BoxID as `id`, its box as `detection_id` and every box at its bounds as `detection_ids` (more than one when boxes repeat), `predicted_iou` and `clicks`; each mask's own black-and-white PNG no larger than the stored image, so overlapping masks are never flattened together. A box lists its masks in `mask_ids`; `mask_count` counts them |
 | Visual relationships | `relationships`: one union-box `Detection` per relation, labeled with the predicate, with subject/object names and their separate rotated boxes |
 | Localized Narratives | `captions`: one searchable text, a narrative per line; mouse traces, timed captions and voice links discarded before indexing |
 | Image metadata | `image_id`, `split`, `rotation` (degrees, blank read as 0), `width`, `height`; of the image list's other columns only the credit is kept: `attribution`, `license`, `license_url`, `source_url` |
@@ -110,7 +110,7 @@ rerun deliberately leaves already imported samples unchanged.
 | Embeddings | Normalized inline CLIP vectors in `clip` by default, with the matching model registered |
 
 Label IDs use source file/row identities: a detection's `id` is `box-<row>` of the box CSV, a mask's is
-its BoxID (also in `mask_instances`). Each fact is stored once, directly on
+its BoxID. Each fact is stored once, directly on
 each label for filtering, under Freedom Ridge's names; classes go by their names, and Google's class
 codes (`/m/...`) are not kept. Coordinates use the displayed frame; the original files retain raw
 coordinates. Narrative mouse, voice and timing data are omitted. Author and Title are HTML-unescaped.

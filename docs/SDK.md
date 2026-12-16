@@ -115,6 +115,33 @@ job's lease meanwhile; if the lease is lost, or someone cancels the job, the fit
 SIGTERM) gives the job back. Work files live in `FRIDGE_WORKER_DIR` (default `~/.fridge/worker`), one folder
 per job, removed when it ends.
 
+**Image metrics, too, with `--kinds map_refit,image_metrics`.** A worker takes map re-fits only unless it is started
+with `image_metrics` named (`--kinds` takes `map_refit` and `image_metrics`). Then, while it is free and its owner may
+edit the dataset, the server offers it a run's units ([DOCKER_DEPLOYMENT.md](DOCKER_DEPLOYMENT.md#image-metrics)):
+
+```bash
+FRIDGE_API_URL=https://YOUR_DOMAIN/api FRIDGE_API_TOKEN=<worker token> python -m fridge.worker \
+  --kinds map_refit,image_metrics
+```
+
+- It computes a unit's images for about a minute, with the SDK's own `compute_image_metrics`, in processes of its
+  own at the lowest priority, as many as the machine has CPUs, and sends the numbers back; the server checks them and
+  writes them as its own. A picture that takes its process down, or outlasts the server's limit for one image, is
+  counted too large (or, for a crash, as one that could not be decoded) and the others go on.
+- Memory is this machine's: a picture needing more than its memory less a fifth (or its container's limit) is too
+  large for it; one needing more than is free now waits, the job's message saying so, then is counted short of memory.
+- Images in S3 or MinIO are read by links the server signs for each object, living at most ten minutes, which the
+  worker never prints or stores; local files and `gcs` are read through the server, one at a time. A link whose host
+  the worker can't reach is read through the server instead. Reading through the server costs the server's page a
+  little: measured on two CPUs with a worker reading back to back, a thumbnail took 6% longer (its p95 12%), the
+  server's reads running at the lowest CPU priority. Outside the storage's network, the worker downloads every image once,
+  which AWS charges for.
+- Anything that stops a unit (storage failing as a whole, the worker stopping, a lost machine) gives the unit back to
+  the server, which computes it.
+- No extra package is needed: the base install has numpy and Pillow.
+- Against a server that takes no image metrics from workers, the worker says `This server takes no image metrics from
+  workers; taking map re-fits only.` and goes on with map re-fits.
+
 `--exit-when-idle SECONDS` makes the worker exit once it has had no job for that long, an unreachable server
 included, so a machine started for some jobs can power off when they're done.
 

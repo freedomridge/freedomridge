@@ -8,6 +8,7 @@ import pytest
 from backend import map_refit
 from backend.map_artifacts import LocalArtifactStore
 from backend.tests import test_field_registry_postgres
+from backend.tests.lane_order_spec_helpers import slot_on_record
 from backend.tests.test_job_runner import make_worker
 from backend.tests.test_map_refit import fake_fit, map_points, map_state, seed, submit
 
@@ -36,6 +37,8 @@ def test_the_fit_runs_on_compute_and_the_rest_on_the_server(registry_database, t
         old = await map_points(database)
         job = await submit(database)
         server, compute = await runner(database, store, ('server',)), await runner(database, store, ('compute',))
+        for slot in (server, compute):  # each on record with its placements, as its runner's run() writes (g22 test 20)
+            await slot_on_record(database, slot)
         seen = []  # (placement, phase) at each hand-off
         for _ in range(20):
             row = await database.fetchrow('SELECT state, placement, checkpoint FROM jobs WHERE id = $1', job['id'])
@@ -62,6 +65,7 @@ def test_one_runner_that_takes_both_never_hands_the_job_back(registry_database, 
         await seed(database, n=120)
         job = await submit(database)
         both = await runner(database, store, ('server', 'compute'))  # the default step budget: 10 s
+        await slot_on_record(database, both)  # as its runner's run() writes it first: compute can start (g22 test 20)
         await both.run_once()
         row = await database.fetchrow('SELECT state, attempt FROM jobs WHERE id = $1', job['id'])
         assert (row['state'], row['attempt']) == ('succeeded', 1)

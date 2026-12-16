@@ -10,7 +10,7 @@ from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, SerializerFunctionWrapHandler, model_serializer
 from starlette.datastructures import State
 
 from ..access import (
@@ -27,8 +27,21 @@ from ..access import (
 from ..assistant.identity import assistant_door
 from ..database import db
 from ..index_actions import public_message
-from ..job_queue import JOB_TABLE, CancelRefused, QueueBusy, cancel_job
+from ..job_heartbeat import COMPUTE_LEFT_TO_WORKERS
+from ..job_queue import (
+    COMPUTE_CAN_START,
+    COMPUTE_REACHABLE,
+    EXCLUSIVE_LOCK,
+    JOB_TABLE,
+    RESTORE_RECOVERY_KINDS,
+    CancelRefused,
+    QueueBusy,
+    cancel_job,
+    earlier_holds,
+    runnable_kinds,
+)
 from ..job_wait import job_outcome
+from ..map_refit import UNCLAIMED_FIT_HOURS
 from ..security import private_guest
 from .auth import get_current_user
 
@@ -45,6 +58,16 @@ _WAITING_FOR = {  # by the resource's name before any ':' (a follower's sync has
     'map_fit': 'for another map re-fit to finish (one at a time)',
     'follower_sync': "for this primary's running sync to finish (one at a time per primary)",
 }
+_CANNOT_RUN = 'for a version that can run it: this version cannot run this kind of job'
+_RECOVERY = 'for database restore recovery to finish'
+_EARLIER = 'for an earlier job on this dataset to start'
+_COMPUTE_WORKER = 'for a compute worker'
+# Where no compute worker is live and the on-demand launcher is off: nothing can start it, so it holds nothing, and the
+# map re-fit expiry ends it (map_refit.expire_unclaimed_fits).
+_NO_COMPUTE_WORKER = (
+    'for a compute worker, but none is connected and on-demand workers are off; '
+    f'it is cancelled if none starts it within {UNCLAIMED_FIT_HOURS} hours'
+)
 # A bulk edit of tags alone (`tags`, or a mirror's own `@local.tags`), which the tag level may start (and so stop,
 # resume or discard: _kind_level).
 _TAGS_ONLY = (
@@ -83,7 +106,18 @@ class JobProgress(BaseModel):
     message: str | None
 
 
-class JobStatus(BaseModel):
+class _KindLeftOutUnlessNamed(BaseModel):
+    """An answer leaves `waiting_for_kind` out unless it names a kind: every other reads as before the field was."""
+
+    @model_serializer(mode='wrap')
+    def _named_only(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if data.get('waiting_for_kind') is None:
+            data.pop('waiting_for_kind', None)
+        return data
+
+
+class JobStatus(_KindLeftOutUnlessNamed):
     id: UUID
     kind: str
     dataset_id: int | None
@@ -109,6 +143,8 @@ class JobStatus(BaseModel):
     started_by: str
     # What a queued job that hasn't started waits for, when it isn't its turn yet: "for ..." (waiting_for).
     waiting_for: str | None = None
+    # The kind of the earlier job of its lane it waits for, for the page to name (waiting_for_kind); left out otherwise.
+    waiting_for_kind: str | None = None
     # The job lists only: whether the caller may stop, resume or discard it (_can_cancel), as the active list's
     # can_cancel says for a running one.
     can_control: bool | None = None
@@ -119,7 +155,7 @@ class JobPage(BaseModel):
     next_cursor: str | None
 
 
-class ActiveJobStatus(BaseModel):
+class ActiveJobStatus(_KindLeftOutUnlessNamed):
     id: UUID
     kind: str
     placement: Literal['server', 'compute']
@@ -135,6 +171,7 @@ class ActiveJobStatus(BaseModel):
     # behind the lane's owner nor holds up the lane's other jobs.
     dataset_lane: bool = True
     waiting_for: str | None = None  # as JobStatus.waiting_for
+    waiting_for_kind: str | None = None  # as JobStatus.waiting_for_kind
 
 
 # Read-only jobs about one dataset that belong to no dataset lane, so they never wait behind a long
@@ -211,10 +248,89 @@ async def _controlled_job(job_id: UUID, user: dict):
     return job
 
 
+# What waiting_for reads beyond a job's own row (`jobs`). For a queued job that never started: the kind of the earliest
+# job of its lane holding it back (job_queue.earlier_holds), counting a job queued for compute as holding (held_by) and
+# not (held_by_unless_compute), as such a job holds its place only while something can start it; and for a compute job
+# whether a started job owns its lane. Once a statement: whether restore recovery is pending; whether the queue's claim
+# lock for index builds is held, as the array-field index build holds it while it runs, no job owning it (read for
+# display only, never by a claim). What the compute signal says is read apart, only when needed (_compute_status).
+_UNSTARTED = "jobs.state = 'queued' AND jobs.started_at IS NULL AND jobs.dataset_id IS NOT NULL"
+
+
+def _waits() -> str:
+    """The columns of what waiting_for reads beyond a job's own row. The kinds this release runs are written into the
+    SQL as it stands (job_queue.RUNNABLE_KINDS; their names hold no quote), so the list queries' parameters stay
+    theirs."""
+    listed = f"earlier.placement||':'||earlier.kind = ANY(ARRAY[{','.join(f"'{kind}'" for kind in runnable_kinds())}])"
+    first = 'ORDER BY earlier.available_at, earlier.created_at, earlier.id LIMIT 1'
+    return f"""CASE WHEN {_UNSTARTED} THEN (
+        SELECT earlier.kind FROM {earlier_holds(listed, compute='TRUE')} {first}) END AS held_by,
+    CASE WHEN {_UNSTARTED} THEN (
+        SELECT earlier.kind FROM {earlier_holds(listed, compute='FALSE')} {first}) END AS held_by_unless_compute,
+    CASE WHEN {_UNSTARTED} AND jobs.placement = 'compute' THEN EXISTS (
+        SELECT 1 FROM jobs owner WHERE owner.dataset_id = jobs.dataset_id AND owner.lane = jobs.lane
+          AND (owner.state = 'running' OR (owner.state = 'queued' AND owner.started_at IS NOT NULL))
+    ) END AS lane_owned,
+    jobs.available_at <= clock_timestamp() AS ready,
+    (SELECT restored_work_pending()) AS recovering,
+    (SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = {EXCLUSIVE_LOCK}::oid
+        AND objid = hashtext('index_build')::oid AND objsubid = 2 AND granted)) AS index_builds_claimed"""
+
+
+def _with_waits(query: str) -> str:
+    """A list's rows, as `jobs`, with _waits() computed on its final rows only, after its limit (a column of the list's
+    own query changed that query's plan). The caller orders them."""
+    return f'SELECT jobs.*, {_waits()} FROM ({query}) jobs'
+
+
+# What the compute signal says (_compute_status), in one read: compute_left, whether this deployment leaves compute
+# work to separate workers (job_heartbeat.COMPUTE_LEFT_TO_WORKERS); compute_reachable, whether a compute worker is live
+# or the on-demand launcher is on (job_queue.COMPUTE_REACHABLE); compute_can_start, whether a job queued for compute
+# holds its place (job_queue.COMPUTE_CAN_START). The Schedules tab reads it too (routers/schedules.py).
+COMPUTE_SIGNAL = (
+    f'SELECT ({COMPUTE_LEFT_TO_WORKERS}) AS compute_left, {COMPUTE_REACHABLE} AS compute_reachable, '
+    f'{COMPUTE_CAN_START} AS compute_can_start'
+)
+
+
+def nothing_can_run_compute(status) -> bool:
+    """Whether nothing can run a job queued for compute now, waiting for nothing else, from what COMPUTE_SIGNAL read:
+    this deployment leaves compute work to separate workers, no compute worker is live and the on-demand launcher is
+    off. Unknown (no server slot heard from in the last minute, or one that records no placements) is not this. The
+    one definition of that state: the job row's second wording (_NO_COMPUTE_WORKER), and the Schedules tab's warning
+    and Run now's (routers/schedules.py)."""
+    return status.get('compute_left') is True and status.get('compute_reachable') is False
+
+
+async def _compute_status(rows) -> list[dict]:
+    """`rows`, each with what the compute signal says (COMPUTE_SIGNAL). It reads the workers table, which no index of a
+    list's own query serves, so once, and only when a row needs it: a queued compute job that never started, or one
+    queued for compute that is the earliest job ahead of another."""
+    status: dict = {'compute_left': None, 'compute_reachable': None, 'compute_can_start': None}
+    if any(
+        (row['state'] == 'queued' and row['started_at'] is None and row['placement'] == 'compute')
+        or row.get('held_by') != row.get('held_by_unless_compute')
+        for row in rows
+    ):
+        found = await db.fetchrow(COMPUTE_SIGNAL)
+        status = {key: found[key] for key in status}
+    return [{**row, **status} for row in rows]
+
+
+def _held_by(job) -> str | None:
+    """The kind of the earliest job of its lane holding `job` back: one queued for compute counts only while
+    something can start it."""
+    return job.get('held_by_unless_compute') if job.get('compute_can_start') is False else job.get('held_by')
+
+
 def waiting_for(job, user: dict) -> str | None:
     """What a queued job that hasn't started waits for: another job owning its exclusive resource (one index build,
     one map re-fit at a time), or what put it aside (a field rebuild parked while a bulk job holds its dataset; the
-    job it names is left out for a private guest, who sees no job's error)."""
+    job it names is left out for a private guest, who sees no job's error). Then, from what _waits() reads: a
+    version that runs its kind (this one doesn't, so it holds nothing); restore recovery, for a kind recovery holds
+    back; the array-field index build, for an index build; an earlier job of its lane (waiting_for_kind names it);
+    and, where compute work is left to separate workers, a compute worker, for a compute job nothing else holds (its
+    lane's running job included), said with whether one can come (a compute worker live, or on-demand workers on)."""
     if job['state'] != 'queued' or job['started_at'] is not None:
         return None
     if job.get('exclusive_waiting'):
@@ -225,7 +341,26 @@ def waiting_for(job, user: dict) -> str | None:
         if private_guest(user):
             return 'for an unfinished bulk job on this dataset'
         return re.sub(r'^waiting\s+', '', str(error.get('message') or ''), flags=re.IGNORECASE) or None
+    if f"{job['placement']}:{job['kind']}" not in runnable_kinds():
+        return _CANNOT_RUN
+    if job.get('recovering') and job['kind'] in RESTORE_RECOVERY_KINDS:
+        return _RECOVERY
+    if job.get('index_builds_claimed') and job['resources'].get('exclusive') == 'index_build':
+        return _WAITING_FOR['index_build']
+    if _held_by(job):
+        return _EARLIER
+    alone = job.get('ready') and job.get('lane_owned') is False
+    if job['placement'] == 'compute' and job.get('compute_left') and alone:
+        return _NO_COMPUTE_WORKER if nothing_can_run_compute(job) else _COMPUTE_WORKER
     return None
+
+
+def waiting_for_kind(job, user: dict) -> str | None:
+    """The kind of the earlier job of its lane a job waits for, when that is what it waits for (waiting_for), for the
+    page to name as it names jobs; never for a private guest, who sees no other job."""
+    if waiting_for(job, user) != _EARLIER or private_guest(user):
+        return None
+    return _held_by(job)
 
 
 def _message(job, user: dict) -> str | None:
@@ -263,6 +398,7 @@ def job_status(job, user: dict, can_control: Optional[bool] = None) -> JobStatus
         cancel_requested=job['cancel_requested'],
         started_by='' if private_guest(user) else job['started_by'],
         waiting_for=waiting_for(job, user),
+        waiting_for_kind=waiting_for_kind(job, user),
         **outcome,
         **({} if can_control is None else {'can_control': can_control}),
     )
@@ -289,7 +425,7 @@ def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
 
 
 async def _authorized_job(job_id: UUID, user: dict):
-    job = await db.fetchrow(f'SELECT {_PUBLIC_COLUMNS} FROM {JOB_TABLE} WHERE id = $1', job_id)
+    job = await db.fetchrow(f'SELECT {_PUBLIC_COLUMNS}, {_waits()} FROM {JOB_TABLE} WHERE id = $1', job_id)
     if job is None:
         raise HTTPException(status_code=404, detail='Job not found')
     if job['dataset_id'] is None:
@@ -311,7 +447,8 @@ async def _authorized_job(job_id: UUID, user: dict):
 
 @router.get('/jobs/{job_id}', response_model=JobStatus, response_model_exclude_unset=True)
 async def get_job(job_id: UUID, user: dict = Depends(get_current_user)):
-    return job_status(await _authorized_job(job_id, user), user)
+    (job,) = await _compute_status([await _authorized_job(job_id, user)])
+    return job_status(job, user)
 
 
 @router.get('/datasets/{dataset_id}/jobs', response_model=JobPage, response_model_exclude_unset=True)
@@ -555,7 +692,8 @@ async def _job_page(
             f'({query}) UNION ALL (SELECT {_PUBLIC_COLUMNS} FROM {JOB_TABLE} WHERE {also} AND {keyset}) '
             f'ORDER BY created_at DESC, id DESC LIMIT ${after + 3}'
         )
-    rows = await db.fetch(query, *scope_args, created_at, job_id, limit + 1)
+    query = f'{_with_waits(query)} ORDER BY jobs.created_at DESC, jobs.id DESC'
+    rows = await _compute_status(await db.fetch(query, *scope_args, created_at, job_id, limit + 1))
     return JobPage(
         items=[
             job_status(row, user, can_control=_can_cancel(row, user, None if row['dataset_id'] is None else level))
@@ -598,8 +736,7 @@ async def list_active_dataset_jobs(
     level = await _level_in(dataset_id, user, state)  # who may stop which job (_can_cancel)
     available_at, created_at, identifier = _decode_active_cursor(cursor)
     columns = ', '.join(f'jobs.{column}' for column in _ACTIVE_COLUMNS.split(', '))
-    rows = await db.fetch(
-        f"""WITH active AS (
+    query = f"""WITH active AS (
                 SELECT * FROM jobs WHERE dataset_id=$1
                   AND (state='running' OR (state='queued' AND started_at IS NOT NULL))
                 UNION ALL
@@ -611,7 +748,7 @@ async def list_active_dataset_jobs(
                   AND (state='running' OR (state='queued' AND (started_at IS NOT NULL
                        OR $2::timestamptz IS NULL OR (available_at,created_at,id)>($2,$3,$4::uuid))))
             )
-            SELECT {columns}, controls.cancel_requested, jobs.dataset_id IS NOT NULL AS dataset_lane,
+            SELECT {columns}, jobs.dataset_id, controls.cancel_requested, jobs.dataset_id IS NOT NULL AS dataset_lane,
                 {_TAGS_ONLY} AS tags_only,
                 (jobs.state = 'running' AND jobs.checkpoint ? 'uncancellable') AS uncancellable,
                 (jobs.state='running' AND jobs.lease_expires_at<=clock_timestamp()) AS stalled,
@@ -621,13 +758,16 @@ async def list_active_dataset_jobs(
                     CASE WHEN jobs.dedupe_owner='system' THEN 'System' ELSE 'Deleted user' END) AS started_by
             FROM active jobs JOIN job_controls controls ON controls.job_id=jobs.id
             LEFT JOIN users submitter ON submitter.id=jobs.created_by
-            ORDER BY (jobs.state='running') DESC,jobs.available_at,jobs.created_at,jobs.id""",
+            ORDER BY (jobs.state='running') DESC,jobs.available_at,jobs.created_at,jobs.id"""
+    rows = await db.fetch(
+        f"{_with_waits(query)} ORDER BY (jobs.state='running') DESC,jobs.available_at,jobs.created_at,jobs.id",
         dataset_id,
         available_at,
         created_at,
         identifier,
         limit + 1,
     )
+    rows = await _compute_status(rows)
     running = [row for row in rows if row['state'] == 'running']
     resuming = [row for row in rows if row['state'] == 'queued' and row['started_at'] is not None]
     waiting = [row for row in rows if row['state'] == 'queued' and row['started_at'] is None]
@@ -647,6 +787,7 @@ async def list_active_dataset_jobs(
             retry_delayed=row['retry_delayed'],
             dataset_lane=row['dataset_lane'],
             waiting_for=waiting_for(row, user),
+            waiting_for_kind=waiting_for_kind(row, user),
         )
 
     return ActiveJobPage(

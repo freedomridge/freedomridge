@@ -338,13 +338,18 @@ def test_supervisor_starts_one_runner_and_stops_both_process_groups(registry_dat
             'child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(90)"]); '
             f'open({str(api_pids)!r},"w").write(str(os.getpid())+" "+str(child.pid)); time.sleep(90)'
         )
+        # The launcher keeps an inherited ignored SIGHUP (nohup); start it at the default whatever this run inherited.
+        launcher = (
+            'import signal; signal.signal(signal.SIGHUP,signal.SIG_DFL); '
+            'from backend.launch import main; raise SystemExit(main())'
+        )
         log_path = tmp_path / 'supervisor.log'
         owned_groups: list[int] = []
         with log_path.open('wb') as log:
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
-                '-m',
-                'backend.launch',
+                '-c',
+                launcher,
                 '--',
                 sys.executable,
                 '-c',
@@ -405,6 +410,8 @@ def test_supervisor_starts_one_runner_and_stops_both_process_groups(registry_dat
                 assert (
                     process.returncode != 0 if exit_cause in ('api_exit', 'launcher_exit') else process.returncode == 0
                 )
+            except TimeoutError as error:
+                raise AssertionError('A wait timed out; the supervisor log:\n' + log_path.read_text()) from error
             finally:
                 if process.returncode is None:
                     process.terminate()

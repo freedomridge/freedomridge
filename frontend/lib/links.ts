@@ -55,12 +55,14 @@ export interface LinkSort {
  *   unloaded. The entry is the page's (`_fridge`) and records the address it holds (`address`, as the browser shows
  *   it), which is the address shown (`shown`) and the one the router opened (`opened`). While a navigation inside the
  *   app has yet to write its own entry, history.state and the address shown are still the previous page's.
+ *   Also on the tab's kept entry (`kept`, readKeptEntry) when a reload came back without the entry's state
+ *   (reopensKept): as if the browser had given it back, with the address shown as its address.
  * - `link`: else on the link in the address, when it has one.
  * - neither: on the filters the browser saved for the dataset.
  * `sort` is the grids' sort the address gives: an entry's, which its address always says (none: the default order,
  * not the sort another tab chose since), or a link's when it names one.
  */
-export function openingOf(state: unknown, shown: string, opened: string): {
+export function openingOf(state: unknown, shown: string, opened: string, kept: KeptEntry | null = null, load: DocumentLoad = {}): {
     entry: Record<string, unknown> | null;
     link: DatasetLink | null;
     sort?: LinkSort;
@@ -71,7 +73,125 @@ export function openingOf(state: unknown, shown: string, opened: string): {
         && sameAddress(shown, opened)) {
         return { entry: state, link: null, sort };
     }
+    if (kept && reopensKept(state, shown, opened, kept, load)) {
+        return { entry: { ...kept.state, address: shown }, link: null, sort };
+    }
     return { entry: null, link: readLink(params), sort: params.has('sort') ? sort : undefined };
+}
+
+/** How the document was loaded, and the history entry it shows. */
+export interface DocumentLoad {
+    // Its navigation entry's type (performance.getEntriesByType('navigation')): 'reload', 'navigate', 'back_forward'.
+    type?: string;
+    // That entry's name: the address the document was loaded from, which replaceState doesn't change.
+    name?: string;
+    // The browser's key for the current history entry (the Navigation API's), or null where it names none.
+    key?: string | null;
+}
+
+// A reload that begins while the page is writing its entry's address (asked of the server after the entry itself is
+// written) can reload the address before, without the entry's state: the browser reloads the address the reload began
+// with, and a state written since with another address isn't that address's. The page then reopens its kept entry,
+// when all of these hold:
+// - the document was loaded by a reload of the address shown (a document keeps its type for its whole life: one
+//   loaded by a reload of another page and then navigated here inside the app reads 'reload' too, with that page's
+//   name);
+// - the entry holds none of the page's keys (the router's own are there by now); one that does decides as above;
+// - the kept entry is of this dataset, and the address shown is one it recorded (the newest, or the one before its
+//   last address write);
+// - the address shown is the one the router opened (inside the app, the previous page's is still shown);
+// - where the browser names its entries, the kept entry's key is the current entry's (a reload keeps the key, a new
+//   address loaded in the tab gets another): a link pasted in the tab and reloaded before the page's code ran opens as
+//   the link, even when its address is one the kept entry recorded.
+function reopensKept(state: unknown, shown: string, opened: string, kept: KeptEntry, load: DocumentLoad): boolean {
+    return load.type === 'reload' && typeof load.name === 'string' && sameAddress(load.name, shown)
+        && !(isObject(state) && '_fridge' in state)
+        && new URL(opened, 'http://x').pathname === `/datasets/${kept.datasetId}`
+        && kept.addresses.some(address => sameAddress(address, shown))
+        && sameAddress(shown, opened)
+        && (load.key == null || kept.key === load.key);
+}
+
+// --- The kept entry: the tab's current entry, for a reload that comes back without its state ---
+// Kept in the tab's own storage (sessionStorage: a reload keeps it, another tab doesn't share it), one for the tab: a
+// reload always reloads the current entry, and every entry written or arrived at rewrites it. In two parts, so that an
+// address write, which changes only the entry's address, writes the small one alone: the entry's state as the page
+// wrote it; and the dataset, the entry's id, the addresses it recorded and its key. They are one record: read
+// together only when the small part names the state's entry, and both removed when either can't be written.
+const KEPT_STATE_KEY = 'fridge-kept-entry-state';
+const KEPT_ENTRY_KEY = 'fridge-kept-entry';
+/** The longest kept state, in characters of JSON: the cap the filters saved for a dataset have (FilterContext). */
+export const MAX_KEPT_STATE_CHARS = 2 * 1024 * 1024;
+
+type TabStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+/** The tab's current entry, as the page kept it. */
+export interface KeptEntry {
+    datasetId: number;
+    // The entry's state as the page wrote it: its own keys, not the router's.
+    state: Record<string, unknown>;
+    // The addresses the entry recorded, newest first: the one it records, and the one before its last address write.
+    addresses: string[];
+    key: string | null;
+}
+
+/** The kept entry, or null without one, or when its two parts aren't of one entry. It only reads. */
+export function readKeptEntry(storage: TabStorage | null): KeptEntry | null {
+    try {
+        const entry: unknown = JSON.parse(storage?.getItem(KEPT_ENTRY_KEY) ?? 'null');
+        if (!isObject(entry) || typeof entry.entryId !== 'string' || !Number.isSafeInteger(entry.datasetId)
+            || !Array.isArray(entry.addresses) || !entry.addresses.every(address => typeof address === 'string')
+            || (entry.key !== null && typeof entry.key !== 'string')) return null;
+        const state: unknown = JSON.parse(storage?.getItem(KEPT_STATE_KEY) ?? 'null');
+        if (!isObject(state) || state.entryId !== entry.entryId) return null;
+        return { datasetId: entry.datasetId as number, state, addresses: entry.addresses, key: entry.key as string | null };
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Keeps `state` (an entry as the page wrote it; the router's keys are left out) as the tab's current entry, with the
+ * address it recorded before its last address write (`before`) and the browser's `key` for it. The state is written
+ * only when the one kept is another entry's: an address write rewrites the small part alone. An entry that records no
+ * address (not the page's yet), or one that can't be kept (the storage refuses it, or its state is over
+ * MAX_KEPT_STATE_CHARS), is removed: a refused write leaves the old value, and an older entry must never stand for it.
+ */
+export function keepEntry(
+    storage: TabStorage | null,
+    datasetId: number | undefined,
+    state: Record<string, unknown>,
+    before: unknown,
+    key: string | null,
+): void {
+    if (!storage) return;
+    const address = state.address;
+    if (typeof address !== 'string' || typeof state.entryId !== 'string' || !Number.isSafeInteger(datasetId)) {
+        dropKeptEntry(storage);
+        return;
+    }
+    try {
+        const kept: unknown = JSON.parse(storage.getItem(KEPT_ENTRY_KEY) ?? 'null');
+        if (!isObject(kept) || kept.entryId !== state.entryId || kept.datasetId !== datasetId) {
+            const text = JSON.stringify(Object.fromEntries(Object.entries(state).filter(([name]) => !name.startsWith('__'))));
+            if (text.length > MAX_KEPT_STATE_CHARS) throw new RangeError('The entry is too large to keep');
+            storage.setItem(KEPT_STATE_KEY, text);
+        }
+        const addresses = typeof before === 'string' && before !== address ? [address, before] : [address];
+        storage.setItem(KEPT_ENTRY_KEY, JSON.stringify({ datasetId, entryId: state.entryId, addresses, key }));
+    } catch {
+        dropKeptEntry(storage);
+    }
+}
+
+/** Removes the kept entry. */
+export function dropKeptEntry(storage: TabStorage | null): void {
+    try {
+        storage?.removeItem(KEPT_ENTRY_KEY);
+        storage?.removeItem(KEPT_STATE_KEY);
+    } catch {
+        // The storage can't be reached: nothing is kept in it either.
+    }
 }
 
 /** `address` (a path and query) with `sort` in place of the sort it names: its filters as they are. */

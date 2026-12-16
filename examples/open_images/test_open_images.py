@@ -231,9 +231,12 @@ def test_all_annotations_and_rotation(oi, tmp_path):
         assert not {'Label', 'EstimatedYesNo', 'YesVotes', 'TextLabel'} & m['points'][0].keys()
         assert m['points'][0]['points'] == [[0.4, 0.7]]
         assert m['mask_count'] == 2
-        assert m['instance_mask_000']['maskPath'].endswith('a/mask-b1-r90.png')
-        assert m['instance_mask_001']['id'] == 'b2'
-        with Image.open(tmp_path / 'derived/open_images/a/mask-b1-r90.png') as rotated:
+        assert [mask['id'] for mask in m['masks']] == ['b1', 'b2']
+        assert m['masks'][0]['maskPath'].endswith('a/instance-b1-r90.png')
+        assert m['masks'][0]['label'] == 'Dog' and m['masks'][0]['detection_id'] == detection['id']
+        assert {'detection_ids', 'predicted_iou', 'clicks'} <= m['masks'][0]['attributes'].keys()
+        assert detection['mask_ids'] == ['b1', 'b2'] and 'mask_instances' not in m
+        with Image.open(tmp_path / 'derived/open_images/a/instance-b1-r90.png') as rotated:
             assert rotated.size == (3, 5)
             assert np.argwhere(np.asarray(rotated) > 0).tolist() == [[4, 0]]
         relation = m['relationships'][0]

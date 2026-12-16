@@ -18,6 +18,7 @@ const {
     readLink, linkSetsFilters, openingOf, withSort, withSample, encodeStages, decodeStages, loginPath, safeNext,
     LinkError, MAX_INFLATED_BYTES, UNKNOWN_VERSION_NOTICE, BROKEN_LINK_NOTICE, OVERSIZED_LINK_NOTICE,
     datasetLink, datasetAddress, viewLink, mayBeText, MAX_LINK_LENGTH, TOO_LONG_NOTICE,
+    readKeptEntry, keepEntry, dropKeptEntry, MAX_KEPT_STATE_CHARS,
 } = require('../lib/links.ts');
 const FIXTURES = require('./link-fixtures.json');
 
@@ -156,6 +157,211 @@ test('the page reopens its own entry only when the entry holds the address shown
     assert.equal(openingOf(ours('/datasets/5?q=a%2Bb'), '/datasets/5?q=a%2Bb', '/datasets/5?q=a+b').entry, null);
     // Another dataset's entry, still current while the router opens this one.
     assert.equal(openingOf(ours('/datasets/4?q='), '/datasets/4?q=', '/datasets/5?q=').entry, null);
+});
+
+// --- A reload that came back without its entry's state ---
+
+// The tab's sessionStorage: what it holds, each write asked of it in order (`-name` a removal), and the writes it
+// refuses (`refuse(name)`), as a full storage does: it throws and leaves the old value in place.
+function tabStorage(refuse = () => false) {
+    const items = new Map();
+    const writes = [];
+    return {
+        items,
+        writes,
+        getItem: (name) => (items.has(name) ? items.get(name) : null),
+        setItem: (name, value) => {
+            writes.push(name);
+            if (refuse(name)) throw Object.assign(new Error("Setting the value exceeded the quota."), { name: 'QuotaExceededError' });
+            items.set(name, String(value));
+        },
+        removeItem: (name) => {
+            writes.push(`-${name}`);
+            items.delete(name);
+        },
+    };
+}
+const STATE_PART = 'fridge-kept-entry-state';
+const SMALL_PART = 'fridge-kept-entry';
+
+test('a reload without its entry\'s state reopens the entry the tab kept, only when every condition holds', () => {
+    const older = '/datasets/5?q=';
+    const newest = '/datasets/5?q=idx+%3E%3D+4&sort=idx&dir=desc';
+    const stage = { type: 'filter', description: 'idx >= 4', filter: { field: 'idx', operator: '>=', value: 4 } };
+    const state = { _fridge: true, entryId: 'e2', address: newest, viewStages: [stage], selectedIds: [3], sample: { id: 7, panelId: 'center' }, samplePushed: true };
+    const kept = { datasetId: 5, state, addresses: [newest, older], key: 'k1' };
+    // What history.state holds at the decision after such a reload: the router's own keys, none of the page's.
+    const router = { __NA: true, __PRIVATE_NEXTJS_INTERNALS_TREE: {} };
+    const reload = (shown, more = {}) => ({ type: 'reload', name: `http://x.test${shown}`, key: 'k1', ...more });
+    const opens = ({ s = router, shown = older, opened = shown, k = kept, load = reload(shown) } = {}) => openingOf(s, shown, opened, k, load);
+    const asLink = (opening, what) => {
+        assert.equal(opening.entry, null, what);
+        assert.ok(opening.link, what);
+    };
+
+    // Every condition holds (the address before the last address write is shown): the kept entry, as if the browser had
+    // given its state back, with the address shown as its address; the sort is the address shown's.
+    const back = opens();
+    assert.deepEqual(back.entry, { ...state, address: older });
+    assert.equal(back.link, null);
+    assert.deepEqual(back.sort, { by: undefined, order: 'asc' });
+    // Either of the two addresses: the newest too. Neither: the link.
+    const newer = opens({ shown: newest });
+    assert.deepEqual(newer.entry, { ...state, address: newest });
+    assert.deepEqual(newer.sort, { by: 'idx', order: 'desc' });
+    assert.deepEqual(opens({ shown: '/datasets/5?q=split+%3D+%22val%22' }), { entry: null, link: { q: 'split = "val"' }, sort: undefined });
+    // The same address however encoded.
+    assert.equal(opens({ shown: '/datasets/5?q=idx%20%3E%3D%204&sort=idx&dir=desc' }).entry.entryId, 'e2');
+
+    // The document's type: only a reload.
+    for (const type of ['navigate', 'back_forward', 'prerender', undefined]) asLink(opens({ load: reload(older, { type }) }), `type ${type}`);
+    // Its name: the address shown. A document loaded by a reload of the home page, then navigated here inside the app,
+    // still reads 'reload', with the home page's name; another address, or none, too.
+    for (const name of ['http://x.test/', `http://x.test${newest}`, undefined]) asLink(opens({ load: reload(older, { name }) }), `name ${name}`);
+
+    // The page's keys: a state of the page's decides as before, whatever the tab kept.
+    const ours = (address) => ({ ...router, _fridge: true, entryId: 'e1', address, viewStages: [] });
+    assert.equal(opens({ s: ours(older) }).entry.entryId, 'e1');
+    asLink(opens({ s: ours(newest) }), 'ours, recording another address');
+    asLink(opens({ s: ours(null) }), 'ours, recording no address (not the page\'s yet)');
+    // No state at all (as a script at the document's start reads it) holds none of the page's keys either.
+    assert.equal(opens({ s: null }).entry.entryId, 'e2');
+
+    // The dataset.
+    asLink(opens({ k: { ...kept, datasetId: 4 } }), 'another dataset');
+    // The address shown against the one the router opened (inside the app, the previous page's is still shown).
+    asLink(opens({ opened: newest }), 'opened another address');
+    assert.deepEqual(opens({ shown: older, opened: '/datasets/5' }), { entry: null, link: null, sort: undefined }, 'opened the dataset alone');
+
+    // The key: the same opens the entry (above); another doesn't (a new address loaded in the tab); none from the
+    // browser leaves the addresses to decide; a kept entry without a key, where the browser names one, isn't used.
+    asLink(opens({ load: reload(older, { key: 'k2' }) }), 'another key');
+    for (const key of [null, undefined]) assert.equal(opens({ load: reload(older, { key }) }).entry.entryId, 'e2', `no key now: ${key}`);
+    asLink(opens({ k: { ...kept, key: null } }), 'no key kept, one now');
+    assert.equal(opens({ k: { ...kept, key: null }, load: reload(older, { key: null }) }).entry.entryId, 'e2', 'no key on either side');
+
+    // Nothing kept: as before.
+    assert.deepEqual(opens({ k: null }), openingOf(router, older, older));
+});
+
+test('the tab keeps its entry in two parts, which are read together only when they are of one entry', () => {
+    const storage = tabStorage();
+    const entry = { _fridge: true, entryId: 'e1', address: '/datasets/5?q=', viewStages: [], __NA: true, __PRIVATE_NEXTJS_INTERNALS_TREE: { tree: 1 } };
+    keepEntry(storage, 5, entry, null, 'k1');
+    assert.deepEqual(storage.writes, [STATE_PART, SMALL_PART]);
+    // The router's keys are left out.
+    const state = { _fridge: true, entryId: 'e1', address: '/datasets/5?q=', viewStages: [] };
+    assert.deepEqual(readKeptEntry(storage), { datasetId: 5, state, addresses: ['/datasets/5?q='], key: 'k1' });
+
+    // The entry's address write writes the small part alone, with the address before it.
+    storage.writes.length = 0;
+    keepEntry(storage, 5, { ...entry, address: '/datasets/5?q=idx' }, '/datasets/5?q=', 'k1');
+    assert.deepEqual(storage.writes, [SMALL_PART]);
+    assert.deepEqual(readKeptEntry(storage), { datasetId: 5, state, addresses: ['/datasets/5?q=idx', '/datasets/5?q='], key: 'k1' });
+    // A reload that began before that write reopens the entry (the decision's other conditions holding).
+    const load = { type: 'reload', name: 'http://x.test/datasets/5?q=', key: 'k1' };
+    const opening = openingOf({ __NA: true }, '/datasets/5?q=', '/datasets/5?q=', readKeptEntry(storage), load);
+    assert.deepEqual(opening.entry, { ...state, address: '/datasets/5?q=' });
+    // Two addresses at most: the one it records and the one before. An unchanged address is one.
+    keepEntry(storage, 5, { ...entry, address: '/datasets/5?q=b' }, '/datasets/5?q=idx', 'k1');
+    assert.deepEqual(readKeptEntry(storage).addresses, ['/datasets/5?q=b', '/datasets/5?q=idx']);
+    keepEntry(storage, 5, { ...entry, address: '/datasets/5?q=b' }, '/datasets/5?q=b', 'k1');
+    assert.deepEqual(readKeptEntry(storage).addresses, ['/datasets/5?q=b']);
+
+    // Another entry, or the same entry id for another dataset, writes both parts.
+    storage.writes.length = 0;
+    keepEntry(storage, 5, { ...entry, entryId: 'e2' }, null, 'k2');
+    keepEntry(storage, 6, { ...entry, entryId: 'e2' }, null, 'k2');
+    assert.deepEqual(storage.writes, [STATE_PART, SMALL_PART, STATE_PART, SMALL_PART]);
+    assert.equal(readKeptEntry(storage).datasetId, 6);
+
+    // The two parts of different entries are not used: a state part of e2 with a small part naming e1.
+    const one = tabStorage();
+    keepEntry(one, 5, entry, null, 'k1');
+    const mixed = tabStorage();
+    mixed.items.set(SMALL_PART, one.items.get(SMALL_PART));
+    mixed.items.set(STATE_PART, storage.items.get(STATE_PART));
+    assert.equal(readKeptEntry(mixed), null);
+    // Nor one part alone, nor a damaged one.
+    for (const [name, value] of [[SMALL_PART, null], [STATE_PART, null], [SMALL_PART, '{"cut'], [STATE_PART, '[1]'],
+        [SMALL_PART, JSON.stringify({ datasetId: '5', entryId: 'e1', addresses: [], key: null })],
+        [SMALL_PART, JSON.stringify({ datasetId: 5, entryId: 'e1', addresses: [3], key: null })],
+        [SMALL_PART, JSON.stringify({ datasetId: 5, entryId: 'e1', addresses: [], key: 4 })]]) {
+        const damaged = tabStorage();
+        keepEntry(damaged, 5, entry, null, null);
+        if (value === null) damaged.items.delete(name);
+        else damaged.items.set(name, value);
+        assert.equal(readKeptEntry(damaged), null, `${name}: ${value}`);
+    }
+
+    // Reading changes nothing: the page reads it as it first renders, which React may do twice.
+    const read = tabStorage(() => true);
+    for (const [name, value] of one.items) read.items.set(name, value);
+    const first = readKeptEntry(read);
+    assert.deepEqual(readKeptEntry(read), first);
+    assert.equal(first.state.entryId, 'e1');
+    assert.deepEqual(read.writes, []);
+    assert.equal(readKeptEntry(null), null);
+
+    // Removed on request (an arrival on an entry that isn't the page's).
+    dropKeptEntry(one);
+    assert.equal(one.items.size, 0);
+    assert.equal(readKeptEntry(one), null);
+});
+
+test('an entry the tab can\'t keep is removed, never left standing for a newer one', () => {
+    const entry = (entryId, more = {}) => ({ _fridge: true, entryId, address: '/datasets/5?q=', viewStages: [], ...more });
+    const kept = (storage) => readKeptEntry(storage)?.state.entryId ?? null;
+
+    // A state over the cap, in characters of its JSON: both parts removed. At the cap: kept.
+    const storage = tabStorage();
+    keepEntry(storage, 5, entry('e1'), null, 'k');
+    const note = (chars) => 'x'.repeat(chars - JSON.stringify(entry('e2', { note: '' })).length);
+    keepEntry(storage, 5, entry('e2', { note: note(MAX_KEPT_STATE_CHARS + 1) }), null, 'k');
+    assert.equal(kept(storage), null);
+    assert.equal(storage.items.size, 0);
+    keepEntry(storage, 5, entry('e3', { note: note(MAX_KEPT_STATE_CHARS) }), null, 'k');
+    assert.equal(storage.items.get(STATE_PART).length, MAX_KEPT_STATE_CHARS);
+    assert.equal(kept(storage), 'e3');
+    assert.equal(MAX_KEPT_STATE_CHARS, 2 * 1024 * 1024);
+
+    // Refused by the storage (full): the old value would stay, so both parts are removed.
+    let refusing = null;
+    const full = tabStorage((name) => name === refusing);
+    keepEntry(full, 5, entry('e1'), null, 'k');
+    refusing = STATE_PART;
+    keepEntry(full, 5, entry('e2'), null, 'k');
+    assert.equal(full.items.size, 0);
+    // The small part refused after the state part was written: both removed, the new state never paired with the old
+    // addresses.
+    refusing = null;
+    keepEntry(full, 5, entry('e3'), null, 'k');
+    refusing = SMALL_PART;
+    keepEntry(full, 5, entry('e4'), null, 'k');
+    assert.equal(full.items.size, 0);
+    // The small part refused at an address write.
+    refusing = null;
+    keepEntry(full, 5, entry('e5'), null, 'k');
+    refusing = SMALL_PART;
+    keepEntry(full, 5, entry('e5', { address: '/datasets/5?q=a' }), '/datasets/5?q=', 'k');
+    assert.equal(full.items.size, 0);
+
+    // An entry that records no address (written before it is the page's) is removed, as is one with no id.
+    const fresh = tabStorage();
+    keepEntry(fresh, 5, entry('e1'), null, 'k');
+    keepEntry(fresh, 5, entry('e2', { address: null }), null, 'k');
+    assert.equal(fresh.items.size, 0);
+    keepEntry(fresh, 5, entry('e3'), null, 'k');
+    keepEntry(fresh, 5, entry(undefined), null, 'k');
+    assert.equal(fresh.items.size, 0);
+
+    // A storage the browser refuses altogether, or none: nothing is thrown.
+    const closed = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); }, removeItem() { throw new Error('denied'); } };
+    for (const none of [closed, null]) {
+        assert.doesNotThrow(() => keepEntry(none, 5, entry('e1'), null, 'k'));
+        assert.doesNotThrow(() => dropKeptEntry(none));
+        assert.equal(readKeptEntry(none), null);
+    }
 });
 
 test('the login page is told where to come back to, except to itself or the home page', () => {

@@ -22,6 +22,7 @@ from backend import backups, dataset_schedules, field_registry, job_queue, map_r
 from backend.map_artifacts import LocalArtifactStore, model_key
 from backend.routers import datasets, embeddings
 from backend.tests import test_access_rule_spec, test_field_registry_postgres
+from backend.tests.lane_order_spec_helpers import compute_worker
 from backend.tests.test_access_rule_spec import GUEST, OTHER_POWER, POWER
 from backend.tests.test_dataset_schedules import add_schedule, local
 from backend.tests.test_field_registry_postgres import ingest
@@ -484,6 +485,7 @@ def test_a_due_run_is_queued_while_another_datasets_refit_is_stuck(registry_data
         )
         async with database.pool.acquire() as connection, connection.transaction():
             await map_refit.submit(connection, 2, FIELD)
+        await compute_worker(database)  # the compute worker that claims below, on record (g22 test 20)
         schedule = await add_schedule(database, min_new_samples=None, next_run_at=local(2026, 10, 20, 3))
         jobs = await dataset_schedules.schedule_dataset_jobs(database.pool, local(2026, 10, 20, 3, 1))
         assert [job['dataset_id'] for job in jobs] == [1]
@@ -537,6 +539,7 @@ def test_a_waiting_run_says_what_it_waits_for(registry_database):
         await seed(database, n=30, dataset_id=2, start=1001)
         async with database.pool.acquire() as connection, connection.transaction():
             other, _ = await map_refit.submit(connection, 2, FIELD)
+        await compute_worker(database)  # the compute worker that claims dataset 2's re-fit, on record (g22 test 20)
         await job_queue.claim_job(database.pool, 'w', placements=['compute'], kinds=['map_refit'])
         schedule = await add_schedule(database, min_new_samples=None, next_run_at=local(2026, 10, 20, 3))
         await dataset_schedules.schedule_dataset_jobs(database.pool, local(2026, 10, 20, 3, 1))

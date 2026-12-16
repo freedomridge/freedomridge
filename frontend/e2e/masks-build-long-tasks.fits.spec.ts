@@ -11,6 +11,11 @@ import { drawAll, mock } from './masks-list-build-sizes-helpers';
 
 const PRODUCTION = process.env.FRIDGE_E2E_PRODUCTION_BUILD === '1';
 
+// Only where FRIDGE_E2E_QUIET_MACHINE=1 says nothing else runs on the machine meanwhile (scripts/ci_local.sh sets it):
+// on a shared CI runner the bar would measure the runner's neighbours.
+const QUIET_MACHINE = process.env.FRIDGE_E2E_QUIET_MACHINE === '1';
+test.skip(!QUIET_MACHINE, 'times the page: runs only on a quiet machine (FRIDGE_E2E_QUIET_MACHINE=1)');
+
 test('100 masks make no long task on the main thread between the first mask answered and the last drawn', async ({ page }) => {
     test.skip(process.env.FRIDGE_E2E_PRODUCTION_BUILD !== '1', 'timed against a production build only');
     test.setTimeout(120_000);

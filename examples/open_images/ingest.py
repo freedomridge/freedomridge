@@ -13,7 +13,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'python'))
 
-from fridge import Classification, Detection, Keypoint, Sample  # noqa: E402
+from fridge import Classification, Detection, InstanceMask, InstanceMasks, Keypoint, Sample  # noqa: E402
 
 from examples._shared.credits import DATASET_CREDITS  # noqa: E402
 from examples._shared.importer import (  # noqa: E402
@@ -241,7 +241,7 @@ def map_sample(root, row, index, names, ancestors, assets, metadata_only=False, 
             'positive_labels': [],
             'verified_absent': [],
             'points': [],
-            'mask_instances': [],
+            'masks': InstanceMasks(),
             'relationships': [],
         }
         if image is not None:
@@ -291,29 +291,27 @@ def map_sample(root, row, index, names, ancestors, assets, metadata_only=False, 
                 no_votes=int(point['NoVotes']),
                 unsure_votes=int(point['UnsureVotes']),
             )
-        for slot, mask in enumerate(index.rows('masks', image_id)):
+        # The instance masks, one list: each with its label, its box (detection_id) and its own facts. A mask is
+        # saved no larger than the stored image; an earlier run's file is kept when only the annotations are rewritten.
+        stored_size = image.size if image is not None else None
+        for mask in index.rows('masks', image_id):
             mid = mask['LabelName']
             positive_mids.add(mid)
             mask_path = root / 'masks' / mask['MaskPath']
             if not mask_path.is_file():
                 mask_path = root / 'masks' / image_id[0] / mask['MaskPath']
             require_files([mask_path])
-            label = names.get(mid, mid)
             mask_path = contained_path(mask_path, root)
-            relative = f"open_images/{image_id}/mask-{mask['BoxID']}-r{rotation}.png"
+            relative = f"open_images/{image_id}/instance-{mask['BoxID']}-r{rotation}.png"
             rotated_mask = None
-            if not annotations_only:
+            if not annotations_only or not Path(assets.path(relative)).is_file():
+                if stored_size is None:
+                    with Image.open(filepath) as stored:
+                        stored_size = stored.size
                 with Image.open(mask_path) as source_mask:
                     rotated_mask = source_mask.rotate(rotation, expand=True)
             try:
-                field, descriptor = assets.mask(
-                    relative,
-                    rotated_mask,
-                    f'instance_mask_{slot:03d}',
-                    index.mask_ids[mid],
-                    label,
-                    slot,
-                )
+                mask_file = assets.instance_mask(relative, rotated_mask, stored_size)
             finally:
                 if rotated_mask is not None:
                     rotated_mask.close()
@@ -327,22 +325,19 @@ def map_sample(root, row, index, names, ancestors, assets, metadata_only=False, 
             if not matches:
                 raise ValueError(f"Mask {mask['BoxID']} has no matching detection in {image_id}")
             detection_ids = [d['id'] for d in matches]
-            descriptor.update(id=mask['BoxID'], detection_id=detection_ids[0], detection_ids=detection_ids)
-            metadata[field] = descriptor
-            metadata['mask_instances'].append(
-                {
-                    'box_id': mask['BoxID'],
-                    'class': label,
-                    'detection_id': detection_ids[0],
-                    'detection_ids': detection_ids,
-                    'mask_field': field,
-                    'predicted_iou': float(mask['PredictedIoU']),
-                    'clicks': mask['Clicks'],
-                },
+            metadata['masks'].append(
+                InstanceMask(
+                    mask_file,
+                    names.get(mid, mid),
+                    id=mask['BoxID'],
+                    detection_id=detection_ids[0],
+                    detection_ids=detection_ids,
+                    predicted_iou=float(mask['PredictedIoU']),
+                    clicks=mask['Clicks'],
+                ),
             )
             for detection in matches:
-                detection.setdefault('mask_fields', []).append(field)
-                detection.setdefault('mask_box_ids', []).append(mask['BoxID'])
+                detection.setdefault('mask_ids', []).append(mask['BoxID'])
         for relation in index.rows('relationships', image_id):
             first, second = relation['LabelName1'], relation['LabelName2']
             positive_mids.update((first, second))
@@ -367,7 +362,7 @@ def map_sample(root, row, index, names, ancestors, assets, metadata_only=False, 
         # One searchable text, a narrative per line (a list of strings can't be searched for a word).
         metadata.update(
             captions='\n'.join(narrative['caption'] for narrative in index.rows('narratives', image_id)),
-            mask_count=len(metadata['mask_instances']),
+            mask_count=len(metadata['masks']),
         )
         # Native TEXT[] fields give exact membership filters and sidebar facets.
         arrays = {
@@ -381,7 +376,7 @@ def map_sample(root, row, index, names, ancestors, assets, metadata_only=False, 
             'point_classes': sorted({v['label'] for v in metadata['points']}),
             'point_states': sorted({v['answer'] for v in metadata['points']}),
             'relationship_predicates': sorted({v['label'] for v in metadata['relationships']}),
-            'mask_classes': sorted({v['class'] for v in metadata['mask_instances']}),
+            'mask_classes': sorted({v['label'] for v in metadata['masks']}),
         }
         return Sample(filepath, metadata=metadata, array_fields=arrays), image
     except Exception:

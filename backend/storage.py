@@ -1,7 +1,9 @@
+import asyncio
 import configparser
 import fnmatch
 import os
-from datetime import datetime
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
@@ -19,12 +21,29 @@ except ImportError:
     boto3 = None  # type: ignore[assignment]  # sentinel when boto3 absent; S3 paths check storage_type first
     Config = None  # type: ignore[assignment,misc]  # same optional-dependency sentinel
 
+# boto3.client() makes every client on boto3's one shared default session, which is not safe to use from two threads at
+# once: two makings at the same moment each look for credentials (where none are configured, each waits out the
+# machine's metadata service) and can each set up a default session of their own. Clients are made in worker threads,
+# never on the event loop, so every making in the process takes this lock: one at a time, and the credentials looked up
+# once. A client once made is safe to share between threads; botocore refreshes its credentials under a lock of its own.
+_MAKING = threading.Lock()
+
+
+def make_aws_client(*args: Any, **kwargs: Any) -> Any:
+    """boto3.client(...), one making at a time in the process. Blocking (it can wait on the network for seconds to find
+    credentials): run it in a worker thread, never on the event loop."""
+    with _MAKING:
+        return boto3.client(*args, **kwargs)
+
 
 class StorageConfig:
     """Configuration for file storage (local or S3)"""
 
     def __init__(self):
         self.storage_type = os.getenv("STORAGE_TYPE", "local")  # 'local' or 's3'
+        # The service behind the S3 interface ('s3', 'minio' or 'gcs', a configuration's storage_type): gcs gives no
+        # links to compute workers (LinkSigner).
+        self.service = 's3'
         self.local_data_root = os.getenv("FRIDGE_DATA_ROOT", os.path.join(os.getcwd(), "data"))
 
         # S3 Configuration
@@ -56,6 +75,7 @@ class StorageConfig:
         """
         c = cls.__new__(cls)
         c.storage_type = 's3'
+        c.service = row.get('storage_type') or 's3'
         c.local_data_root = os.getenv("FRIDGE_DATA_ROOT", os.path.join(os.getcwd(), "data"))
         c.s3_bucket = row['bucket_name']
         c.s3_region = row.get('region') or 'us-east-1'
@@ -93,16 +113,103 @@ class StorageConfig:
                 self.s3_endpoint_url = config.get(section, 's3_endpoint_url')
 
 
+class LinkSigner:
+    """Makes links to objects for compute workers (contract g14b, 8.3), with a configuration's keys and region: a GET
+    signed with SigV4 for the object's own bucket and key, living the seconds asked and never past the keys' own
+    expiry (a role's keys expire; static keys don't); for a public bucket, the object's plain address. Made in a
+    worker thread (finding keys can wait on the network), once per configuration (StorageBackend.get_signer). A link is
+    an address the caller hands on: it is never stored or logged."""
+
+    def __init__(self, config: StorageConfig):
+        from botocore import UNSIGNED
+
+        self.public = bool(getattr(config, 'is_public_bucket', False))
+        with _MAKING:  # one making at a time in the process, as make_aws_client
+            session = boto3.session.Session(
+                aws_access_key_id=None if self.public else config.s3_access_key,
+                aws_secret_access_key=None if self.public else config.s3_secret_key,
+                region_name=config.s3_region,
+            )
+            self.client = session.client(
+                's3',
+                endpoint_url=config.s3_endpoint_url,
+                config=Config(signature_version=UNSIGNED if self.public else 's3v4'),
+            )
+            self.credentials = None if self.public else session.get_credentials()
+
+    def link(self, bucket: str, key: str, seconds: int) -> Optional[tuple[str, int]]:
+        """(the address, its seconds to live), blocking; None where no link can be made (no keys, or keys that
+        expire within a second)."""
+        if not self.public:
+            if self.credentials is None:
+                return None
+            self.credentials.get_frozen_credentials()  # keys near their expiry are refreshed first
+            # botocore keeps a role's expiry here; static keys have none.
+            expiry = getattr(self.credentials, '_expiry_time', None)
+            if expiry is not None:
+                seconds = min(seconds, int((expiry - datetime.now(timezone.utc)).total_seconds()))
+            if seconds < 1:
+                return None
+        url = self.client.generate_presigned_url(
+            'get_object',
+            Params={'Bucket': bucket, 'Key': key},
+            ExpiresIn=seconds,
+        )
+        return url, seconds
+
+
 class StorageBackend:
     """Unified interface for local and S3 storage"""
 
     def __init__(self, config: Optional[StorageConfig] = None):
         self.config = config or StorageConfig()
         self._s3_client: Optional["S3Client"] = None
+        # The making of the S3 client while it runs: every request that needs the client meanwhile waits for it.
+        self._making: Optional["asyncio.Task[S3Client]"] = None
+        self._signer: Optional[LinkSigner] = None
 
-    @property
-    def s3_client(self):
-        """Lazy initialization of S3 client.
+    async def get_signer(self) -> Optional[LinkSigner]:
+        """What makes links to this storage's objects for compute workers (LinkSigner), made the first time it is
+        asked for, in a worker thread; None where workers read through the server instead: storage that isn't S3, and
+        gcs."""
+        if self.config.storage_type != 's3' or getattr(self.config, 'service', 's3') == 'gcs':
+            return None
+        if self._signer is None:
+            self._signer = await asyncio.to_thread(LinkSigner, self.config)
+        return self._signer
+
+    async def get_s3_client(self) -> Optional["S3Client"]:
+        """The S3 client (None for local storage), made the first time it is asked for.
+
+        Making a client looks for credentials, which can wait on the network for seconds (with none configured, boto3
+        asks the machine's metadata service and waits out its timeouts), so it is made in a worker thread, never on the
+        event loop. Requests that ask while it is being made all wait for that one making; one that stops waiting (a
+        time limit, a client that left) leaves it running for the others. A client made is kept, with credentials or
+        without (a read with one without fails at once, with no request sent); only a making that raises is tried
+        again, by the next request. Once made, the client is returned as it is, with no thread.
+        """
+        if self._s3_client is not None or self.config.storage_type != 's3':
+            return self._s3_client
+        making = self._making  # held here: it is cleared when the making ends
+        if making is None:
+            making = self._making = asyncio.create_task(self._make_s3_client())
+            # When every waiter gave up before a making that raises ends, nothing else reads its error: it is read
+            # here, so asyncio never logs it as never retrieved.
+            making.add_done_callback(lambda done: done.cancelled() or done.exception())
+        # Waiting does not cancel what is waited for: a waiter that is cancelled leaves the making to the others.
+        await asyncio.wait([making])
+        return making.result()
+
+    async def _make_s3_client(self) -> "S3Client":
+        try:
+            client = await asyncio.to_thread(self._new_s3_client)
+            self._s3_client = client
+            return client
+        finally:
+            self._making = None
+
+    def _new_s3_client(self) -> "S3Client":
+        """A new S3 client, blocking (get_s3_client runs it in a worker thread).
 
         Tuned for serving lots of small images under concurrent load:
           - max_pool_connections=50: default is 10, which bottlenecks when a
@@ -110,73 +217,31 @@ class StorageBackend:
           - connect_timeout=5 / read_timeout=30: bounds how long a hung S3
             response can pin a worker thread before failing fast.
         """
-        if self._s3_client is None and self.config.storage_type == 's3':
-            base_cfg: dict[str, Any] = dict(max_pool_connections=50, connect_timeout=5, read_timeout=30)
-            if getattr(self.config, 'is_public_bucket', False):
-                # Public bucket → anonymous (unsigned) requests. Passing None
-                # credentials instead would fall back to the ambient chain (env,
-                # ~/.aws, EC2 instance role) and then either raise
-                # NoCredentialsError or sign with the wrong identity — which is
-                # exactly why public-bucket media used to 500. UNSIGNED makes the
-                # GETs genuinely anonymous, matching what the connection test does.
-                from botocore import UNSIGNED
+        base_cfg: dict[str, Any] = dict(max_pool_connections=50, connect_timeout=5, read_timeout=30)
+        if getattr(self.config, 'is_public_bucket', False):
+            # Public bucket → anonymous (unsigned) requests. Passing None
+            # credentials instead would fall back to the ambient chain (env,
+            # ~/.aws, EC2 instance role) and then either raise
+            # NoCredentialsError or sign with the wrong identity — which is
+            # exactly why public-bucket media used to 500. UNSIGNED makes the
+            # GETs genuinely anonymous, matching what the connection test does.
+            from botocore import UNSIGNED
 
-                self._s3_client = boto3.client(
-                    's3',
-                    region_name=self.config.s3_region,
-                    endpoint_url=self.config.s3_endpoint_url,
-                    config=Config(signature_version=UNSIGNED, **base_cfg),
-                )
-            else:
-                self._s3_client = boto3.client(
-                    's3',
-                    aws_access_key_id=self.config.s3_access_key,
-                    aws_secret_access_key=self.config.s3_secret_key,
-                    region_name=self.config.s3_region,
-                    endpoint_url=self.config.s3_endpoint_url,
-                    config=Config(**base_cfg),
-                )
-        return self._s3_client
-
-    def generate_presigned_url(self, s3_key: str, expiration: int = 3600) -> str:
-        """
-        Generate presigned URL for private S3 objects.
-        Used when nginx can't proxy (e.g., private buckets with IAM)
-
-        Args:
-            s3_key: S3 object key
-            expiration: URL validity in seconds (default 1 hour)
-
-        Returns:
-            Presigned URL
-        """
-        if self.config.storage_type != 's3':
-            raise ValueError("Presigned URLs only available for S3 storage")
-
-        url = self.s3_client.generate_presigned_url(
-            'get_object',
-            Params={'Bucket': self.config.s3_bucket, 'Key': s3_key},
-            ExpiresIn=expiration,
-        )
-        return url
-
-    def file_exists(self, filepath: str) -> bool:
-        """Check if file exists in storage backend"""
-        if filepath.startswith('s3://'):
-            # S3 check
-            parts = filepath[5:].split('/', 1)
-            bucket = parts[0]
-            key = parts[1] if len(parts) > 1 else ''
-
-            try:
-                self.s3_client.head_object(Bucket=bucket, Key=key)
-                return True
-            except Exception:
-                return False
+            return make_aws_client(
+                's3',
+                region_name=self.config.s3_region,
+                endpoint_url=self.config.s3_endpoint_url,
+                config=Config(signature_version=UNSIGNED, **base_cfg),
+            )
         else:
-            # Local file check
-            full_path = filepath if os.path.isabs(filepath) else os.path.join(self.config.local_data_root, filepath)
-            return os.path.exists(full_path)
+            return make_aws_client(
+                's3',
+                aws_access_key_id=self.config.s3_access_key,
+                aws_secret_access_key=self.config.s3_secret_key,
+                region_name=self.config.s3_region,
+                endpoint_url=self.config.s3_endpoint_url,
+                config=Config(**base_cfg),
+            )
 
     def normalize_filepath(self, filepath: str) -> str:
         """
@@ -279,8 +344,9 @@ async def route_s3_bucket(dataset_id: int, bucket: str, source=None) -> Optional
 
 async def backend_for_route(route: StorageRoute, source=None) -> Optional[StorageBackend]:
     """The StorageBackend for a route just chosen by route_s3_bucket (one cached S3 client per config,
-    rebuilt when the row's updated_at changes), or None if the config was deleted in between. ``source``
-    is as for route_s3_bucket."""
+    rebuilt when the row's updated_at changes), or None if the config was deleted in between. Concurrent
+    first requests for a config get one backend, so its client is made once. ``source`` is as for
+    route_s3_bucket."""
     if route.config_id is None:
         return storage
     cached = _backend_cache.get(route.config_id)
@@ -294,13 +360,17 @@ async def backend_for_route(route: StorageRoute, source=None) -> Optional[Storag
     row = await (source or db).fetchrow(
         """
         SELECT bucket_name, region, access_key_id, secret_access_key_encrypted, endpoint_url,
-               is_public_bucket, updated_at
+               is_public_bucket, storage_type, updated_at
         FROM storage_configs WHERE id = $1
         """,
         route.config_id,
     )
     if row is None:
         return None
+    # Requests that all missed the cache read the row at once: the first back builds the backend, the others use it.
+    cached = _backend_cache.get(route.config_id)
+    if cached is not None and cached[1] == row['updated_at']:
+        return cached[0]
     secret_enc = row['secret_access_key_encrypted']
     secret = decrypt_secret(secret_enc) if secret_enc else None
     backend = StorageBackend(config=StorageConfig.from_db_row(dict(row), secret))

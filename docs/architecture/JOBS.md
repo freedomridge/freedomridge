@@ -71,6 +71,45 @@ browsing. It is read-only: it does not convert synchronous operations or change 
    candidate filtering materializes the owner set once per poll and excludes blocked followers before
    the candidate limit, rather than rescanning job history for each waiting job. After locking a lane,
    the claim rechecks ownership to cover concurrent claims.
+   - **Within a lane, a first start is in order.** A job that never started does not start while an earlier
+     job of its lane, in the queue's order (`available_at`, then `created_at`, then `id`), is still going to,
+     whichever worker can take either: placement, kinds, lanes and a remote worker's datasets say what a
+     claimer may take, never which earlier jobs count. An earlier job holds its place while it is queued and
+     never started, unless it was asked to be cancelled, its kind is not one this release runs at its placement
+     (`job_queue.RUNNABLE_KINDS`, which the runner holds equal to its handlers: a kind a newer release queued
+     before a roll-back, or one a release removed), its dataset is being deleted and it is not the deletion,
+     another job owns its exclusive resource (it then waits, holding nothing), or it is queued for compute and
+     nothing can start it (below). So it keeps its place while it waits for a worker of its kind and placement
+     that is there or can come, or for restore recovery. A job put back after it started owns its lane and is
+     taken again whatever waits.
+   - The test is in the candidate read, in the snapshot of its owner set: a never-started job is a candidate only
+     when no earlier job holds it back. That is its lane's head, the lane's first job in order that holds its place,
+     whether or not this claimer can take it, found through `idx_jobs_lane_unstarted` (migration 0048) for each lane
+     that has a queued job that never started: the lanes are taken from that index itself by a skip over it, one step a
+     lane, so an idle claim costs next to nothing however many lanes a deployment has made, and a job whose lane has
+     lost its `dataset_job_lanes` row is still reached and failed `MissingLane`. Or a job ahead of the head, which holds
+     nothing. Of those, one asked to be cancelled is ended by the claim's first sweep, and the
+     only others a claimer can take are of a kind the list lacks: only a claimer that takes such a kind (a test's
+     made-up one; never the runner or a compute worker) asks for them, job by job. The read never tests a lane's
+     queued tail job by job, so a held backlog costs a claim little, and a held job is never one of the 32
+     candidates. The head is read without a lock: a row another claim holds as one of its candidates still holds its
+     place. After locking the lane the claim tests the candidate's earlier jobs again, so an earlier job whose
+     exclusive resource was freed meanwhile is seen, or something that can start a compute job that came meanwhile.
+   - A job queued for compute (a map re-fit) holds its place only while something can start it
+     (`job_queue.COMPUTE_CAN_START`, the same whoever asks): a runner slot heard from in the last 60 seconds whose
+     recorded placements include compute (one machine, where nothing of this changes); a compute worker that takes
+     map re-fits (registered for `map_refit`, or a row that records no kinds; one registered for image metrics alone
+     counts for nothing here) heard from
+     within `job_queue.COMPUTE_WORKER_LIVE_SECONDS` (90: twice the longer of a worker's two cadences, each of which
+     moves its `heartbeat_at`: while idle a claim at most 45 seconds after the last, a claim waiting 25 seconds at
+     most and, after an error or a job it gave back, a pause of 20 first; while busy its job's heartbeat every 30);
+     or the on-demand launcher switched on. Then, where compute work is left to compute workers
+     (`JOB_RUNNER_PLACEMENTS=server`), it holds its dataset's maintenance lane (statistics, field kinds, duplicate
+     upkeep, concept scoring, map placement, patch imports) until a compute worker that may take it starts it.
+     With none of the three it holds nothing: the lane's later jobs run, it stays queued and says nothing can
+     start it, and it holds from when one of the three comes. Either way one that has waited 12 hours for nothing
+     but a worker is ended ([below](#local-startup-and-scheduling)). A compute worker's claim commits its own
+     `heartbeat_at` before the claim reads, so the job it comes for holds its place, and is a head, when it asks.
    The three lanes are independent of each other. Server and compute jobs share those lanes.
    Ordinary edits never take a job-lane lock.
 3. **Slots.** A runner has N slots (`JOB_WORKER_SLOTS`, default 3). With more than one slot, slot 0
@@ -324,8 +363,27 @@ history. Next/previous controls page through waiting jobs; only the current page
 so visiting more pages does not multiply polling requests. The unique-owner
 partial index bounds the owner lookup to two rows per dataset, without scanning old history.
 An emptied waiting page returns to page one. Newer terminal jobs cannot hide an
-older unfinished job. Waiting order follows availability time, not a promise of a strict
-FIFO position: placement, lanes, retries and available worker kinds also affect claims.
+older unfinished job. Waiting order follows availability time. Within a lane it is the order of first starts
+(Claiming, above): a waiting job that never started starts after the earlier ones of its lane, whichever worker
+takes each. Across lanes and datasets it promises no position: placement, lanes, retries and available worker
+kinds also affect claims.
+
+A queued job that never started says what it waits for (`waiting_for`, in this list, the jobs page and a job's
+status), when it isn't simply its turn: another job owning its exclusive resource ("for another index build to
+finish", also while the array-field index build holds the index builds' claim lock, which only display reads, from
+`pg_locks`); a field rebuild put aside by a bulk job; "for a version that can run it" (a kind this release has no
+worker for, which holds nothing); "for database restore recovery to finish" (a kind recovery holds back, while it is
+pending); "for an earlier job on this dataset to start" (held by the lane's order), with that job's kind beside it in
+`waiting_for_kind`, which the page names as it names every job (`jobName`: "Waiting for an earlier job on this dataset
+to start (Updating statistics)"); the field is left out for every other reason and for a private guest, who sees no
+other job; and "for a compute worker" (or, where no compute worker is live and on-demand workers are off, "for a
+compute worker, but none is connected and on-demand workers are off; it is cancelled if none starts it within 12
+hours", from `UNCLAIMED_FIT_HOURS`), for a compute job nothing else holds, only where compute work is left to
+compute workers. A job behind its lane's running job says nothing new: the panel names that job. The reasons are
+computed on the list's final rows, after its limit, so they leave the list query's plan alone. Whether compute work
+is left to compute workers is read from the `workers` rows of the runner's slots heard from in the last 60 seconds:
+each slot records its placements beside its kinds in `capabilities`; every live slot leaving compute out means it is,
+and no live slot (or one that records no placements) means unknown, and then the reason is not shown.
 
 This is read-only visibility, not a new execution gate. Ordinary edits continue; a
 whole-dataset job in the same lane waits behind the unfinished owner, including remote compute.
@@ -421,8 +479,55 @@ kind, each read from its own file through `backend/media_read.py`, the path rule
 - **Field operations.** A rename or a clear of one of the eight, or a rename or clone onto one, is refused while a run
   is unfinished (409 `image_metrics_running`: inline, as a job, and when a stopped field job is resumed), and the run's
   request is refused while such a field job is unfinished (409 `field_job_unfinished`); both under the field gate.
-- Recorded for later: a second runner that takes only the computing (its own weight and memory limit), which a remote
-  worker taking the kind would make natural.
+- **A compute worker's units** (contract g14b). The kind is compute work too (`REMOTE_KINDS`), with two placements:
+  a run is queued for the server and stays the server's on every deployment, whatever `JOB_RUNNER_PLACEMENTS` says
+  (that setting governs map re-fits only); a unit goes to a compute worker only as an offer.
+  - Where the run would start a unit of its own (no statistics wait, no suspects owed), the step asks
+    `compute_launcher.free_workers` for this kind: a worker registered for `image_metrics`, heard from in the last 60
+    seconds, holding no job, whose owner is an active administrator or an active power user with edit on the
+    dataset. With one, and no offer of the run ended without an accepted answer in the last `OFFER_PAUSE_SECONDS`
+    (600), it scans up to 10,000 candidates from the cursor, decides those it decides without reading, writes
+    `unit.json` (the ids to read; the time box, `WORKER_UNIT_SECONDS`; `unit_deadline()`; `MEMORY_WAIT_SECONDS`;
+    `SERVER_READS`) into the job's work folder and is published placed for compute, released (a runner with both
+    placements releases it too), the checkpoint naming the offer with the job's `attempt`. A sample waiting for memory
+    is where it starts. A unit with nothing to read is not offered. The message is "Offered to a compute worker",
+    and from a worker's claim "A compute worker is computing".
+  - `JobPolicy.compute_offer_seconds` (`OFFER_SECONDS`, 60): a server runner's claim (`claim_job`'s `offered`) leaves
+    an offered step alone until those seconds have passed on the database's clock since the later of its
+    `available_at` and `updated_at`, then takes it whatever its placements, and the statement that takes it places
+    it for the server. A worker's claim and a runner's at the same moment are settled by the row lock.
+  - An offer is a worker's once: a claim takes it only when no claim came since the offer (its `attempt` is the
+    offer's plus one); any other claim gives the job straight back to the server.
+  - Every way an offer ends: an accepted answer (`complete` checks it against `unit.json`; the server's next step
+    reads both files and the samples' rows again, writes through the one write, moves the cursor to `through`, and
+    the step after it removes the files); a refused answer (`complete` answers 422 `answer_refused` and places the job
+    for the server in the same call, the count and the last reason in the checkpoint and the result's
+    `answers_refused`, no failed try); the worker's `fail`, whether it may pass or not (one failed try with the queue's
+    own retry delay, placed for the server in that call, never the run's end); its `release` (placed for the server,
+    no failed try); its lease running out, or its owner losing edit (one failed try; a worker's claim gives it back, or
+    a runner takes it after the 60 seconds); a cancel or the dataset's deletion (cancelled, nothing of the unit
+    written). After any of them but the first, the server's step first records when the offer ended
+    (`offer_ended_at`, the database's clock) in a step that writes only that, the one writer of it, and the next step
+    computes a unit of its own from the cursor; no unit is offered for `OFFER_PAUSE_SECONDS` from that record, which
+    nothing the server's unit does moves. That record resets the failed tries once per ended offer, and six of the
+    server's own failures fit inside the ten minutes, so a run still ends after six failed tries in a row, and a run
+    never waits for a worker longer than a lease, the queue's delay and the 60 seconds.
+  - An answer is checked before anything is written: `through` one of the unit's ids, an entry for exactly each id up
+    to it, each one of four shapes with finite numbers (JSON's `NaN` and `Infinity` refused, a true or false too), and
+    at most `ANSWER_BYTES` plus `ANSWER_BYTES_PER_SAMPLE` a sample. An answer whose reads (two or more) were all refused
+    with one code is refused too: storage as a whole is judged only on the server's own units.
+  - A worker reads a sample by a link (`POST .../links`, signed for the object's own bucket and key with the keys and
+    region of its storage configuration, `LINK_SECONDS` at most and never past the keys' expiry; a public bucket's
+    plain address) or through the server (`GET .../media/{sample}`, streamed, in a pool of `SERVER_READS` threads of its
+    own, apart from the page's). Local files and `gcs` go through the server. The bound is each API process's own: the
+    SDK's worker keeps to the unit's `server_reads` in all, and a worker that ignores it can have `SERVER_READS` reads
+    at once in each API process. `SERVER_READS` is 1, and the pool's threads run at the lowest CPU priority (each
+    lowers its own as it starts; Linux). What a worker reading through the server costs the page, measured on two CPUs
+    with 3 MP photos and a worker reading back to back (about 200 reads a second, the API about 0.4 core more and the
+    database about 0.16): a lone thumbnail's median +6% and its p95 +12%, eight thumbnails at once +8% each. At
+    normal priority it was +13% to +19% (p95 +36% to +60%), and more at two or four reads at once.
+  - `map_refit.sweep` keeps the work folder of every unfinished job, whatever its kind.
+- Recorded for later: a second runner that takes only the computing (its own weight and memory limit).
 
 ## Incremental exact-duplicate upkeep
 
@@ -799,7 +904,12 @@ functions above, so their semantics are the same as a local slot's:
   progress through `publish_step`. It returns `cancel_requested`.
 - `.../complete {lease_token, result}`: `publish_step(finished=True)`. `.../fail {lease_token, error,
   retryable}`: `defer_job` (the kind's retry delay) or `fail_job`. `.../release {lease_token}`:
-  `publish_step(release=True)`, queued again or cancelled when a cancel came in.
+  `publish_step(release=True)`, queued again or cancelled when a cancel came in. For a kind that falls back to the
+  server (`RemoteKind.falls_back`, image metrics), `fail` is always one failed try, and `fail` and `release` place
+  the job for the server in the same statement.
+- `POST .../links {lease_token, ids ≤ 1,000}` and `GET .../media/{sample}` (lease in `X-Fridge-Lease`): the samples
+  of the unit a worker of image metrics holds (`RemoteKind.reads`), by link or read through the server ([Image
+  metrics](#image-metrics)); 422 for an id the unit does not ask to read.
 - Each checks that the job's `worker_id` is the caller's worker. A lost lease is 409 (`lease_lost`: stop
   without reporting), and a busy queue is 503 with Retry-After. A worker that stops renewing loses the job
   when its lease expires: the next claim requeues it with a failure, as for a local slot.
@@ -835,6 +945,47 @@ worker whose lease ended can never mix its files into a later attempt's.
 - A fit no worker claims within `UNCLAIMED_FIT_HOURS` (12) is cancelled by `expire_unclaimed_fits` (every
   10 minutes on the server runner), with the reason in its message. The old map stays, and placement of new
   samples resumes on it.
+- So is a re-fit no compute worker starts, which meanwhile holds its dataset's maintenance lane while something can
+  start it (Claiming, above), ended whether or not it held, but only where compute work is left to compute workers,
+  as the live runner slots' `workers` rows say (never when that is unknown): on one machine a re-fit about to run
+  may wait for hours behind other fits. The 12 hours count only time spent waiting for nothing but a worker: since it
+  was ready, and since the last job that held it back ended, read from those jobs' own times. Which jobs held it back
+  depends on whether something can start it at the pass:
+  - Something can: its lane's owner, whichever job that was, an earlier job of its lane, or the owner of its
+    exclusive resource. A worker that has just come does not find the re-fit ended under it.
+  - Nothing can: the lane's later jobs ran past it, and their time counts, so it is ended at the limit even while one
+    of them owns the lane. Only a job ahead of it held it back, or the owner of its exclusive resource. A job is
+    ahead when its place in the lane's order is ahead of the re-fit's, when it started before the re-fit was ready
+    (it owned the lane then), or when it was put back after it started (its `available_at` is then later than its
+    `started_at`, and the place it started from is gone) and was made before the re-fit was ready. That last one
+    may have been behind; it counts as ahead, so a re-fit is never ended early.
+
+  Its message says no compute worker started it.
+- While nothing can run a re-fit queued now (compute work left to compute workers, no compute worker live, on-demand
+  workers off: the job row's second wording; the one definition is `nothing_can_run_compute` in `routers/jobs.py`),
+  the Schedules list says so (`refit_warning`), and so does Run now's answer (`warning`) when the job it returns waits
+  for compute and has not started.
+- **Run on this server** (`POST /api/datasets/{id}/schedules/{schedule_id}/run` with `{"on_server": true}`,
+  administrators only; 422 on an index review) queues the re-fit with `placement='server'` and `args.on_server`
+  (absent on every other re-fit), in the maintenance lane, holding `map_fit`, with no start window. The handler then
+  fits here whatever the runner's placements (`fits_here or args.on_server`): its start measures this machine (the
+  memory and containment checks, unchanged), and its export hands the fit to `server`, so no compute worker can claim
+  any step. By its placement alone it holds its place in its lane as any server job, the 12-hour ending never ends it,
+  and its waiting reason never names a compute worker.
+  - Each server slot records in its `workers` capabilities, beside its placements, `fit`:
+    `map_refit.fit_capability()`, found once when the runner starts (`containment()`, and the ceiling of every
+    allowance: RAM less 20%, and no more than the runner's own memory limit). Before anything is queued or cancelled,
+    the request is refused (409 `server_cannot_fit`) unless a slot was heard from in the last minute and every such
+    slot can contain a fit, and (409 `map_too_large_for_server`) when the map's least need, worked out as its start
+    works it out, is above the smallest ceiling. The list offers it (`can_run_on_server`) to an administrator where
+    compute work is left to compute workers and the server can contain a fit, and otherwise tells them why not
+    (`run_on_server_refusal`).
+  - In the transaction that queues it, under the map's admission lock, a re-fit of the map queued for compute that
+    never started is cancelled ("Replaced by a re-fit run on this server"; the answer's `replaced_job_id`). Its row is
+    locked waiting, then decided from `started_at`, not through `cancel_job`: a claim holding it either starts it
+    (returned untouched, `created: false`) or lets go, and it is cancelled. One that started, or is itself on the
+    server, is returned as today. The new job takes its lane's end. A release without this runs a left-over on-server
+    re-fit as any re-fit (its export hands the fit to compute).
 
 **Remote fencing (design, not built yet).** The lease fence covers only SQL inside the
 publication transaction. A remote worker uploads results over HTTP, so a laptop whose lease

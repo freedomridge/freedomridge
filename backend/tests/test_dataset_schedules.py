@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from backend import dataset_schedules, job_queue
 from backend.routers import schedules
 from backend.tests import test_field_registry_postgres
+from backend.tests.lane_order_spec_helpers import compute_worker
 from backend.tests.test_map_refit import FIELD, seed
 
 registry_database = test_field_registry_postgres.registry_database
@@ -242,6 +243,7 @@ def test_due_runs_of_several_datasets_queue_together_and_one_fit_runs_at_a_time(
         await add_schedule(database, dataset_id=2, min_new_samples=None, next_run_at=local(2026, 10, 20, 3))
         jobs = await dataset_schedules.schedule_dataset_jobs(database.pool, local(2026, 10, 20, 3, 1))
         assert sorted(job['dataset_id'] for job in jobs) == [1, 2]
+        await compute_worker(database)  # the compute workers that claim below, on record (g22 test 20)
         claimed = await job_queue.claim_job(database.pool, 'w1', placements=['compute'], kinds=['map_refit'])
         assert claimed is not None
         assert await job_queue.claim_job(database.pool, 'w2', placements=['compute'], kinds=['map_refit']) is None

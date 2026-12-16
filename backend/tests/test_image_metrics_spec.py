@@ -68,7 +68,7 @@ import httpx
 import pytest
 from PIL import Image
 
-from backend import job_wait, statistics
+from backend import field_kinds, job_wait, statistics
 from backend.field_registry import lock_field_lifecycle
 from backend.job_heartbeat import heartbeat_connector
 from backend.job_runner import ServerWorker
@@ -538,11 +538,25 @@ def live_worker(r: Regions, kind: str, handler: Any, policy: Any) -> ServerWorke
 
 
 @asynccontextmanager
-async def upkeep(r: Regions, *, runs_too: bool = False) -> AsyncIterator[None]:
+async def upkeep(r: Regions, *, runs_too: bool = False, field_kinds_too: bool = False) -> AsyncIterator[None]:
     """For the block, a runner slot of the app's own running statistics jobs as they come, polling every 50 ms; with
     `runs_too`, a second slot running runs the same way (two slots, so that a run waiting for a statistics pass never
-    holds up the pass)."""
+    holds up the pass); with `field_kinds_too`, the statistics slot runs the field kinds checks a statistics pass
+    queues too, with the real handler a runner has."""
     workers = [live_worker(r, statistics.KIND, statistics.handler(r.database.pool), statistics.POLICY)]
+    if field_kinds_too:
+        workers = [
+            ServerWorker(
+                r.database.pool,
+                {
+                    statistics.KIND: statistics.handler(r.database.pool),
+                    field_kinds.KIND: field_kinds.handler(r.database.pool),
+                },
+                heartbeat_connect=heartbeat_connector(r.url),
+                policies={statistics.KIND: statistics.POLICY, field_kinds.KIND: field_kinds.POLICY},
+                poll_seconds=0.05,
+            ),
+        ]
     if runs_too:
         module = kind_module()
         workers.append(live_worker(r, KIND, module.handler(r.database.pool), module.POLICY))

@@ -118,6 +118,7 @@ from ..api_errors import CodedHTTPException
 from ..assistant import guard as assistant_guard
 from ..assistant.rule import NEW_DATASET_CLOSED_SQL
 from ..database import db
+from ..dataset_creation import blockers_message, creation_blockers, refusal_message
 from ..diskspace import INGEST_ROW_BYTES, require_free_space
 from ..models import Dataset, Sample
 from ..request_limits import guest_heavy
@@ -361,16 +362,32 @@ async def create_dataset(dataset: DatasetCreate, user: dict = Depends(require_ro
             raise HTTPException(status_code=400, detail="Invalid storage_config_id")
         except asyncpg.LockNotAvailableError:
             if _time.monotonic() + pause > deadline:
+                # Named from what holds the locks now (the dialog shows the same before it lets one try). A read that
+                # fails is logged, and the answer is still the 503 a creation that gave up gets, saying so.
+                blockers, short = None, 0
+                try:
+                    async with db.pool.acquire(timeout=5) as connection, connection.transaction():
+                        await connection.execute("SET LOCAL statement_timeout = '5s'")
+                        blockers, short = await creation_blockers(connection)
+                except Exception:
+                    logging.getLogger('fridge.errors').exception('naming what refused a dataset creation failed')
                 raise HTTPException(
                     status_code=503,
-                    detail=(
-                        "The server is busy writing samples or building an index on them, so the dataset wasn't "
-                        "created; try again in a moment"
-                    ),
+                    detail=refusal_message(blockers, short, _PARTITION_RETRY_SECONDS),
                     headers={'Retry-After': '5'},
                 ) from None
             await asyncio.sleep(pause * random.uniform(0.5, 1.5))
             pause = min(pause * 2, 0.5)
+
+
+@router.get("/datasets/creation")
+async def dataset_creation(_admin: dict = Depends(require_role("admin"))):
+    """Whether a dataset can be created now, and if not, what holds the locks its creation needs (the create
+    dialog asks while it is open, and disables Create with the message)."""
+    async with db.pool.acquire() as connection, connection.transaction():
+        await connection.execute("SET LOCAL statement_timeout = '5s'")
+        blockers, _ = await creation_blockers(connection)
+    return {'ready': not blockers, 'blockers': blockers, 'message': blockers_message(blockers)}
 
 
 async def _clean_dataset_name(name: str, exclude_id: Optional[int] = None) -> str:

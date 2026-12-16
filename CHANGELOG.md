@@ -4,6 +4,102 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## 3.2.0 (2026-12-16)
+
+A compute worker can compute image metrics, so a long run's computing moves off a small server. Creating a dataset
+says what it waits for, and a vector index build no longer blocks it. Where compute work is left to compute workers,
+the Schedules tab says when nothing can run a map re-fit, an administrator can run one on the server, and a re-fit no
+worker starts within 12 hours is cancelled. A dataset's jobs start in the order they were asked, and the Jobs panel
+says what a waiting job waits for. A reload just after a filter change keeps the filter, and a server without AWS
+credentials no longer pauses at its first S3 read. One migration, `0048`, applied as usual (Upgrade notes).
+
+### Upgrade notes
+
+- **An index for the order of a dataset's jobs** by migration `0048_lane_order_index.sql` (a partial index of the
+  queued jobs that never started); apply it with `scripts/apply_migrations.sh` as usual.
+- **Upgrade the server before a compute worker's SDK** if the worker is to take image metrics. A 3.2.0 worker started
+  with `--kinds map_refit,image_metrics` against an older server says "This server takes no image metrics from
+  workers; taking map re-fits only." and goes on with map re-fits.
+
+### Added
+
+- **A compute worker can compute image metrics** ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#image-metrics)).
+  A worker started with `python -m fridge.worker --kinds map_refit,image_metrics`, connected and free, whose owner may
+  edit the dataset, takes a run's units over from the server, so a run of days on a small server takes about an hour
+  on a machine with many cores. The server checks each answer and writes it as its own, and computes any unit no
+  worker takes within a minute or a worker stops or loses. Objects in S3 and MinIO reach the worker by links signed for
+  that object alone that live ten minutes at most; local files and `gcs` go through the server. Nothing changes on a
+  deployment until such a worker connects: the job runner computes image metrics whatever `JOB_RUNNER_PLACEMENTS` says
+  (it governs map re-fits only), a worker started without the kind takes map re-fits only, as before, and on-demand
+  machines never take image metrics. A worker registered for image metrics alone does not count as one that can run
+  a map re-fit (a queued re-fit's lane, its 12 hours, "nothing can run a map re-fit").
+- **The Schedules tab says when nothing can run a map re-fit**
+  ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#sizing)). Where compute work is left to compute workers, no
+  worker is connected and on-demand workers are off, Run now answered "Queued" and nothing ever ran the job. Now the
+  tab says so at its top and in a re-fit schedule's form, to who can edit in the dataset, and so does Run now's
+  answer, with the 12 hours after which such a re-fit is cancelled. Run now still queues it: a worker may be about to
+  come.
+- **Run on this server**: an administrator can run one map re-fit on the server's own job runner, from its schedule's
+  row, where compute work is left to compute workers (`POST …/schedules/{id}/run` with `{"on_server": true}`). Every
+  step runs in the job runner, within the memory the job runner may use (`JOB_RUNNER_MEMORY_LIMIT` in Docker), and a
+  re-fit of that map waiting for a compute worker that has not started is cancelled for it. Where the runner cannot
+  contain a fit (in Docker, without `JOB_RUNNER_MEMORY_LIMIT`), administrators see why instead; a map too large for
+  that memory is refused with both sizes. A schedule's timed runs stay compute work.
+
+### Changed
+
+- **The Open Images and COCO demo importers write an image's masks as one `masks` list** (`examples/`) of the
+  instance masks 3.1.0 added, in place of a `Segmentation` field per mask (`instance_mask_000`, `crowd_mask_000`, …)
+  and Open Images' `mask_instances` list. Each mask has its own black-and-white PNG and its `label`. An Open Images
+  mask carries its BoxID as `id` and its box as `detection_id`, and under `attributes` every box at its bounds as
+  `detection_ids` (more than one when boxes repeat), `predicted_iou` and `clicks`; a box lists its masks in
+  `mask_ids` (in place of `mask_fields` and `mask_box_ids`). One larger than its stored image is shrunk to the image's
+  size, unless that would leave it empty.
+  A COCO mask carries its `detection_id`, and `is_crowd` under `attributes`. A dataset imported before keeps its old
+  fields until they are deleted; an import run again with `--on-duplicate update` rewrites each image it updates
+  whole, with `masks` in place of them.
+
+### Fixed
+
+- **A reload just after a filter change opens on that filter**, as a reload at any other moment does. Within about
+  half a second of the change, while the address was being rewritten for it, a reload could open the dataset without
+  the filter, and drop it from the filters saved for the dataset too.
+  A reload within about a third of a second of the change still opens as before that change.
+- **A server without AWS credentials no longer stops for about two seconds** at the first picture it reads from S3
+  after a start, at the on-demand workers' Check and at the storage page's Test. Looking for credentials that aren't
+  there takes that long, and it held up every other request meanwhile; now only the request that needs them waits.
+- **A dataset's jobs start in the order they were asked**
+  ([JOBS.md](docs/architecture/JOBS.md#execution-contract), "Claiming"). Two jobs of one dataset's lane (a bulk edit,
+  then a revert of it; a concept's rescore, then a bulk edit filtered by that concept) could start the other way
+  round: when two of the runner's slots claimed at the same moment, or when the first was for a compute worker and
+  the server's runner took the second. Now a job that hasn't started waits for the earlier ones of its lane, whoever
+  can take them. A job of a kind this version can't run, one asked to be cancelled, and one waiting for another
+  job's index build or map fit still hold nothing.
+- **The Jobs panel says what more waiting jobs wait for**: "for an earlier job on this dataset to start", naming that
+  job as the panel names jobs ("Waiting for an earlier job on this dataset to start (Updating statistics)"; a job's
+  status gives its kind as `waiting_for_kind`), "for a compute worker" (where compute work is left to compute
+  workers; where none is connected and on-demand workers are off, it says so and that it is cancelled if none starts
+  it within 12 hours), "for database restore recovery to finish", "for another index build to finish" while an array field's
+  index is being built, and, for a job this version can't run, that it waits for a version that can.
+- **Where compute work is left to compute workers (`JOB_RUNNER_PLACEMENTS=server`), a map re-fit no worker starts
+  within 12 hours is cancelled**, as a fit no worker claims already was, and the old map stays. Until then it holds
+  its dataset's maintenance jobs behind it only while something can start it: a compute worker connected (heard from
+  in the last minute and a half) or on-demand workers on. With neither, those jobs run as before and the re-fit waits, saying
+  that nothing will start it ([DOCKER_DEPLOYMENT.md](docs/DOCKER_DEPLOYMENT.md#sizing),
+  [On-demand compute workers](docs/ON_DEMAND_WORKERS.md#how-it-works)). Only time spent waiting for nothing but a
+  worker counts; while nothing can start it, that includes the time its dataset's later jobs ran past it. On one
+  machine, where the server's runner fits maps itself, nothing changes.
+- **Creating a dataset says what it waits for.** A new dataset's vectors table must be attached beside the others,
+  which needs locks an index build on the samples, a database cleanup (VACUUM, or the automatic one) or a long
+  transaction holds for as long as it runs. While one does, the Create Dataset dialog keeps Create disabled and says
+  which one and for how long ("An index is being built on dataset 'coco-val2017', field 'license' (40%, 2 min)"),
+  and lets you create when it ends. A creation that still meets one is refused with that sentence instead of "the
+  server is busy" (`create_dataset` in the SDK raises with it). A vector index build no longer blocks creation at
+  all.
+- **The database image builds again.** The PostgreSQL apt repository keeps only the newest few PostGIS builds, and
+  dropped the one the image pins, so a fresh build failed. The image now also reads the repository's archive, which
+  keeps every build: the same PostgreSQL 18.6 and PostGIS as before.
+
 ## 3.1.0 (2026-12-06)
 
 Writes are held to each field's type: a value that doesn't fit its field is refused (422) instead of stored, and the

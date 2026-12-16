@@ -86,6 +86,8 @@ export interface ActiveDatasetJob {
     dataset_lane?: boolean;
     // a queued job not started yet: what it waits for ("for another index build to finish ...")
     waiting_for?: string | null;
+    // the kind of the earlier job of its lane it waits for, if that is what it waits for (named with jobName)
+    waiting_for_kind?: string | null;
 }
 
 export interface ActiveDatasetJobs {
@@ -120,6 +122,7 @@ export interface JobRecord {
     field?: string | null; // an index build's field
     cancel_requested: boolean;
     waiting_for?: string | null; // a queued job not started yet: what it waits for
+    waiting_for_kind?: string | null; // the earlier job of its lane it waits for, if that is it (named with jobName)
     can_control?: boolean; // the job lists only: whether the caller may stop, resume or discard it
     result?: unknown; // only sent to admins and the job's submitter
     error?: unknown; // only sent to admins and the job's submitter
@@ -194,7 +197,18 @@ export interface DatasetSchedule extends ScheduleRule {
     } | null; // null for an index review
 }
 
-export async function getSchedules(datasetId: number): Promise<{ items: DatasetSchedule[]; defaults: ScheduleRule; review_defaults?: ScheduleRule }> {
+export interface DatasetScheduleList {
+    items: DatasetSchedule[];
+    defaults: ScheduleRule;
+    review_defaults?: ScheduleRule;
+    // While nothing can run a map re-fit queued now, the server's sentence saying so.
+    refit_warning?: string | null;
+    // An administrator's: whether "Run on this server" is offered, or why the server cannot run a re-fit.
+    can_run_on_server?: boolean;
+    run_on_server_refusal?: string | null;
+}
+
+export async function getSchedules(datasetId: number): Promise<DatasetScheduleList> {
     const response = await fetch(`${API_BASE}/datasets/${datasetId}/schedules`, { credentials: 'include' });
     await ensureOk(response, 'Could not read schedules');
     return response.json();
@@ -235,10 +249,22 @@ export async function deleteSchedule(datasetId: number, scheduleId: number): Pro
     await ensureOk(response, 'Could not delete the schedule');
 }
 
-export async function runSchedule(datasetId: number, scheduleId: number): Promise<{ job_id: string; state: string; created: boolean }> {
+export interface ScheduleRun {
+    job_id: string;
+    state: string;
+    created: boolean;
+    // The server's sentence when the job waits for a compute worker that nothing can bring.
+    warning?: string | null;
+    // Run on this server: the re-fit of the map that waited for a compute worker, cancelled for it.
+    replaced_job_id?: string | null;
+}
+
+// `onServer`: an administrator's "Run on this server" of a map re-fit.
+export async function runSchedule(datasetId: number, scheduleId: number, onServer = false): Promise<ScheduleRun> {
     const response = await fetch(`${API_BASE}/datasets/${datasetId}/schedules/${scheduleId}/run`, {
         method: 'POST',
         credentials: 'include',
+        ...(onServer ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on_server: true }) } : {}),
     });
     await ensureOk(response, 'Could not start the job');
     return response.json();
@@ -948,12 +974,13 @@ function jobFailure(job: JobRecord, fallbackMsg: string): string {
 }
 
 // Follows a job to its end. Leaving the page stops nothing: the job keeps running on the server.
-// `onWaiting` hears what the job waits for before it starts (another index build, say), or null once it doesn't.
+// `onWaiting` hears what the job waits for before it starts (another index build, say), or null once it doesn't, and
+// the kind of the earlier job of its lane when that is what it waits for (to name it with job-status's waitingFor).
 // A poll that gets no answer, a 5xx or a 429 is no news (a server restarting, a dropped connection, a poll refused for
 // its pace): it polls on at its own pace, with no count of tries, until the job ends. Only the job's end or another
 // 4xx ends the action (contract g18, rule 4).
 export async function waitForJob<T>(
-    jobId: string, fallbackMsg: string, intervalMs = 1000, onWaiting?: (waitingFor: string | null) => void,
+    jobId: string, fallbackMsg: string, intervalMs = 1000, onWaiting?: (waitingFor: string | null, kind: string | null) => void,
 ): Promise<T> {
     for (;;) {
         let job: JobRecord;
@@ -964,7 +991,7 @@ export async function waitForJob<T>(
             await new Promise(resolve => setTimeout(resolve, intervalMs));
             continue;
         }
-        onWaiting?.(job.waiting_for ?? null);
+        onWaiting?.(job.waiting_for ?? null, job.waiting_for_kind ?? null);
         if (job.state === 'succeeded') return job.result as T;
         if (job.state === 'failed' || job.state === 'cancelled') {
             throw new ApiError(job.state === 'cancelled' ? 409 : 500, jobFailure(job, fallbackMsg));
@@ -1020,7 +1047,7 @@ export function rescoringRetryTurn(attempt: number, signal?: AbortSignal): Promi
 }
 
 async function jobResult<T>(
-    res: Response, datasetId: number, fallbackMsg: string, onWaiting?: (waitingFor: string | null) => void,
+    res: Response, datasetId: number, fallbackMsg: string, onWaiting?: (waitingFor: string | null, kind: string | null) => void,
 ): Promise<T> {
     await ensureOk(res, fallbackMsg);
     if (res.status !== 202) return res.json();
@@ -1195,6 +1222,29 @@ export async function createDataset(data: { name: string; description?: string }
         body: JSON.stringify(data),
     });
     await ensureOk(res, 'Failed to create dataset');
+    return res.json();
+}
+
+/** What holds the locks a new dataset's creation needs (an index build, a database cleanup, a long transaction). */
+export interface DatasetCreationBlocker {
+    kind: 'index_build' | 'cleanup' | 'transaction';
+    description: string;
+    running_seconds: number;
+    progress: number | null;
+    dataset_id?: number;
+    field?: string;
+}
+
+export interface DatasetCreation {
+    ready: boolean;
+    blockers: DatasetCreationBlocker[];
+    message: string | null;
+}
+
+/** Whether a dataset can be created now (the create dialog asks while it is open). */
+export async function getDatasetCreation(): Promise<DatasetCreation> {
+    const res = await fetch(`${API_BASE}/datasets/creation`, { credentials: 'include' });
+    await ensureOk(res, "Couldn't check whether a dataset can be created now");
     return res.json();
 }
 
@@ -2086,7 +2136,7 @@ export async function saveOverlayConfig(
 
 // The index builds in a server job; this resolves when it is ready (or rejects if it failed).
 export async function promoteField(
-    datasetId: number, fieldName: string, onWaiting?: (waitingFor: string | null) => void,
+    datasetId: number, fieldName: string, onWaiting?: (waitingFor: string | null, kind: string | null) => void,
 ): Promise<void> {
     const res = await fetch(`${API_BASE}/datasets/${datasetId}/fields/${fieldName}/promote`, {
         method: 'POST',

@@ -4,7 +4,9 @@
 
 The token must be a worker token: ``Client().create_token("my desktop", scope="worker")``. The worker
 registers with the server, then claims compute work again and again (each claim waits up to
-CLAIM_WAIT_SECONDS on the server, and keeps the worker online). The one kind so far is a map re-fit's fit:
+CLAIM_WAIT_SECONDS on the server, and keeps the worker online). It takes map re-fits (``KINDS``, the default);
+started with ``--kinds map_refit,image_metrics`` it also computes units of image metrics the server offers it
+(fridge.image_metrics_worker). A map re-fit's fit:
 
 1. download the exported vectors (``vectors.bin``, resumed after a dropped connection);
 2. run ``python -m fridge.map_fit`` on them in a child process. The child sizes its fit to this machine's free
@@ -41,7 +43,11 @@ import requests
 
 from .core.client import WorkerLeaseLost, _json_detail, get_client
 
-KINDS = ("map_refit",)
+KINDS = ("map_refit",)  # what a worker started without --kinds takes
+ALL_KINDS = ("map_refit", "image_metrics")  # what --kinds may name
+# What a worker says when the server takes no image metrics from workers (an older server) and it registers again for
+# map re-fits alone.
+IMAGE_METRICS_REFUSED = "This server takes no image metrics from workers; taking map re-fits only."
 # How long to wait before trying again after the server failed to answer (down, or it dropped us).
 RETRY_SECONDS = 20
 CLAIM_WAIT_SECONDS = 25
@@ -251,6 +257,11 @@ def do_job(client, worker_id, job) -> bool:
         if job["kind"] == "map_refit" and (job.get("checkpoint") or {}).get("phase") == "fit":
             print(f"Took job {job['id']}: fitting a map for dataset {job.get('dataset_id')}", flush=True)
             fit_map(client, worker_id, job, folder)
+        elif job["kind"] == "image_metrics":
+            from . import image_metrics_worker
+
+            with _Lease(client, worker_id, job) as lease:
+                image_metrics_worker.compute_unit(client, worker_id, job, folder, lease, _retrying)
         else:
             client.release_worker_job(worker_id, job["id"], job["lease_token"])
             return False
@@ -295,7 +306,7 @@ def run(client, name, kinds, sleep=time.sleep, work=do_job, idle_seconds=None, c
             return
         try:
             if worker is None:
-                worker = client.register_worker(name, kinds, capabilities(), socket.gethostname(), sdk_version())
+                worker, kinds = _register(client, name, kinds)
                 print(
                     f"Connected to {client.base_url} as {worker['worker_id']} ({name}), for {', '.join(kinds)}",
                     flush=True,
@@ -319,6 +330,22 @@ def run(client, name, kinds, sleep=time.sleep, work=do_job, idle_seconds=None, c
         sleep(RETRY_SECONDS)
 
 
+def _register(client, name, kinds):
+    """(the registration, the kinds it took). A server that takes no image metrics from workers (one before them
+    answers 422 to two kinds and 400 to image metrics alone) gets one more registration for map re-fits alone, when
+    they are among `kinds`, and the worker says so; a second refusal, or one with map re-fits not among them, stops
+    the worker with the server's message."""
+    try:
+        return client.register_worker(name, kinds, capabilities(), socket.gethostname(), sdk_version()), kinds
+    except requests.HTTPError as error:
+        status = error.response.status_code if error.response is not None else None
+        if status not in (400, 422) or "image_metrics" not in kinds or "map_refit" not in kinds:
+            raise
+    print(IMAGE_METRICS_REFUSED, flush=True)
+    kinds = ["map_refit"]
+    return client.register_worker(name, kinds, capabilities(), socket.gethostname(), sdk_version()), kinds
+
+
 def _stop_on_sigterm(signum, frame):
     raise KeyboardInterrupt
 
@@ -326,7 +353,11 @@ def _stop_on_sigterm(signum, frame):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run this machine as a compute worker for a Freedom Ridge server")
     parser.add_argument("--name", default=socket.gethostname(), help="how the server lists this worker")
-    parser.add_argument("--kinds", default=",".join(KINDS), help="the job kinds to take, comma separated")
+    parser.add_argument(
+        "--kinds",
+        default=",".join(KINDS),
+        help=f"the job kinds to take, comma separated, of {', '.join(ALL_KINDS)} (default: {', '.join(KINDS)})",
+    )
     parser.add_argument(
         "--exit-when-idle",
         type=float,
@@ -337,6 +368,9 @@ def main(argv=None):
     if args.exit_when_idle is not None and args.exit_when_idle <= 0:
         parser.error("--exit-when-idle takes a number of seconds above 0")
     kinds = [kind.strip() for kind in args.kinds.split(",") if kind.strip()]
+    unknown = sorted(set(kinds) - set(ALL_KINDS))
+    if unknown or not kinds:
+        parser.error(f"--kinds takes {', '.join(ALL_KINDS)}" + (f", not {', '.join(unknown)}" if unknown else ""))
     signal.signal(signal.SIGTERM, _stop_on_sigterm)  # a service manager's stop gives the job back, like Ctrl-C
     try:
         run(get_client(), args.name, kinds, idle_seconds=args.exit_when_idle)

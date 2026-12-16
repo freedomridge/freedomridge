@@ -5,6 +5,7 @@ import types
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -49,8 +50,10 @@ def mapped_oi(root):
 def test_co1_local_crowd_mask(coco):
     sample, image = mapped_coco(coco)
     image.close()
-    path = Path(sample.metadata['crowd_mask_000']['maskPath'])
+    [mask] = sample.metadata['masks']
+    path = Path(mask['maskPath'])
     assert path.is_absolute() and path.is_relative_to(coco[0]) and path.is_file()
+    assert mask['attributes']['is_crowd'] is True and mask['detection_id'] == sample.metadata['detections'][1]['id']
 
 
 def test_co1_rotated_jpeg(oi):
@@ -100,33 +103,51 @@ def test_co4_absent_is_plain_filterable_strings(oi):
     assert all('label' not in row for row in sample.metadata['verified_absent'])
 
 
-def test_co5_dataset_mask_colors_and_hover_across_classes(oi):
-    sample, image = mapped_oi(oi)
-    image.close()
-    settings = common.segmentation_settings({}, [sample])
-    colors = settings['color_scheme']['fields']
-    values = []
-    for field in ('instance_mask_000', 'instance_mask_001'):
-        descriptor = sample.metadata[field]
-        with Image.open(descriptor['maskPath']) as mask:
-            pixel = str(max(mask.getdata()))
-        assert settings['mask_targets'][field][pixel] == 'Dog'
-        values.append(colors[field]['idColors'][pixel])
-    assert len(set(values)) == 2
-    # A different class in the same slot must not replace the first hover target.
-    assets = assets_for(oi)
-    with Image.new('L', (1, 1), 255) as mask:
-        field, descriptor = assets.mask('other.png', mask, 'instance_mask_000', 200, 'Cat', 0)
-        bank_field, bank_descriptor = assets.mask('bank.png', mask, 'instance_mask_000', 455, 'Bird', 0)
-    from fridge import Sample
+def test_co5_masks_are_black_and_white_and_never_larger_than_the_stored_image(tmp_path):
+    assets = common.Assets(tmp_path)
 
-    updated = common.segmentation_settings(
-        settings,
-        [Sample('unused', metadata={field: descriptor, bank_field: bank_descriptor})],
-    )
-    assert set(updated['mask_targets'][field].values()) == {'Dog', 'Cat'}
-    assert updated['mask_targets'][bank_field]['200'] == 'Bird'
-    assert settings['mask_targets'][field] != updated['mask_targets'][field]
+    def saved(mask, size):
+        with Image.open(assets.instance_mask('a/m.png', mask, size)) as picture:
+            return picture.size, np.asarray(picture)
+
+    # Twice the image's size, its left half set: shrunk to the image's size, the same half, only 0 and 255.
+    with Image.new('L', (10, 6), 0) as mask:
+        mask.paste(7, (0, 0, 5, 6))
+        size, pixels = saved(mask, (5, 3))
+    assert size == (5, 3) and set(np.unique(pixels).tolist()) <= {0, 255}
+    assert pixels[:, :2].all() and not pixels[:, 3:].any()
+    # One set pixel in a picture 4 times the image's size each way is not lost: a mask that is not empty is never
+    # stored empty.
+    with Image.new('L', (20, 12), 0) as mask:
+        mask.putpixel((9, 5), 255)
+        size, pixels = saved(mask, (5, 3))
+    assert size == (5, 3) and pixels.any()
+    # One pixel in a picture 40 times the image's size each way shrinks to nothing: kept at its own size instead.
+    with Image.new('L', (200, 120), 0) as mask:
+        mask.putpixel((100, 60), 255)
+        size, pixels = saved(mask, (5, 3))
+    assert size == (200, 120) and pixels.any()
+    # A picture smaller than the image keeps its own size (the app stretches it): no enlarging.
+    with Image.new('L', (2, 1), 255) as mask:
+        assert saved(mask, (5, 3))[0] == (2, 1)
+    # No mask (an earlier run wrote the file): the path, and the file left as it is.
+    assert assets.instance_mask('a/m.png', None, None) == str(assets.path('a/m.png'))
+
+
+def test_co5_an_update_writes_a_missing_mask_and_keeps_one_there(oi):
+    with common.AnnotationIndex(oi) as index:
+        names, ancestors = oi_mapper.build_index(oi, index)
+        row = next(index.images(1))
+        sample, image = oi_mapper.map_sample(oi, row, index, names, ancestors, assets_for(oi))
+        image.close()
+        first, second = (Path(mask['maskPath']) for mask in sample.metadata['masks'])
+        first.unlink()
+        second.write_bytes(b'kept')
+        again, none = oi_mapper.map_sample(oi, row, index, names, ancestors, assets_for(oi), annotations_only=True)
+    assert none is None and again.metadata['masks'] == sample.metadata['masks']
+    with Image.open(first) as rewritten:
+        assert rewritten.size == (3, 5)  # the stored (rotated) image's size, read from its file
+    assert second.read_bytes() == b'kept'
 
 
 def test_co9_mask_links_boxes(oi):
@@ -135,9 +156,9 @@ def test_co9_mask_links_boxes(oi):
     sample, image = mapped_oi(oi)
     image.close()
     detection = sample.metadata['detections'][0]
-    for instance in sample.metadata['mask_instances']:
-        assert instance['detection_id'] == detection['id']
-        assert instance['mask_field'] in detection['mask_fields']
+    for mask in sample.metadata['masks']:
+        assert mask['detection_id'] == detection['id']
+        assert mask['id'] in detection['mask_ids']
 
 
 def test_co9_captions_plain(coco):
@@ -345,7 +366,7 @@ def test_co6_objects_parent_ids_crowds_and_resume(backend, coco, monkeypatch):
             assert crop.format == 'JPEG' and crop.size == (2, 2)
     assert backend.reductions == ['clip', 'clip_obj']
     assert backend.events.index('image') < backend.events.index('media') < backend.events.index('object')
-    assert backend.settings[-1]['mask_targets']['crowd_mask_000']['1'] == 'person'
+    assert backend.settings == []  # one list of masks: no per-field mask settings to keep
     backend.reductions.clear()
 
     def forbidden(*args, **kwargs):
@@ -515,6 +536,7 @@ def test_media_paths_stay_inside_the_data_root(tmp_path):
     assert media.remote('a/x.jpg') == 'a/x.jpg' and media.remote('s3://other/x.jpg') == 's3://other/x.jpg'
     metadata = {
         'mask': {'maskPath': str(image), 'slot': 0},
+        'masks': [{'maskPath': str(image), 'label': 'a', 'id': 1}],
         'parent_filepath': str(image),
         'source_tif': str(source),
         'note': '/elsewhere/file.jpg',
@@ -523,6 +545,7 @@ def test_media_paths_stay_inside_the_data_root(tmp_path):
     sample = Sample(str(image), metadata=metadata)
     [published] = media.publish([sample])
     assert published.filepath == published.metadata['mask']['maskPath'] == 's3://bucket/prefix/a/x.jpg'
+    assert published.metadata['masks'] == [{'maskPath': 's3://bucket/prefix/a/x.jpg', 'label': 'a', 'id': 1}]
     assert published.metadata['parent_filepath'] == 's3://bucket/prefix/a/x.jpg'
     assert published.metadata['source_tif'] == 's3://bucket/prefix/a/source.tif'
     assert published.metadata['note'] == '/elsewhere/file.jpg' and published.metadata['caption'] == 'a/x.jpg'
@@ -535,6 +558,7 @@ def test_media_paths_stay_inside_the_data_root(tmp_path):
     restored = media.restore(published)
     assert restored.filepath == restored.metadata['parent_filepath'] == restored.metadata['mask']['maskPath']
     assert restored.filepath == str(image) and restored.metadata['source_tif'] == str(source)
+    assert restored.metadata['masks'] == metadata['masks']  # a list item's path comes back local too
     s3.objects.clear()
     (root / 'a' / 'crop.jpg').write_bytes(b'crop')
     media.publish([Sample(str(root / 'a' / 'crop.jpg'), metadata={'parent_filepath': str(image)})])
@@ -555,7 +579,7 @@ def test_s3_media_uploaded_before_its_rows_and_resume_uploads_nothing(backend, c
     assert len(backend.rows) == 3 and all(path.startswith(base) for path in backend.rows)
     recorded = set(backend.rows)
     for row in backend.rows.values():
-        recorded |= {v['maskPath'] for v in row['metadata'].values() if isinstance(v, dict) and 'maskPath' in v}
+        recorded |= {mask['maskPath'] for mask in row['metadata'].get('masks', [])}
     assert any(path.endswith('.png') for path in recorded)  # the crowd mask
     assert {f's3://{bucket}/{key}' for bucket, key in s3.objects} == recorded
     for (_, key), (body, content_type) in s3.objects.items():

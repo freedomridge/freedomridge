@@ -113,8 +113,9 @@ def test_every_coco_annotation(coco, tmp_path):
         assert m['polygons'][0]['closed'] and m['polygons'][0]['filled']
         assert m['polygons'][0]['attributes'] == {'annotation_id': 7}
         assert m['mask_count'] == 1
-        with Image.open(tmp_path / 'derived/coco/000000000001/8.png') as mask:
-            assert np.asarray(mask).tolist() == [[1, 0, 0, 0]] * 3
+        assert m['masks'][0]['label'] == 'person' and m['masks'][0]['attributes'] == {'is_crowd': True}
+        with Image.open(tmp_path / 'derived/coco/000000000001/mask-8.png') as mask:
+            assert np.asarray(mask).tolist() == [[255, 0, 0, 0]] * 3
         pose = m['keypoints'][0]
         assert pose['points'] == [[0.25, 1 / 3], [0.5, 2 / 3]]
         # Per point: its joint and whether it is seen (v=2) or only labelled (v=1); the raw record isn't copied.
