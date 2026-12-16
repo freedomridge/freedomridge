@@ -141,6 +141,8 @@ class State:
     plant: Callable[[Regions], Awaitable[Planted]]
     correct: Any  # a value that fits the record's type
     converting: Optional[tuple[str, str]]  # a text rule 1.2 converts to the record's type, and how it is stored
+    # Its restore queues a field kinds check that the next refresh waits behind (g22 rule 2): the slot runs it too.
+    field_kinds_too: bool = False
 
 
 STATES = [
@@ -154,7 +156,7 @@ STATES = [
         ['a caption'],
         None,
     ),
-    State('restored-version-over-newer-text', restored_over_newer_text, 5, ('6', '6')),
+    State('restored-version-over-newer-text', restored_over_newer_text, 5, ('6', '6'), field_kinds_too=True),
 ]
 
 
@@ -187,7 +189,7 @@ async def sent_back(r: Regions, state: State, planted: Planted, step: int) -> No
 
 
 async def refreshed(r: Regions, state: State, planted: Planted, step: int) -> None:
-    await refresh(r, planted.dataset_id)
+    await refresh(r, planted.dataset_id, field_kinds_too=state.field_kinds_too)
 
 
 ACTIONS = {'refresh': refreshed, 'correct': correct, 'converting': converting, 'sent back': sent_back}

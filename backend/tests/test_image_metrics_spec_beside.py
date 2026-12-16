@@ -247,7 +247,8 @@ def test_2_6_a_version_restore_and_a_type_change_are_not_refused_and_do_not_fail
             json={'field_type': 'string'},
         )
         assert changed.is_success, changed.text
-        async with upkeep(r):
+        # The restore takes keys away: a statistics pass queues a field kinds check the next waits behind (g22 rule 2).
+        async with upkeep(r, field_kinds_too=True):
             assert await run_out(r, worker, job_id) == 'succeeded', await job(r, job_id)
             second = await asked(r, f.dataset_id)
             assert await run_out(r, worker, second) == 'succeeded', await job(r, second)

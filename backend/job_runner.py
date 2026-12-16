@@ -103,7 +103,7 @@ class ServerWorker:
         self.stopping.set()
 
     async def heartbeat(self, current_job_id=None):
-        await worker_heartbeat(self.pool, self.worker_id, self.handlers, current_job_id)
+        await worker_heartbeat(self.pool, self.worker_id, self.handlers, current_job_id, placements=self.placements)
 
     async def _telemetry(self, current_job_id=None):
         try:
@@ -299,6 +299,8 @@ class ServerWorker:
         self.lease_session = LeaseSession(self.heartbeat_connect, self.worker_id)
         await self.lease_session.start()
         try:
+            # The slot's placements are in its row before its first job, whose lease thread's heartbeats keep them.
+            await self._telemetry()
             await self._run_loop()
         finally:
             await self.lease_session.close()

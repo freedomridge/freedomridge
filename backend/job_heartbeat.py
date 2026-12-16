@@ -62,7 +62,20 @@ def heartbeat_connector(dsn: str, *, server_settings: dict | None = None) -> Con
 WORKER_RETENTION = '1 day'
 
 
-async def worker_heartbeat(source, worker_id, kinds, current_job_id=None):
+# Whether this deployment leaves compute work to separate compute workers (JOB_RUNNER_PLACEMENTS=server), as the
+# server runner's slots heard from in the last 60 seconds record it: true when every one of them leaves compute out,
+# false when one takes it, NULL (unknown) when none is live or one records no placements.
+COMPUTE_LEFT_TO_WORKERS = """SELECT CASE WHEN count(id) = 0 OR bool_or(NOT capabilities ? 'placements') THEN NULL
+        ELSE bool_and(NOT capabilities->'placements' ? 'compute') END
+    FROM workers WHERE placement = 'server' AND heartbeat_at > clock_timestamp() - interval '60 seconds'"""
+
+
+async def worker_heartbeat(source, worker_id, kinds, current_job_id=None, placements=None):
+    """A server slot's row in workers: its kinds and, from the slot itself, its placements, which a heartbeat that
+    doesn't name them (its lease thread's) keeps."""
+    capabilities: dict = {'kinds': sorted(kinds)}
+    if placements is not None:
+        capabilities['placements'] = sorted(placements)
     async with job_queue._transaction(source) as connection:
         await connection.execute(
             f"DELETE FROM workers WHERE heartbeat_at < clock_timestamp() - interval '{WORKER_RETENTION}'",
@@ -72,10 +85,10 @@ async def worker_heartbeat(source, worker_id, kinds, current_job_id=None):
                VALUES ($1, 'server', $1, $2, $3, $4)
                ON CONFLICT (id) DO UPDATE SET
                    heartbeat_at=clock_timestamp(),current_job_id=EXCLUDED.current_job_id,
-                   capabilities=EXCLUDED.capabilities""",
+                   capabilities=workers.capabilities||EXCLUDED.capabilities""",
             worker_id,
             socket.gethostname(),
-            {'kinds': sorted(kinds)},
+            capabilities,
             current_job_id,
         )
 

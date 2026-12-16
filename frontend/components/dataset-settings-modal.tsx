@@ -15,6 +15,7 @@ import { IndexAdvisor } from './index-advisor';
 import { ImageMetricsPanel } from './image-metrics-panel';
 import { primaryHost } from './mirror-badge';
 import { revertQuestion, versionMaker, type ViewChanges } from '@/lib/version-revert';
+import { waitingFor } from '@/lib/job-status';
 import { EVERYONE_LEVELS, LEVELS, can, levelLabel, needsLevel, refusal, type AccessLevel } from '@/lib/access-level';
 
 const API_BASE = '/api';
@@ -1009,9 +1010,10 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
             if (currentlyPromoted) {
                 await demoteField(dataset.id, fieldName);
             } else {
-                await promoteField(dataset.id, fieldName, waitingFor => setIndexStatus(waitingFor
-                    ? `The index for "${fieldName}" is waiting ${waitingFor}`
-                    : `${action} index for "${fieldName}"...`));
+                await promoteField(dataset.id, fieldName, (waiting_for, waiting_for_kind) => {
+                    const waiting = waitingFor({ waiting_for, waiting_for_kind });
+                    setIndexStatus(waiting ? `The index for "${fieldName}" is waiting ${waiting}` : `${action} index for "${fieldName}"...`);
+                });
             }
             setIndexStatus(`Done — "${fieldName}" ${currentlyPromoted ? 'demoted' : 'promoted'}`);
             queryClient.invalidateQueries({ queryKey: ['dataset-schema', dataset.id] });

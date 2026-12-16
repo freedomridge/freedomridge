@@ -35,7 +35,7 @@ from typing import Any, Optional
 import httpx
 import pytest
 
-from backend import statistics
+from backend import field_kinds, statistics
 from backend.job_heartbeat import heartbeat_connector
 from backend.job_runner import ServerWorker
 from backend.tests import test_regions_spec, test_upgrade_paths
@@ -152,14 +152,20 @@ async def listed(r: Regions, dataset_id: int, name: str) -> Optional[list[str]]:
     )
 
 
-async def refresh(r: Regions, dataset_id: int) -> None:
-    """A full statistics refresh of the dataset run to its end, as a runner slot runs it; it must succeed."""
+async def refresh(r: Regions, dataset_id: int, *, field_kinds_too: bool = False) -> None:
+    """A full statistics refresh of the dataset run to its end, as a runner slot runs it; it must succeed. With
+    `field_kinds_too` the slot runs the dataset's field kinds checks too, with the real handler a runner has."""
     job = await statistics.request_refresh(r.database.pool, dataset_id, force=True)
+    handlers: dict[str, Any] = {statistics.KIND: statistics.handler(r.database.pool)}
+    policies = {statistics.KIND: statistics.POLICY}
+    if field_kinds_too:
+        handlers[field_kinds.KIND] = field_kinds.handler(r.database.pool)
+        policies[field_kinds.KIND] = field_kinds.POLICY
     worker = ServerWorker(
         r.database.pool,
-        {statistics.KIND: statistics.handler(r.database.pool)},
+        handlers,
         heartbeat_connect=heartbeat_connector(r.url),
-        policies={statistics.KIND: statistics.POLICY},
+        policies=policies,
     )
     deadline = time.monotonic() + 30
     while True:

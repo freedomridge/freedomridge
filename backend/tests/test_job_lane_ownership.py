@@ -11,6 +11,7 @@ from backend import job_queue
 from backend.job_heartbeat import heartbeat_connector
 from backend.job_runner import JobRunner, StepResult
 from backend.tests import test_field_registry_postgres as registry_helpers
+from backend.tests.lane_order_spec_helpers import runnable
 from backend.tests.test_job_queue_postgres import claimed
 
 registry_database = registry_helpers.registry_database
@@ -224,7 +225,10 @@ def test_large_history_and_blocked_backlog_do_not_hide_ready_work(registry_datab
     registry_database(scenario)
 
 
-def test_three_real_slots_never_interleave_same_lane_operations(registry_database):
+def test_three_real_slots_never_interleave_same_lane_operations(registry_database, monkeypatch):
+    # Its made-up kind listed as runnable: unlisted, its jobs would hold no place in their lane (contract g22, rule 2).
+    runnable(monkeypatch, 'chunked')
+
     async def scenario(database):
         await database.execute(
             """CREATE TABLE operation_trace (

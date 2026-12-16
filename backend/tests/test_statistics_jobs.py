@@ -2,11 +2,12 @@
 
 import asyncio
 import os
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from backend import job_queue, statistics, statistics_measure
+from backend import field_kinds, job_queue, statistics, statistics_measure
 from backend.routers import datasets
 from backend.tests import test_field_registry_postgres
 from backend.tests.statistics_helpers import run_refresh
@@ -52,12 +53,13 @@ def test_datetime_measurement_ignores_invalid_values_and_orders_real_instants(re
     registry_database(scenario)
 
 
-async def finish_job(database, job):
-    worker = await make_worker(
-        database,
-        {statistics.KIND: statistics.handler(database.pool)},
-        policies={statistics.KIND: statistics.POLICY},
-    )
+async def finish_job(database, job, *, field_kinds_too=False):
+    handlers: dict[str, Any] = {statistics.KIND: statistics.handler(database.pool)}
+    policies = {statistics.KIND: statistics.POLICY}
+    if field_kinds_too:  # the field kinds check too, with the real handler a runner has
+        handlers[field_kinds.KIND] = field_kinds.handler(database.pool)
+        policies[field_kinds.KIND] = field_kinds.POLICY
+    worker = await make_worker(database, handlers, policies=policies)
     for attempt in range(40):
         await asyncio.wait_for(worker.run_once(), 20)
         current = await database.fetchrow('SELECT * FROM jobs WHERE id=$1', job['id'])
@@ -68,8 +70,9 @@ async def finish_job(database, job):
     pytest.fail('Finite statistics job did not finish')
 
 
-async def refresh(database, dataset_id=1, *, force=False):
-    return await finish_job(database, await statistics.request_refresh(database.pool, dataset_id, force=force))
+async def refresh(database, dataset_id=1, *, force=False, field_kinds_too=False):
+    job = await statistics.request_refresh(database.pool, dataset_id, force=force)
+    return await finish_job(database, job, field_kinds_too=field_kinds_too)
 
 
 def test_statistics_cover_values_counts_edits_and_deletion_without_mutating_definitions(registry_database):
@@ -304,11 +307,13 @@ def test_writes_between_measurement_and_publication_are_not_certified_or_resurre
     operation,
 ):
     async def scenario(database):
+        # A clear or rename queues a field kinds check the next refresh waits behind (g22 rule 2): the slot runs it too.
+        field_kinds_too = operation in ('clear', 'rename')
         # A text that converts for the type change (rule 1.12 of "a write keeps a field's type" refuses one that
         # doesn't), which then rewrites the value as well as the record.
         color = '7' if operation == 'type' else 'red'
         sample_id = (await ingest([{'color': color, 'untouched': 'stable'}]))['ids'][0]
-        await refresh(database)
+        await refresh(database, field_kinds_too=field_kinds_too)
         original = statistics_measure.measure_part
         mutated = False
 
@@ -328,7 +333,7 @@ def test_writes_between_measurement_and_publication_are_not_certified_or_resurre
             return result
 
         monkeypatch.setattr(statistics_measure, 'measure_part', change_after_measurement)
-        await refresh(database, force=True)
+        await refresh(database, force=True, field_kinds_too=field_kinds_too)
         cached = await database.fetchrow("SELECT * FROM dataset_field_stats WHERE field_name='color'")
         if operation == 'edit':
             assert cached is not None and cached['values_complete'] is False
@@ -347,7 +352,7 @@ def test_writes_between_measurement_and_publication_are_not_certified_or_resurre
         last_full = await database.fetchval('SELECT stats_full_refreshed_at FROM datasets WHERE id=1')
         assert last_full is None
         monkeypatch.setattr(statistics_measure, 'measure_part', original)
-        await refresh(database)
+        await refresh(database, field_kinds_too=field_kinds_too)
         assert await database.fetchval('SELECT count(*) FROM dataset_stats_pending WHERE dataset_id=1') == 0
         if operation == 'edit':
             assert await database.fetchval(
