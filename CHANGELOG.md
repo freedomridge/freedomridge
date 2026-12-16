@@ -4,7 +4,7 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
-## 3.2.0 (2026-12-15)
+## 3.2.0 (2026-12-16)
 
 A compute worker can compute image metrics, so a long run's computing moves off a small server. Creating a dataset
 says what it waits for, and a vector index build no longer blocks it. Where compute work is left to compute workers,
@@ -96,6 +96,9 @@ credentials no longer pauses at its first S3 read. One migration, `0048`, applie
   and lets you create when it ends. A creation that still meets one is refused with that sentence instead of "the
   server is busy" (`create_dataset` in the SDK raises with it). A vector index build no longer blocks creation at
   all.
+- **The database image builds again.** The PostgreSQL apt repository keeps only the newest few PostGIS builds, and
+  dropped the one the image pins, so a fresh build failed. The image now also reads the repository's archive, which
+  keeps every build: the same PostgreSQL 18.6 and PostGIS as before.
 
 ## 3.1.0 (2026-12-06)
 
