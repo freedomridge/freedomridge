@@ -254,6 +254,10 @@ jobs:
           # This job's database is thrown away: the region specs may load their boundary fixture into it
           # (frontend/e2e/regions-fixture.ts). Without it they skip, touching no database.
           FRIDGE_E2E_LOAD_REGIONS: '1'
+          # playwright.config.ts builds the app and serves it with `next start`, as users run it. This tells the specs,
+          # which then drop what they allow for `next dev` (requests counted exactly). The specs that time the page skip
+          # because this job does not set FRIDGE_E2E_QUIET_MACHINE (a shared runner is not a quiet machine).
+          FRIDGE_E2E_PRODUCTION_BUILD: '1'
         run: npx playwright test
       - name: Backend and database logs
         if: failure()

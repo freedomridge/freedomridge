@@ -6,8 +6,13 @@ import { defineConfig } from '@playwright/test';
 const FITS = /\.fits\.spec\.ts$/;
 
 // GUI smoke tests. Requires the Freedom Ridge backend on :8000 (E2E_API_URL to
-// override). The frontend dev server is reused if already running on :3000,
-// otherwise started automatically.
+// override). A frontend server already running on :3000 (E2E_BASE_URL to override) is
+// reused, whichever kind it is; otherwise the production build is made and served (webServer).
+const BASE_URL = process.env.E2E_BASE_URL || 'http://localhost:3000';
+// The backend the tests call. The server started below proxies the pages' API requests to it: Next's rewrites read
+// FRIDGE_BACKEND_URL (next.config.ts), and the build keeps what they read.
+const BACKEND_URL = new URL(process.env.E2E_API_URL || 'http://localhost:8000/api').origin;
+
 export default defineConfig({
     testDir: './e2e',
     timeout: 60_000,
@@ -31,10 +36,17 @@ export default defineConfig({
     },
     globalSetup: './e2e/global-setup',
     globalTeardown: './e2e/global-teardown',
+    // The production build served by `next start`, as users run the app: under `next dev` React's Strict Mode mounts
+    // twice and the page does work no user's page does. Idle connections are kept for 10 minutes (Node closes them after
+    // 6 s): a Playwright request context lives for one test and reuses a kept-alive connection with no time limit of its
+    // own, and a request sent just as the server closed it failed with ECONNRESET. 10 minutes is longer than the longest
+    // time limit a test sets (420 s today). The time limit covers the build too: 17 s on a 32-core machine, a minute or
+    // two on a 4-core CI runner; 10 minutes leaves room for a slow one and still fails a build that hangs.
     webServer: {
-        command: `npm run dev -- --port ${new URL(process.env.E2E_BASE_URL || 'http://localhost:3000').port || '3000'}`,
-        url: process.env.E2E_BASE_URL || 'http://localhost:3000',
+        command: `npm run build && npx next start --port ${new URL(BASE_URL).port || '3000'} --keepAliveTimeout 600000`,
+        url: BASE_URL,
+        env: { FRIDGE_BACKEND_URL: BACKEND_URL },
         reuseExistingServer: true,
-        timeout: 120_000,
+        timeout: 600_000,
     },
 });
