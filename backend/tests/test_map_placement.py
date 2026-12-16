@@ -517,7 +517,9 @@ def test_the_sdk_holds_placement_from_before_its_vectors_until_its_layout_is_ran
     sdk.client.get_vectors = Mock(side_effect=slow_vectors)
     sdk.client.recompute_viz_rank = Mock(side_effect=record('rank'))
     assert sdk.compute_visualization(FIELD, 8)['reduced'] == 8
-    assert calls[0] == 'hold' and calls[1] == 'vectors' and calls[-2:] == ['rank', 'release']
+    # The hold first, nothing after the release, and the work in order once each: renewals may land anywhere.
+    assert calls[0] == 'hold' and calls[-1] == 'release'
+    assert [call for call in calls if call != 'hold'] == ['vectors', 'rank', 'release']
     assert calls.count('hold') > 1  # renewed while it worked
     renewals = calls.count('hold')
     time.sleep(0.1)
