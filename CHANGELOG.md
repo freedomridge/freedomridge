@@ -4,6 +4,14 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## Unreleased
+
+### Fixed
+
+- **A reload just after a filter change opens on that filter**, as a reload at any other moment does. Within about
+  half a second of the change, while the address was being rewritten for it, a reload could open the dataset without
+  the filter, and drop it from the filters saved for the dataset too.
+
 ## 3.1.0 (2026-12-06)
 
 Writes are held to each field's type: a value that doesn't fit its field is refused (422) instead of stored, and the
