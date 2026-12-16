@@ -11,6 +11,9 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 - **A reload just after a filter change opens on that filter**, as a reload at any other moment does. Within about
   half a second of the change, while the address was being rewritten for it, a reload could open the dataset without
   the filter, and drop it from the filters saved for the dataset too.
+- **A server without AWS credentials no longer stops for about two seconds** at the first picture it reads from S3
+  after a start, at the on-demand workers' Check and at the storage page's Test. Looking for credentials that aren't
+  there takes that long, and it held up every other request meanwhile; now only the request that needs them waits.
 
 ## 3.1.0 (2026-12-06)
 

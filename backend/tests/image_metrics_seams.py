@@ -205,9 +205,12 @@ def object_store(
 
         return route_s3_bucket
 
+    async def get_s3_client():
+        return client
+
     def served(original):
         async def backend_for_route(wanted, source=None):
-            return SimpleNamespace(s3_client=client) if wanted == route else await original(wanted, source)
+            return SimpleNamespace(get_s3_client=get_s3_client) if wanted == route else await original(wanted, source)
 
         return backend_for_route
 

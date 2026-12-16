@@ -5,6 +5,7 @@ Manages S3 bucket configurations stored in the database.
 Requires the storage_configs table (see schema migration below).
 """
 
+import asyncio
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -12,16 +13,13 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
 try:
-    import boto3
     from botocore.exceptions import ClientError, NoCredentialsError
-
-    HAS_BOTO3 = True
-except ImportError:
-    HAS_BOTO3 = False
-    boto3 = None  # type: ignore[assignment]  # sentinel when boto3 absent; endpoints check HAS_BOTO3 first
+except ImportError:  # without boto3: the endpoints check HAS_BOTO3 first
+    pass
 
 from ..crypto import decrypt_secret, encrypt_secret
 from ..database import db
+from ..storage import HAS_BOTO3, make_aws_client
 from .auth import get_current_user
 
 router = APIRouter(prefix="/api/storage", tags=["storage"])
@@ -394,42 +392,47 @@ async def test_storage_connection(config_id: int, user: dict = Depends(require_a
     endpoint_url = row["endpoint_url"]
     is_public = row["is_public_bucket"]
 
-    try:
-        client_kwargs = {"service_name": "s3", "region_name": region}
-        if endpoint_url:
-            client_kwargs["endpoint_url"] = endpoint_url
-        if not is_public and access_key_id and encrypted_secret:
-            client_kwargs["aws_access_key_id"] = access_key_id
-            client_kwargs["aws_secret_access_key"] = decrypt_secret(encrypted_secret)
-
-        s3_client = boto3.client(**client_kwargs)
-
+    # Blocking, so it runs in a worker thread: making the client looks for credentials (seconds where none are found),
+    # and both calls wait on S3.
+    def connect() -> TestConnectionResponse:
         try:
-            loc = s3_client.get_bucket_location(Bucket=bucket_name)
-            bucket_location = loc.get("LocationConstraint") or "us-east-1"
+            client_kwargs = {"service_name": "s3", "region_name": region}
+            if endpoint_url:
+                client_kwargs["endpoint_url"] = endpoint_url
+            if not is_public and access_key_id and encrypted_secret:
+                client_kwargs["aws_access_key_id"] = access_key_id
+                client_kwargs["aws_secret_access_key"] = decrypt_secret(encrypted_secret)
+
+            s3_client = make_aws_client(**client_kwargs)
+
+            try:
+                loc = s3_client.get_bucket_location(Bucket=bucket_name)
+                bucket_location = loc.get("LocationConstraint") or "us-east-1"
+            except ClientError as e:
+                if e.response["Error"]["Code"] == "AccessDenied":
+                    bucket_location = "unknown (no GetBucketLocation permission)"
+                else:
+                    raise
+
+            list_resp = s3_client.list_objects_v2(Bucket=bucket_name, MaxKeys=5)
+            sample_objects = [obj["Key"] for obj in list_resp.get("Contents", [])]
+
+            return TestConnectionResponse(
+                success=True,
+                message=f"Successfully connected to bucket '{bucket_name}'",
+                bucket_location=bucket_location,
+                sample_objects=sample_objects or None,
+            )
+        except NoCredentialsError:
+            return TestConnectionResponse(success=False, message="No credentials provided and bucket is not public")
         except ClientError as e:
-            if e.response["Error"]["Code"] == "AccessDenied":
-                bucket_location = "unknown (no GetBucketLocation permission)"
-            else:
-                raise
+            code = e.response["Error"]["Code"]
+            msg = e.response["Error"]["Message"]
+            return TestConnectionResponse(success=False, message=f"AWS Error ({code}): {msg}")
+        except Exception as e:
+            return TestConnectionResponse(success=False, message=f"Connection failed: {str(e)}")
 
-        list_resp = s3_client.list_objects_v2(Bucket=bucket_name, MaxKeys=5)
-        sample_objects = [obj["Key"] for obj in list_resp.get("Contents", [])]
-
-        return TestConnectionResponse(
-            success=True,
-            message=f"Successfully connected to bucket '{bucket_name}'",
-            bucket_location=bucket_location,
-            sample_objects=sample_objects or None,
-        )
-    except NoCredentialsError:
-        return TestConnectionResponse(success=False, message="No credentials provided and bucket is not public")
-    except ClientError as e:
-        code = e.response["Error"]["Code"]
-        msg = e.response["Error"]["Message"]
-        return TestConnectionResponse(success=False, message=f"AWS Error ({code}): {msg}")
-    except Exception as e:
-        return TestConnectionResponse(success=False, message=f"Connection failed: {str(e)}")
+    return await asyncio.to_thread(connect)
 
 
 @router.get("/configs/{config_id}", response_model=StorageConfigResponse)
