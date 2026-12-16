@@ -229,22 +229,37 @@ test.describe('a dataset with a default view', () => {
     });
 
     test('opened bare, the address is the default view at once; a reload of "no filters" doesn\'t bring it back', async ({ page }) => {
-        // Every address written, Next's own included (its history patch calls through to replaceState).
+        // Every address written, Next's own included (its history patch calls through to replaceState), and when it was
+        // written (milliseconds since the page's start); and the history's length at the page's start.
         await page.addInitScript(() => {
             const written: string[] = [];
-            (window as unknown as { __written: string[] }).__written = written;
+            const writtenAt: number[] = [];
+            const kept = window as unknown as { __written: string[]; __writtenAt: number[]; __startLength: number };
+            kept.__written = written;
+            kept.__writtenAt = writtenAt;
+            kept.__startLength = window.history.length;
             const replace = window.history.replaceState.bind(window.history);
             window.history.replaceState = (data: unknown, unused: string, url?: string | URL | null) => {
-                if (url) written.push(String(url));
+                if (url) {
+                    written.push(String(url));
+                    writtenAt.push(Math.round(performance.now()));
+                }
                 replace(data, unused, url);
             };
         });
         await gotoDataset(page, dsId);
         await expectTotal(page, 6);
         await expectAddress(page, dsId, { view: laterHalf });
-        // Not first the saved filters' address (no filters, ?q=) and then the default view's.
-        const written = await page.evaluate(() => (window as unknown as { __written: string[] }).__written);
-        expect(written.filter((url) => url.includes('q='))).toEqual([]);
+        // Not first the saved filters' address (no filters, ?q=) and then the default view's. A failure says when each
+        // address was written and the history's length once the page has settled: whether a second entry was pushed.
+        const { written, writtenAt, startLength, settledLength } = await page.evaluate(() => {
+            const kept = window as unknown as { __written: string[]; __writtenAt: number[]; __startLength: number };
+            return { written: kept.__written, writtenAt: kept.__writtenAt, startLength: kept.__startLength, settledLength: window.history.length };
+        });
+        const writes = written.map((url, i) => `${writtenAt[i]} ms ${url}`).join(', ');
+        expect(written.filter((url) => url.includes('q=')),
+            `addresses written (ms since the page's start): ${writes}; history length ${startLength} at the page's start, ${settledLength} once settled`)
+            .toEqual([]);
 
         // A link that says "no filters" opens without the default view, and so does a reload of its entry.
         await page.goto(`/datasets/${dsId}?q=`);

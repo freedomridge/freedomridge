@@ -46,6 +46,11 @@ test('calibrated cuboids draw in thumbnails and the modal; toggles, object selec
         await apiFetch(cookie, `/datasets/${dataset.id}/samples`, {
             method: 'POST', body: JSON.stringify({ samples: [{ filepath: 'synthetic/empty.png' }] }),
         });
+        // The page reads that a list is cuboids from the statistics' record of the fields: until the statistics job a
+        // write starts has counted it, the schema may call it a plain list and the sidebar then shows no row for it.
+        // That job can still be waiting its turn when the page opens (the page asks for its fields once), so wait for
+        // it here.
+        await apiFetch(cookie, `/datasets/${dataset.id}/refresh-stats`, { method: 'POST' });
         const matched = await apiFetch(cookie, `/datasets/${dataset.id}/samples/query`, {
             method: 'POST', body: JSON.stringify({ filters: {
                 field: '_cg', operator: 'has_matching_object',

@@ -2,8 +2,8 @@
 ways back of rule 2.2 that need a database from before this release (a bulk job asked for before it; a mirror of a
 repaired primary). Written from the contract, not from the code.
 
-How a database comes to this release here, as an install's does: it is made from the schema.sql of the newest release
-in this checkout (the release before this one; test_upgrade_paths reads the releases the same way), its datasets,
+How a database comes to this release here, as an install's does: it is made from the schema.sql of the release before
+the repair (the newest without its migration; test_upgrade_paths reads the releases the same way), its datasets,
 field records and samples are put in by SQL as that release's writes and older ones left them, and it is brought up
 by scripts/apply_migrations.sh, the runner an upgrade runs. The repair is migration 0046, found by its number. The
 outcome is asked of what the surface shows afterwards: the schema's types, the samples' values (read back through the
@@ -73,11 +73,28 @@ Check = Callable[[Regions, 'Upgrade'], Awaitable[None]]
 
 
 def release_before_schema() -> str:
-    """The schema.sql of the newest release in this checkout: the release before this one."""
+    """The schema.sql of the release before the one that brought the repair: the newest release in this checkout that
+    does not hold the repair's migration file. It is looked for before the first release that holds the file, so a
+    later release that folds the migration into a new baseline (and so no longer holds the file) is never taken."""
     releases = test_upgrade_paths.release_tags()
     assert releases, 'No release tags in this checkout: run `git fetch --tags`'
+    name = migration_0046().name
+    before: Optional[str] = None
+    for tag in releases:
+        held = subprocess.run(
+            ['git', '-C', str(ROOT), 'cat-file', '-e', f'{tag}:backend/db/migrations/{name}'],
+            capture_output=True,
+        )
+        if held.returncode == 0:
+            break
+        before = tag
+    if before is None:
+        pytest.fail(
+            f'the oldest release in this checkout ({releases[0]}) already holds {name}: the release before the one '
+            'that brought the repair is not here (run `git fetch --tags`)',
+        )
     return subprocess.run(
-        ['git', '-C', str(ROOT), 'show', f'{releases[-1]}:backend/db/schema.sql'],
+        ['git', '-C', str(ROOT), 'show', f'{before}:backend/db/schema.sql'],
         capture_output=True,
         text=True,
         check=True,
