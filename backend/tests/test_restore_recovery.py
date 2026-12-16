@@ -16,10 +16,58 @@ registry_database = helpers.registry_database
 pytestmark = helpers.pytestmark
 
 
-async def burn_until(database, target):
-    while (xid := await database.fetchval('SELECT txid_current()')) < target - 1:
-        pass
-    assert xid == target - 1
+async def begin_at(connection, target):
+    """Open a transaction on `connection` whose id is `target`, rolling back the ones it opens below it. Ids are
+    cluster-wide, so another transaction (an autovacuum, a connection closing late) can take `target` first: then
+    None, with no transaction open."""
+    while True:
+        transaction = connection.transaction()
+        await transaction.start()
+        xid = await connection.fetchval('SELECT txid_current()')
+        if xid == target:
+            return transaction
+        await transaction.rollback()
+        if xid > target:
+            return None
+
+
+async def until_done_or_waiting_on(observer, task, waiter, writer_xid):
+    """Waits until `task` is done or the `waiter` connection's backend waits on transaction `writer_xid`, read on
+    `observer`. The time limit only ends a hung test, and then says what was awaited and what it saw instead."""
+    waiting = """SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=$1 AND NOT granted AND locktype='transactionid'
+                 AND transactionid::text=($2::bigint % 4294967296)::text)"""
+    limit = asyncio.timeout(30)
+    try:
+        async with limit:
+            while not task.done() and not await observer.fetchval(waiting, waiter.get_server_pid(), writer_xid):
+                await asyncio.sleep(0.001)
+    except TimeoutError:
+        if not limit.expired():
+            raise
+        locks = await observer.fetch(
+            'SELECT locktype,transactionid::text,mode,granted FROM pg_locks WHERE pid=$1',
+            waiter.get_server_pid(),
+        )
+        raise AssertionError(
+            f'the publication done or the publisher waiting on the writer (xid {writer_xid % 2**32}): not within 30 s; '
+            f'publication {task!r}, publisher locks {[dict(row) for row in locks]}',
+        ) from None
+
+
+def run_at_restored_id(registry_database, scenario):
+    """Run `scenario`. While it returns its restored id (begin_at found it taken), run it again with a new one: three
+    tries in all, each on a new database."""
+    taken: list[int] = []
+
+    async def attempt(database):
+        if (restored := await scenario(database)) is not None:
+            taken.append(restored)
+
+    for tries in range(1, 4):
+        registry_database(attempt)
+        if len(taken) < tries:
+            return
+    raise AssertionError(f'Another transaction took the restored transaction id on each of 3 tries: {taken}')
 
 
 def test_live_writer_at_restored_id_remains_pending_after_publication(registry_database):
@@ -35,12 +83,14 @@ def test_live_writer_at_restored_id_remains_pending_after_publication(registry_d
         await database.execute('INSERT INTO dataset_stats_blocks(dataset_id,block_id) VALUES(1,0)')
         await simulate_restore(database)
         first_snapshot = await database.fetchval('SELECT txid_current_snapshot()::text')
-        await burn_until(database, restored)
-        async with database.pool.acquire() as writer, database.pool.acquire() as publisher:
-            transaction = writer.transaction()
-            await transaction.start()
+        async with (
+            database.pool.acquire() as writer,
+            database.pool.acquire() as publisher,
+            database.pool.acquire() as observer,
+        ):
+            if (transaction := await begin_at(writer, restored)) is None:
+                return restored
             try:
-                assert await writer.fetchval('SELECT txid_current()') == restored
                 await writer.execute(
                     """INSERT INTO samples(dataset_id,filepath,media_type,metadata)
                        VALUES(1,'live','image','{"b":7}')""",
@@ -59,7 +109,9 @@ def test_live_writer_at_restored_id_remains_pending_after_publication(registry_d
                         )
 
                 publication = asyncio.create_task(publish())
-                await asyncio.sleep(0.1)
+                # Correct code publishes without waiting on the writer. Code that would acknowledge the live writer's
+                # work waits on its row lock, and must be waiting before the commit for this test to see it.
+                await until_done_or_waiting_on(observer, publication, publisher, restored)
                 await transaction.commit()
                 await asyncio.wait_for(publication, 5)
             finally:
@@ -69,7 +121,7 @@ def test_live_writer_at_restored_id_remains_pending_after_publication(registry_d
         assert len(pending) == 1 and pending[0]['transaction_id'] == restored
         assert 'b' in pending[0]['field_names']
 
-    registry_database(scenario)
+    run_at_restored_id(registry_database, scenario)
 
 
 def test_restored_delta_not_counted_twice_when_counter_passes_it(registry_database, monkeypatch):
@@ -181,11 +233,18 @@ def test_restored_definition_id_cannot_be_mistaken_for_current_writer(registry_d
             concept_id,
         )
         await simulate_restore(database)
-        await burn_until(database, restored)
-        await score(database, concept_id, full=True)
+        async with database.pool.acquire() as scorer:
+            if (transaction := await begin_at(scorer, restored)) is None:
+                return restored
+            try:
+                await score(scorer, concept_id, full=True)
+                await transaction.commit()
+            finally:
+                if scorer.is_in_transaction():
+                    await transaction.rollback()
         assert await database.fetchval('SELECT score_initialized FROM embedding_concepts WHERE id=$1', concept_id)
 
-    registry_database(scenario)
+    run_at_restored_id(registry_database, scenario)
 
 
 @pytest.mark.parametrize('counter_advance', [0, 100])
