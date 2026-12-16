@@ -205,8 +205,8 @@ function watchPanels(page: Page, id: number): Asked[] {
     return asked;
 }
 
-/** Whether the app is served by its production build (`next start`), as the local CI's browser job serves it. Under
- * `next dev` (the public CI's) React's Strict Mode mounts twice, and a request sent as a panel mounts may be sent twice. */
+/** Whether the app is served by its production build (`next start`), as both CIs serve it. Under `next dev` React's
+ * Strict Mode mounts twice, and a request sent as a panel mounts may be sent twice. */
 const PRODUCTION_BUILD = process.env.FRIDGE_E2E_PRODUCTION_BUILD === '1';
 
 /** Under `next dev` only: a request the page gave up itself before any answer came (Strict Mode's first mount), which

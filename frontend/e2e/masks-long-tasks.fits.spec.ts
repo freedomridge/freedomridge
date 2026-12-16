@@ -16,6 +16,11 @@ import {
 
 test.use({ storageState: AUTH_STATE, viewport: { width: 1600, height: 1100 } });
 
+// Only where FRIDGE_E2E_QUIET_MACHINE=1 says nothing else runs on the machine meanwhile (scripts/ci_local.sh sets it):
+// on a shared CI runner the bar would measure the runner's neighbours.
+const QUIET_MACHINE = process.env.FRIDGE_E2E_QUIET_MACHINE === '1';
+test.skip(!QUIET_MACHINE, 'times the page: runs only on a quiet machine (FRIDGE_E2E_QUIET_MACHINE=1)');
+
 test.afterEach(async ({ page }) => {
     await letGoOfGrid();
     await letGoOfHeld();

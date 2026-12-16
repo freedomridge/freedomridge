@@ -182,13 +182,26 @@ cd ..
 ### 7. Browser tests (CI `e2e`)
 
 Run these for any UI change. The backend runs in demo mode on a fresh database, and Playwright
-starts its own frontend dev server on port 3091. Make sure nothing else listens on 3091 or 8091:
-Playwright reuses a server it finds on its port. Stop any `npm run dev` running from this
-checkout first, because two dev servers cannot share the `.next` directory. The API URL must use
-`localhost`, not `127.0.0.1`, because the test setup stores the session cookie for that host name.
-The map test skips itself unless `NEXT_PUBLIC_MAPBOX_TOKEN` is set. The tests share one backend
+builds the app and starts its production server (`next start`) on port 3091, as users run it; the
+build takes about a minute. Make sure nothing else listens on 3091 or 8091: Playwright reuses a
+server it finds on its port. The API URL must use `localhost`, not `127.0.0.1`, because the test
+setup stores the session cookie for that host name. The map test skips itself unless
+`NEXT_PUBLIC_MAPBOX_TOKEN` is set. The tests share one backend
 and database, and some interfere with each other when they run in parallel, so run them with one
 worker. That takes about ten minutes.
+
+The browser tests are required to pass against the production build, both with a Mapbox token and
+without one (`NEXT_PUBLIC_MAPBOX_TOKEN` set and unset). `FRIDGE_E2E_PRODUCTION_BUILD=1` tells
+them the server is the production build, as both CIs do. Some tests carry allowances for the
+development server (`next dev`, where React's Strict Mode mounts components twice): they stay as
+they are, nothing checks them any more, and a new test need not add them. A server already up is
+reused, so with the development server running on the port the tests run against it without
+saying so; the gate is the production build, so run against the development server only on
+purpose, and expect its allowances. Set `FRIDGE_E2E_PRODUCTION_BUILD=1` only when the server is
+the production build (Playwright's own start, or your own `next start`); against `next dev`, leave
+it unset. The tests that time the page's main thread run only with
+`FRIDGE_E2E_QUIET_MACHINE=1`, on a machine that runs nothing else meanwhile, which
+`scripts/ci_local.sh` sets and GitHub Actions does not.
 
 ```bash
 fresh_db
@@ -200,7 +213,7 @@ timeout 60 bash -c 'until curl -sf http://127.0.0.1:8091/api/datasets >/dev/null
 cd frontend
 npx playwright install chromium    # add --with-deps on a new machine; it installs system packages
 E2E_BASE_URL=http://localhost:3091 E2E_API_URL=http://localhost:8091/api \
-  FRIDGE_BACKEND_URL=http://127.0.0.1:8091 npx playwright test --workers=1
+  FRIDGE_E2E_PRODUCTION_BUILD=1 npx playwright test --workers=1
 cd ..
 kill "$BACKEND"
 ```

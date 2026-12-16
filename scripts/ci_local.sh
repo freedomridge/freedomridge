@@ -42,14 +42,16 @@
 #   already in use, so nothing reaches a database or server holding real data.
 # - The jobs run one after another, except that frontend, the build and quality run beside the backend suite's
 #   shards (they need no database). The Python jobs share uv environments synced from uv.lock.
-# - e2e serves a production build with `next start` instead of Playwright starting `next dev`, keeping idle
-#   connections for 10 minutes (Node closes them after 6 s). A Playwright request context lives for one test and
-#   reuses a kept-alive connection with no time limit of its own; a request sent just as the server closed it
-#   failed with ECONNRESET. 10 minutes is longer than the longest time limit a test sets (420 s today).
+# - e2e serves the same production build as ci.yml's job, but starts `next start` itself (output in next.log) on
+#   the build made beside the other jobs; Playwright reuses it instead of starting the one playwright.config.ts names.
+# - e2e sets FRIDGE_E2E_QUIET_MACHINE=1, so the specs that time the page's main thread run; ci.yml's job, on a shared
+#   runner, skips them.
+# - With MAPBOX_ENV_FILE, e2e runs with a Mapbox token. ci.yml's public runs have none: theirs is the suite's run on
+#   a server without one.
 #
 # The steps follow ci.yml. When ci.yml changes, update them to match and set CI_YML_SHA256 to its
 # `sha256sum`; a run stops while the two disagree.
-CI_YML_SHA256=b1f61e5f0703a459a71eb70d900ecaf970cd3b740584ddcceac29ff41b30c988
+CI_YML_SHA256=fe03233946bd51f15296f6a913c81591b1d4e0cb1a8456c85a5b8850c414b03d
 set -u
 
 JOBS=${2:-lint,example-tests,backend-tests,db-recovery,frontend,quality,e2e}
@@ -431,6 +433,7 @@ if want e2e; then
   result "e2e backend start" $?
   cd "$W/frontend" || exit 1
   npx playwright install chromium > "$L/playwright-install.log" 2>&1
+  # The server playwright.config.ts starts, with its keep-alive (its comment says why), on this run's build.
   port_free "$FEPORT" && {
     FRIDGE_BACKEND_URL=http://127.0.0.1:$APIPORT setsid npx next start -p "$FEPORT" --keepAliveTimeout 600000 \
       > "$L/next.log" 2>&1 &
@@ -439,12 +442,14 @@ if want e2e; then
       still_running "$FRONTEND" "$FEPORT"
   }
   result "e2e frontend start" $?
-  # Playwright finds the server on E2E_BASE_URL and reuses it instead of starting `next dev`. This run's database is
-  # thrown away, so the region specs may load their boundary fixture into it (ci.yml sets the same).
-  # FRIDGE_E2E_PRODUCTION_BUILD says the server is a production build (`next start`, not `next dev`): the specs that
-  # time the page or count its requests exactly run only then.
+  # Playwright finds the server on E2E_BASE_URL and reuses it instead of building and starting its own. This run's
+  # database is thrown away, so the region specs may load their boundary fixture into it (ci.yml sets the same).
+  # FRIDGE_E2E_PRODUCTION_BUILD says the server is a production build (`next start`, not `next dev`; ci.yml sets the
+  # same): the specs then drop what they allow for `next dev` (requests counted exactly). FRIDGE_E2E_QUIET_MACHINE says
+  # the machine runs nothing else meanwhile (the fits project runs one test at a time): the specs that time the page
+  # run only then.
   export E2E_BASE_URL=http://localhost:$FEPORT E2E_API_URL=http://localhost:$APIPORT/api FRIDGE_E2E_LOAD_REGIONS=1 \
-    FRIDGE_E2E_PRODUCTION_BUILD=1
+    FRIDGE_E2E_PRODUCTION_BUILD=1 FRIDGE_E2E_QUIET_MACHINE=1
   # Two commands, the ordinary specs then the fits (playwright.config.ts), so the fits run even when an ordinary spec
   # failed: in one command Playwright skips a project whose dependency failed. With E2E_SPECS, only the specs named
   # (a fits spec named as a plain file would first run the whole default project, its dependency).
@@ -471,7 +476,7 @@ if want e2e; then
   if [ -n "$run_fits" ]; then
     npx playwright test --project=fits --no-deps --output=test-results/fits $fits >> "$L/e2e.log" 2>&1 || status=1
   fi
-  unset E2E_BASE_URL E2E_API_URL FRIDGE_E2E_LOAD_REGIONS FRIDGE_E2E_PRODUCTION_BUILD
+  unset E2E_BASE_URL E2E_API_URL FRIDGE_E2E_LOAD_REGIONS FRIDGE_E2E_PRODUCTION_BUILD FRIDGE_E2E_QUIET_MACHINE
   # A failed test's trace (its network requests too) and page snapshot, kept with the logs, so they outlive
   # the clone; ci.yml uploads the same folder.
   if [ "$status" != 0 ] && [ -d test-results ]; then cp -r test-results "$L/e2e-test-results"; fi
