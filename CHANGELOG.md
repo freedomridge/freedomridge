@@ -65,6 +65,13 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   [On-demand compute workers](docs/ON_DEMAND_WORKERS.md#how-it-works)). Only time spent waiting for nothing but a
   worker counts; while nothing can start it, that includes the time its dataset's later jobs ran past it. On one
   machine, where the server's runner fits maps itself, nothing changes.
+- **Creating a dataset says what it waits for.** A new dataset's vectors table must be attached beside the others,
+  which needs locks an index build on the samples, a database cleanup (VACUUM, or the automatic one) or a long
+  transaction holds for as long as it runs. While one does, the Create Dataset dialog keeps Create disabled and says
+  which one and for how long ("An index is being built on dataset 'coco-val2017', field 'license' (40%, 2 min)"),
+  and lets you create when it ends. A creation that still meets one is refused with that sentence instead of "the
+  server is busy" (`create_dataset` in the SDK raises with it). A vector index build no longer blocks creation at
+  all.
 
 ## 3.1.0 (2026-12-06)
 

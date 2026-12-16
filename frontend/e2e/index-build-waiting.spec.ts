@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { test as base, expect } from '@playwright/test';
-import { AUTH_STATE, retryOnReset } from './helpers';
+import { AUTH_STATE, retryOnReset, postDataset } from './helpers';
 
 // One index build at a time (backend index_jobs.enqueue_build): a build queued while another runs hasn't started,
 // holds no dataset lane, and says what it waits for instead of "Waiting for an execution slot".
 const test = base.extend<{ datasetId: number }>({
     datasetId: async ({ request }, provide) => {
-        const response = await request.post('/api/datasets', { data: { name: `e2e-index-wait-${randomUUID()}` } });
+        const response = await postDataset(request, { name: `e2e-index-wait-${randomUUID()}` });
         expect(response.ok()).toBeTruthy();
         const dataset = await response.json();
         try {

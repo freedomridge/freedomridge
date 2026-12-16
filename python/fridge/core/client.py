@@ -578,7 +578,9 @@ class Client:
             RuntimeError: is_global with everyone_level "view" or "tag", on a server older than access levels (its
                 answer names no everyone_level): the dataset was created private and stays, empty and private.
             requests.HTTPError: as for any refusal; when the second step is refused, the message also says the
-                dataset exists, private at its level.
+                dataset exists, private at its level. A 503 means something holds the database locks a new
+                dataset needs (an index build, a database cleanup, a long transaction): its message says what, and
+                for how long it has run; try again when it ends.
         """
         _check_everyone_level(everyone_level, "everyone_level")
         # Only the answer to the create tells a server from before access levels (it names no everyone_level): a

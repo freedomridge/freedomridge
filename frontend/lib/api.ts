@@ -1225,6 +1225,29 @@ export async function createDataset(data: { name: string; description?: string }
     return res.json();
 }
 
+/** What holds the locks a new dataset's creation needs (an index build, a database cleanup, a long transaction). */
+export interface DatasetCreationBlocker {
+    kind: 'index_build' | 'cleanup' | 'transaction';
+    description: string;
+    running_seconds: number;
+    progress: number | null;
+    dataset_id?: number;
+    field?: string;
+}
+
+export interface DatasetCreation {
+    ready: boolean;
+    blockers: DatasetCreationBlocker[];
+    message: string | null;
+}
+
+/** Whether a dataset can be created now (the create dialog asks while it is open). */
+export async function getDatasetCreation(): Promise<DatasetCreation> {
+    const res = await fetch(`${API_BASE}/datasets/creation`, { credentials: 'include' });
+    await ensureOk(res, "Couldn't check whether a dataset can be created now");
+    return res.json();
+}
+
 export async function getDatasets(): Promise<Dataset[]> {
     const res = await fetch(`${API_BASE}/datasets`);
     await ensureOk(res, 'Failed to fetch datasets');

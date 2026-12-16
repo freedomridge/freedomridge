@@ -22,8 +22,12 @@ export async function adminLogin(): Promise<string> {
 }
 
 export async function apiFetch(cookie: string, pathname: string, init: RequestInit = {}) {
-    // A 409 with Retry-After is a refusal with no effect that asks for a retry: another spec's index
-    // build on the shared samples table, or a busy job queue. Parallel specs hit it during setup.
+    // A 409 with Retry-After is a refusal with no effect that asks for a retry: another spec's index build on the
+    // shared samples table, or a busy job queue. A 503 with Retry-After is asked again only when creating a dataset
+    // (an index build or a database cleanup holds the locks a new dataset needs, and the answer names it), each time
+    // with its detail in the test output. Any other 503 (no database connection in time, too many guest queries)
+    // fails the spec, as a leak or a capacity fault should. Parallel specs hit these during setup.
+    const creating = (init.method || 'GET').toUpperCase() === 'POST' && pathname === '/datasets';
     const retryUntil = Date.now() + 45_000;
     let res: Response;
     for (;;) {
@@ -35,7 +39,9 @@ export async function apiFetch(cookie: string, pathname: string, init: RequestIn
                 ...(init.headers || {}),
             },
         });
-        if (res.status !== 409 || !res.headers.has('retry-after') || Date.now() > retryUntil) break;
+        const retried = res.status === 409 || (res.status === 503 && creating);
+        if (!retried || !res.headers.has('retry-after') || Date.now() > retryUntil) break;
+        if (res.status === 503) console.log(`POST /datasets -> 503, asking again: ${await res.clone().text()}`);
         await new Promise(resolve => setTimeout(resolve, 1_000));
     }
     if (!res.ok) {
