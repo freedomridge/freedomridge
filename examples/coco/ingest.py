@@ -11,7 +11,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'python'))
 
-from fridge import Detection, Keypoint, Polygon, Polyline, Sample  # noqa: E402
+from fridge import Detection, InstanceMask, InstanceMasks, Keypoint, Polygon, Polyline, Sample  # noqa: E402
 
 from examples._shared.credits import DATASET_CREDITS  # noqa: E402
 from examples._shared.importer import (  # noqa: E402
@@ -161,9 +161,9 @@ def map_sample(root, image, index, categories, licenses, assets, metadata_only=F
         'polygons': [],
         'keypoints': [],
         'skeletons': [],
+        'masks': InstanceMasks(),
     }
     classes, supercategories = set(), set()
-    mask_count = 0
     for annotation in index.rows('instances', image['id']):
         category = categories[annotation['category_id']]
         label = category['name']
@@ -192,23 +192,25 @@ def map_sample(root, image, index, categories, licenses, assets, metadata_only=F
                     Polygon(label, paths=paths, id=f'{stable_id}-polygon', annotation_id=annotation['id']),
                 )
         else:
-            field = f'crowd_mask_{mask_count:03d}' if annotation['iscrowd'] else f'instance_mask_{mask_count:03d}'
-            mask = None if annotations_only else decode_rle(segmentation)
+            # A run-length mask (a crowd's, or an instance's where COCO gives no outline), in the one list of masks;
+            # an earlier run's file is kept when only the annotations are rewritten.
+            relative = f"coco/{image['id']:012d}/mask-{annotation['id']}.png"
+            decode = not annotations_only or not Path(assets.path(relative)).is_file()
+            mask = decode_rle(segmentation) if decode else None
             try:
-                field, descriptor = assets.mask(
-                    f"coco/{image['id']:012d}/{annotation['id']}.png",
-                    mask,
-                    field,
-                    annotation['category_id'],
-                    label,
-                    mask_count,
-                )
+                mask_file = assets.instance_mask(relative, mask, (width, height))
             finally:
                 if mask is not None:
                     mask.close()
-            descriptor.update(id=f'{stable_id}-mask', detection_id=stable_id)
-            metadata[field] = descriptor
-            mask_count += 1
+            metadata['masks'].append(
+                InstanceMask(
+                    mask_file,
+                    label,
+                    id=f'{stable_id}-mask',
+                    detection_id=stable_id,
+                    is_crowd=bool(annotation['iscrowd']),
+                ),
+            )
     for annotation in index.rows('poses', image['id']):
         category = categories[annotation['category_id']]
         names = category['keypoints']
@@ -246,7 +248,7 @@ def map_sample(root, image, index, categories, licenses, assets, metadata_only=F
     # One searchable text, a caption per line (a list of strings can't be searched for a word).
     metadata.update(
         captions='\n'.join(annotation['caption'] for annotation in index.rows('captions', image['id'])),
-        mask_count=mask_count,
+        mask_count=len(metadata['masks']),
     )
     return Sample(
         str(path),

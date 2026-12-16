@@ -1,7 +1,6 @@
 """Bounded-memory, offline helpers shared by the local demo importers."""
 
 import argparse
-import colorsys
 import copy
 import getpass
 import itertools
@@ -324,40 +323,36 @@ class Assets:
             Path(temporary).unlink(missing_ok=True)
         return saved_image if decoded else str(path)
 
-    def mask(self, relative, mask, field, class_id, label, slot):
-        from fridge import Segmentation
-
-        # Canvas reads the red byte. Partition >255 classes into stable banks,
-        # so one slot never assigns the same pixel ID to two different classes.
-        bank, pixel = divmod(class_id - 1, 255)
-        pixel += 1
-        if bank:
-            field += f'_bank_{bank}'
+    def instance_mask(self, relative, mask, size):
+        """Save one instance mask as a black-and-white PNG, never larger than the stored image (`size`, width and
+        height): the app stretches a mask to its image, so a larger picture only costs the browser decoding (Open
+        Images ships masks at the original photo's size). The one exception is a mask that shrinking would empty: it
+        keeps its own size. Returns its path. With `mask` None the file is left as it is (an earlier run wrote it)."""
         if mask is not None:
             with mask.convert('L') as grayscale:
-                with grayscale.point(lambda value: pixel if value else 0) as encoded:
-                    self.save(relative, encoded)
-        descriptor = Segmentation(str(self.path(relative)), labels=[label], mask_targets={str(pixel): label})
-        descriptor['slot'] = slot
-        return field, descriptor
+                with grayscale.point(lambda value: 255 if value else 0) as binary:
+                    if binary.width <= size[0] and binary.height <= size[1]:
+                        self.save(relative, binary)
+                        return str(self.path(relative))
+                    with binary.resize(tuple(size), Image.Resampling.BOX) as covered:
+                        if covered.getbbox() is None and binary.getbbox() is not None:
+                            # Shrunk to nothing (one pixel is lost only past about 22 times smaller each way): kept
+                            # at its own size.
+                            self.save(relative, binary)
+                        else:
+                            with _black_and_white(covered) as encoded:
+                                self.save(relative, encoded)
+        return str(self.path(relative))
 
 
-def segmentation_settings(config, samples):
-    """Merge dataset-level hover targets and distinct slot colors, preserving user settings."""
-    config = copy.deepcopy(config or {})
-    for sample in samples:
-        for field, value in sample.metadata.items():
-            if not isinstance(value, dict) or 'maskPath' not in value:
-                continue
-            slot = value['slot']
-            rgb = colorsys.hsv_to_rgb((slot * 0.61803398875) % 1, 0.75, 0.95)
-            color = '#' + ''.join(f'{round(channel * 255):02x}' for channel in rgb)
-            targets = config.setdefault('mask_targets', {}).setdefault(field, {})
-            colors = config.setdefault('color_scheme', {}).setdefault('fields', {}).setdefault(field, {})
-            for pixel, label in value['mask_targets'].items():
-                targets[pixel] = label
-                colors.setdefault('idColors', {}).setdefault(pixel, color)
-    return config
+def _black_and_white(covered):
+    """A shrunk mask's pixels set where at least half their area was set. A mask that is not empty is never stored
+    empty: when half leaves nothing (a mask only a few source pixels wide), any part of a pixel counts."""
+    half = covered.point(lambda value: 255 if value >= 128 else 0)
+    if half.getbbox() is None:
+        half.close()
+        return covered.point(lambda value: 255 if value else 0)
+    return half
 
 
 class Media:
@@ -403,12 +398,17 @@ class Media:
 
     @staticmethod
     def _rewrite(sample, convert):
-        """A copy of `sample` with its filepath and the strings in its metadata (top level, and one level
-        down: mask and LiDAR paths, parent_filepath, source files) passed through `convert`."""
+        """A copy of `sample` with its filepath and the strings in its metadata (top level, one level down,
+        and in each item of a list: mask and LiDAR paths, parent_filepath, source files, a list of masks'
+        paths) passed through `convert`."""
+
+        def strings(value):
+            return {k: convert(v) for k, v in value.items()} if isinstance(value, dict) else convert(value)
+
         clone = copy.copy(sample)
         clone.filepath = convert(sample.filepath)
         clone.metadata = {
-            key: {k: convert(v) for k, v in value.items()} if isinstance(value, dict) else convert(value)
+            key: [strings(item) for item in value] if isinstance(value, list) else strings(value)
             for key, value in sample.metadata.items()
         }
         return clone
@@ -754,7 +754,6 @@ def ingest_objects(
             client.register_field_model(dataset._id, field, args.model)
     for field in array_fields:
         dataset.create_array_field(field)
-    config = client.get_dataset_by_id(dataset._id).get('segmentation_config') or {}
     encoder = None
     started = time.monotonic()
     counts = dict(images_written=0, images_skipped=0, objects_written=0, objects_skipped=0)
@@ -801,10 +800,6 @@ def ingest_objects(
             if not checked and parents:
                 check_media(client, parent_ids[parents[0].filepath], media)
                 checked = True
-            settings = segmentation_settings(config, parents)
-            if settings != config:
-                client.update_dataset(dataset._id, segmentation_config=settings)
-                config = settings
         finally:
             for image in images:
                 image.close()
