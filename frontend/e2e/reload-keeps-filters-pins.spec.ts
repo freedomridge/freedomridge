@@ -2,7 +2,7 @@ import { test, expect, type Page, type Route } from '@playwright/test';
 import { AUTH_STATE, expectTotal, gotoDataset } from './helpers';
 import { adminLogin, deleteDatasetAndWait } from './api';
 import {
-    TOTAL, addIdxStage, asksFor, atStart, chips, createDataset, expectAddress, historyLength, hold, parameters, recordAtStart,
+    TOTAL, addIdxStage, asksFor, atStart, chips, createDataset, expectAddress, expectEntry, hold, parameters, recordAtStart,
     releaseAll, reloadWithStateDropped, shown,
 } from './reload-keeps-filters-helpers';
 
@@ -182,10 +182,9 @@ test.describe('pins', () => {
         await liveAddressOff(page);
         await gotoDataset(page, datasetId);
         await expectTotal(page, TOTAL);
-        const length = await historyLength(page);
         await addIdxStage(page, '>=', '6');
         await expectTotal(page, 6);
-        await expect.poll(() => historyLength(page)).toBeGreaterThan(length);  // the filter's entry
+        await expectEntry(page, { stages: ['idx >= 6'] });  // the filter's entry
         expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(bare());
         await page.reload();
         await expectTotal(page, 6);
@@ -258,10 +257,9 @@ test.describe('an arrival inside the app never uses the record', () => {
                 await gotoDataset(page, datasetId);
                 expect(await page.evaluate(() => 'navigation' in window), 'window.navigation is removed').toBe(false);
                 await expectTotal(page, TOTAL);
-                const length = await historyLength(page);
                 await addIdxStage(page, '>=', '6');
                 await expectTotal(page, 6);
-                await expect.poll(() => historyLength(page)).toBeGreaterThan(length);  // the filter's entry
+                await expectEntry(page, { stages: ['idx >= 6'] });  // the filter's entry
                 if (liveAddress) await expectAddress(page, { q: 'idx >= 6' });
                 else expect(await shown(page)).toBe(bare());
                 await saveIdx6And9InAnotherTab(page);
@@ -297,7 +295,8 @@ test('a record that cannot be written is gone: the fault\'s reload opens as toda
     const format = await hold(page, '**/filter_query/format');
     await addIdxStage(page, '>=', '6');
     await expectTotal(page, 6);
-    await expect.poll(format.asked).toBeGreaterThan(0);  // the first entry is written
+    await expectEntry(page, { stages: ['idx >= 6'] });  // the first entry is written
+    await expect.poll(() => format.asked((route) => asksFor(route, '>=', 6))).toBeGreaterThan(0);  // its address is being made
 
     const refused = await page.evaluate(() => {
         let n = 0;
