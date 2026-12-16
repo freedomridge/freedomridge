@@ -4,12 +4,22 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
-## Unreleased
+## 3.2.0 (2026-12-15)
+
+A compute worker can compute image metrics, so a long run's computing moves off a small server. Creating a dataset
+says what it waits for, and a vector index build no longer blocks it. Where compute work is left to compute workers,
+the Schedules tab says when nothing can run a map re-fit, an administrator can run one on the server, and a re-fit no
+worker starts within 12 hours is cancelled. A dataset's jobs start in the order they were asked, and the Jobs panel
+says what a waiting job waits for. A reload just after a filter change keeps the filter, and a server without AWS
+credentials no longer pauses at its first S3 read. One migration, `0048`, applied as usual (Upgrade notes).
 
 ### Upgrade notes
 
 - **An index for the order of a dataset's jobs** by migration `0048_lane_order_index.sql` (a partial index of the
   queued jobs that never started); apply it with `scripts/apply_migrations.sh` as usual.
+- **Upgrade the server before a compute worker's SDK** if the worker is to take image metrics. A 3.2.0 worker started
+  with `--kinds map_refit,image_metrics` against an older server says "This server takes no image metrics from
+  workers; taking map re-fits only." and goes on with map re-fits.
 
 ### Added
 
@@ -36,11 +46,25 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   contain a fit (in Docker, without `JOB_RUNNER_MEMORY_LIMIT`), administrators see why instead; a map too large for
   that memory is refused with both sizes. A schedule's timed runs stay compute work.
 
+### Changed
+
+- **The Open Images and COCO demo importers write an image's masks as one `masks` list** (`examples/`) of the
+  instance masks 3.1.0 added, in place of a `Segmentation` field per mask (`instance_mask_000`, `crowd_mask_000`, …)
+  and Open Images' `mask_instances` list. Each mask has its own black-and-white PNG and its `label`. An Open Images
+  mask carries its BoxID as `id` and its box as `detection_id`, and under `attributes` every box at its bounds as
+  `detection_ids` (more than one when boxes repeat), `predicted_iou` and `clicks`; a box lists its masks in
+  `mask_ids` (in place of `mask_fields` and `mask_box_ids`). One larger than its stored image is shrunk to the image's
+  size, unless that would leave it empty.
+  A COCO mask carries its `detection_id`, and `is_crowd` under `attributes`. A dataset imported before keeps its old
+  fields until they are deleted; an import run again with `--on-duplicate update` rewrites each image it updates
+  whole, with `masks` in place of them.
+
 ### Fixed
 
 - **A reload just after a filter change opens on that filter**, as a reload at any other moment does. Within about
   half a second of the change, while the address was being rewritten for it, a reload could open the dataset without
   the filter, and drop it from the filters saved for the dataset too.
+  A reload within about a third of a second of the change still opens as before that change.
 - **A server without AWS credentials no longer stops for about two seconds** at the first picture it reads from S3
   after a start, at the on-demand workers' Check and at the storage page's Test. Looking for credentials that aren't
   there takes that long, and it held up every other request meanwhile; now only the request that needs them waits.
