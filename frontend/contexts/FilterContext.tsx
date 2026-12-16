@@ -5,7 +5,9 @@ import type { Feature, Polygon } from 'geojson';
 import { ComplexFilter, ViewStage } from '@/lib/api';
 import { convertSimpleFiltersToComplex, describeFilter, upgradeDraftKeys } from '@/lib/filter-utils';
 import { type DefaultView, defaultViewSaved, defaultViewStages, isDefaultViewStage, opensOnDefaultView } from '@/lib/default-view';
-import { type DatasetLink, type LinkSort, linkSetsFilters, openingOf, withSample, withSort } from '@/lib/links';
+import {
+    type DatasetLink, type LinkSort, dropKeptEntry, keepEntry, linkSetsFilters, openingOf, readKeptEntry, withSample, withSort,
+} from '@/lib/links';
 import { type ExpiredSelection, expiredSelection, filterHasInSelection, soleRule } from '@/lib/filter-query';
 import { lassoFilter } from '@/lib/stale-lasso';
 import { type SourceView, sourceOf } from '@/lib/source-view';
@@ -144,6 +146,28 @@ const publicView = (view: DefaultView) => ({ ...view, is_public: true });
 
 // The address the browser shows: its path and query.
 const shownAddress = () => `${window.location.pathname}${window.location.search}`;
+
+// The tab's own storage, where the page keeps its current entry for a reload that comes back without the entry's state
+// (lib/links.ts keepEntry); null where the browser refuses it.
+const tabStorage = (): Storage | null => {
+    try {
+        return window.sessionStorage;
+    } catch {
+        return null;
+    }
+};
+
+// The browser's key for the current history entry (the Navigation API's): a reload keeps it, a new address loaded in
+// the tab gets another. Null where the browser names none.
+const entryKey = (): string | null => (
+    (window as unknown as { navigation?: { currentEntry?: { key?: string } | null } }).navigation?.currentEntry?.key ?? null
+);
+
+// How this document was loaded (lib/links.ts DocumentLoad): its navigation entry's type and name, and the entry's key.
+const documentLoad = () => {
+    const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    return { type: navigation?.type, name: navigation?.name, key: entryKey() };
+};
 
 // An id for each entry written: an address computed for one entry lands only on that entry, never on a later one with
 // the same filters (A, then B, then A again) or another sort. (crypto.randomUUID needs https.)
@@ -458,10 +482,14 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
     // to be replaced: on one of its own history entries (a reload, or Back or Forward into a page that was unloaded),
     // whose state it restores; on the link in the address; or on the filters the browser saved for the dataset. The
     // link is kept: the address changes with the filters, and nothing reads it from there later.
+    // A reload that came back without its entry's state reopens the entry the tab kept (lib/links.ts openingOf). This
+    // only reads it: React may call this twice, and the entry kept is rewritten, or removed, by the mount's write below.
     const [opening] = useState(() => openingOf(
         typeof window === 'undefined' ? null : window.history.state,
         typeof window === 'undefined' ? '' : shownAddress(),
         `/datasets/${datasetId}${search ? `?${search}` : ''}`,
+        typeof window === 'undefined' ? null : readKeptEntry(tabStorage()),
+        typeof window === 'undefined' ? {} : documentLoad(),
     ));
     const link: DatasetLink | null = opening.link;
 
@@ -641,19 +669,23 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
 
     // Writes `snap` as the current entry (replace) or a new one (push), with its id, the sample open, and the address it
     // holds as written (a push holds the previous entry's until its own arrives), then asks for its own address.
+    // The tab keeps the entry written (removed while it records no address), after the history call: one the browser
+    // refuses leaves the current entry kept.
     const writeEntry = useCallback((snap: object, push: boolean, state: AddressState, samplePushed = false) => {
         collapseNextPushRef.current = false;
         const sample = sampleRef.current;
         const entry = { ...snap, sample, samplePushed: samplePushed && !!sample, entryId: newEntryId(), address: ownedRef.current ? shownAddress() : null };
         if (push) window.history.pushState(withRouterState(entry), '');
         else window.history.replaceState(withRouterState(entry), '');
+        keepEntry(tabStorage(), datasetId, entry, null, entryKey());
         if (ownedRef.current) setAddressEntry({ id: entry.entryId, ...state, sample: sample?.id ?? null });
-    }, []);
+    }, [datasetId]);
 
     // Puts `address` on the entry `id`, if it is still the current one. The state goes in without the router's own mark
     // (__NA): Next's replaceState then takes the new address as its own and copies its keys back beside our snapshot.
     // With the mark it would pass the call through unseen, keep the old address, and write that back at its next state
     // change. The entry records the address it then holds, as the browser shows it: a reload tells its own entry by it.
+    // The tab's kept entry records it too, with the one before: a reload begun before this write reloads that one.
     const writeAddress = useCallback((id: string, address: string) => {
         const state = window.history.state;
         if (!state?._fridge || state.entryId !== id || window.location.pathname !== `/datasets/${datasetId}`) return;
@@ -666,9 +698,12 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
                 const next = { ...state, address: to };
                 delete next.__NA;
                 window.history.replaceState(next, '', to);
+                keepEntry(tabStorage(), datasetId, next, state.address, entryKey());
             } else if (state.address !== shown) {
                 // The URL stays, so the router isn't told: only the entry's record of it changes.
-                window.history.replaceState({ ...state, address: shown }, '');
+                const next = { ...state, address: shown };
+                window.history.replaceState(next, '');
+                keepEntry(tabStorage(), datasetId, next, state.address, entryKey());
             }
         } catch (e) {
             console.warn('Skipped the address write:', e);
@@ -871,7 +906,12 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
             const closing = closingRef.current;
             closingRef.current = false;
             const state = event.state;
-            if (!state || !state._fridge) return;  // Not our entry
+            // The tab keeps the entry arrived at, or none when it isn't the page's.
+            if (!state || !state._fridge) {  // Not our entry
+                dropKeptEntry(tabStorage());
+                return;
+            }
+            keepEntry(tabStorage(), datasetId, state, null, entryKey());
             const sample = sampleOf(state);
             const opened = sampleRef.current;
             sampleRef.current = sample;
@@ -909,7 +949,7 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
         };
         window.addEventListener('popstate', handler);
         return () => window.removeEventListener('popstate', handler);
-    }, [writeSample]);
+    }, [writeSample, datasetId]);
 
     // Keep track of the last meaningful source to handle race conditions where
     // source might flip to 'Manual' just before applying (e.g. focus/blur events)
