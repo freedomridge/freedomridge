@@ -4,6 +4,10 @@ Anyone with access to the dataset can read its schedules; who has edit in it cre
 deletes and runs now map re-fits. The read-only index review (backend/index_advisor.py) is an
 administrator's tool: only admins create, change, delete and run its schedule. Scheduled and Run-now
 jobs show in Running and History like any other job.
+
+Where compute work is left to compute workers and none can come (jobs.nothing_can_run_compute), the list and Run now's
+answer say so (REFIT_WARNING). An administrator may run one map re-fit on the server's own job runner instead ("Run
+on this server", `{"on_server": true}`), where the runner can contain a fit and the map can ever fit there.
 """
 
 from datetime import datetime, time
@@ -18,6 +22,8 @@ from ..access import require_dataset_access, require_level
 from ..api_errors import CodedHTTPException
 from ..database import db
 from ..job_queue import QueueBusy
+from . import jobs
+from .auth import get_current_user
 
 router = APIRouter(
     prefix='/datasets/{id}/schedules',
@@ -26,6 +32,12 @@ router = APIRouter(
 )
 _RETURNING = dataset_schedules.COLUMNS.replace('s.', '')
 DEFAULTS_WEEKDAY: int = 0  # Sunday: dataset_schedules.DEFAULTS['weekday'] (a test keeps them equal)
+# What the list and Run now's answer say while nothing can run a map re-fit queued now (jobs.nothing_can_run_compute).
+REFIT_WARNING = (
+    'Nothing can run a map re-fit now: no compute worker is connected and on-demand workers are off. A re-fit queued '
+    f'now waits for a compute worker, and is cancelled if none starts it within {map_refit.UNCLAIMED_FIT_HOURS} hours.'
+)
+CANNOT_FIT = 'This server cannot run a map re-fit: '
 
 
 class ScheduleRule(BaseModel):
@@ -155,16 +167,27 @@ async def _next_run(connection, dataset_id: int, rule: Dict[str, Any], now: date
 
 
 @router.get('')
-async def list_schedules(id: int):
+async def list_schedules(id: int, user: dict = Depends(get_current_user)):
+    """The schedules, and, read once a call: `refit_warning` (REFIT_WARNING while nothing can run a map re-fit queued
+    now); for an administrator, where compute work is left to compute workers, `can_run_on_server` when the server
+    can contain a fit, else `run_on_server_refusal`, why it cannot."""
+    admin = isinstance(user, dict) and user.get('role') == 'admin'
     async with db.pool.acquire() as connection:
         rows = await connection.fetch(
             f'SELECT {dataset_schedules.COLUMNS} FROM dataset_job_schedules s WHERE s.dataset_id=$1 ORDER BY s.id',
             id,
         )
+        signal = dict(await connection.fetchrow(jobs.COMPUTE_SIGNAL))
+        refusal: Optional[str] = None
+        if admin and signal['compute_left'] is True:
+            refusal, _ = await map_refit.server_fit(connection)
         return {
             'items': [await _serialize(connection, row) for row in rows],
             'defaults': dataset_schedules.DEFAULTS,
             'review_defaults': dataset_schedules.REVIEW_DEFAULTS,
+            'refit_warning': REFIT_WARNING if jobs.nothing_can_run_compute(signal) else None,
+            'can_run_on_server': admin and signal['compute_left'] is True and refusal is None,
+            'run_on_server_refusal': CANNOT_FIT + refusal if refusal else None,
         }
 
 
@@ -274,15 +297,68 @@ async def delete_schedule(id: int, schedule_id: int, user: dict = Depends(requir
         await connection.execute('DELETE FROM dataset_job_schedules WHERE id=$1', schedule_id)
 
 
+class RunOptions(BaseModel):
+    # An administrator's "Run on this server": the map re-fit runs whole in the server's job runner.
+    on_server: StrictBool = False
+
+
+async def _refuse_on_server(schedule: Dict[str, Any], user: dict) -> None:
+    """Why "Run on this server" is refused, decided before anything is queued or cancelled: not an administrator
+    (403), an index review (422), a server that cannot contain a fit (409 server_cannot_fit), or a map whose least
+    need is above the most a fit can use on it (409 map_too_large_for_server). The records read are at most a
+    heartbeat old; the start's own checks stay the authority."""
+    if user.get('role') != 'admin':
+        raise HTTPException(status_code=403, detail='Only administrators can run a map re-fit on the server')
+    if schedule['job_type'] == index_advisor.KIND:
+        raise HTTPException(status_code=422, detail='Only a map re-fit is run on the server this way')
+    async with db.pool.acquire() as connection:
+        refusal, ceiling = await map_refit.server_fit(connection)
+    if refusal is not None or ceiling is None:
+        raise CodedHTTPException(status_code=409, detail=CANNOT_FIT + str(refusal), code='server_cannot_fit')
+    needed = await map_refit.least_fit_bytes(db.pool, schedule['dataset_id'], schedule['target'])
+    if needed is not None and needed > ceiling:
+        raise CodedHTTPException(
+            status_code=409,
+            detail=(
+                f"This map needs at least {map_refit.gigabytes(needed)} to fit; this server's job runner can use "
+                f'{map_refit.gigabytes(ceiling)} at most.'
+            ),
+            code='map_too_large_for_server',
+        )
+
+
+async def _run_warning(job: Dict[str, Any]) -> Optional[str]:
+    """REFIT_WARNING when the job (made or joined) is queued for compute, has not started, and nothing can run it."""
+    if job.get('placement') != 'compute' or job.get('state') != 'queued' or job.get('started_at') is not None:
+        return None
+    async with db.pool.acquire() as connection:
+        signal = dict(await connection.fetchrow(jobs.COMPUTE_SIGNAL))
+    return REFIT_WARNING if jobs.nothing_can_run_compute(signal) else None
+
+
 @router.post('/{schedule_id}/run', status_code=202)
-async def run_schedule(id: int, schedule_id: int, user: dict = Depends(require_level('edit'))):
+async def run_schedule(
+    id: int,
+    schedule_id: int,
+    user: dict = Depends(require_level('edit')),
+    options: Optional[RunOptions] = None,
+):
     """Queue the job now, ignoring the sample and frequency conditions (or return the one already
-    queued or running for this map)."""
+    queued or running for this map). With `{"on_server": true}`, an administrator's map re-fit queued for the
+    server's runner, replacing one of the map that waits for a compute worker and never started
+    (`replaced_job_id`)."""
+    on_server = bool(options and options.on_server)
     async with db.pool.acquire() as connection:
         schedule = await _schedule(connection, id, schedule_id)
     _require_admin_for(schedule['job_type'], user)
+    if on_server:
+        await _refuse_on_server(schedule, user)
+    replaced: Any = None
     try:
-        job, created = await dataset_schedules.run_now(db.pool, schedule, user['id'])
+        if on_server:
+            job, created, replaced = await dataset_schedules.run_on_server(db.pool, schedule, user['id'])
+        else:
+            job, created = await dataset_schedules.run_now(db.pool, schedule, user['id'])
     except map_refit.MapAdmissionBusy as error:
         raise CodedHTTPException(
             status_code=409,
@@ -297,4 +373,10 @@ async def run_schedule(id: int, schedule_id: int, user: dict = Depends(require_l
             code='job_queue_busy',
             headers={'Retry-After': '1'},
         )
-    return {'job_id': str(job['id']), 'state': job['state'], 'created': created}
+    return {
+        'job_id': str(job['id']),
+        'state': job['state'],
+        'created': created,
+        'warning': await _run_warning(job),
+        'replaced_job_id': str(replaced) if replaced is not None else None,
+    }

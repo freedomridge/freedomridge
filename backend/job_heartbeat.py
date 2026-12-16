@@ -70,12 +70,15 @@ COMPUTE_LEFT_TO_WORKERS = """SELECT CASE WHEN count(id) = 0 OR bool_or(NOT capab
     FROM workers WHERE placement = 'server' AND heartbeat_at > clock_timestamp() - interval '60 seconds'"""
 
 
-async def worker_heartbeat(source, worker_id, kinds, current_job_id=None, placements=None):
-    """A server slot's row in workers: its kinds and, from the slot itself, its placements, which a heartbeat that
-    doesn't name them (its lease thread's) keeps."""
+async def worker_heartbeat(source, worker_id, kinds, current_job_id=None, placements=None, fit=None):
+    """A server slot's row in workers: its kinds and, from the slot itself, its placements and what it says about
+    fitting a map here (`fit`: map_refit.fit_capability), which a heartbeat that doesn't name them (its lease thread's)
+    keeps."""
     capabilities: dict = {'kinds': sorted(kinds)}
     if placements is not None:
         capabilities['placements'] = sorted(placements)
+    if fit is not None:
+        capabilities['fit'] = fit
     async with job_queue._transaction(source) as connection:
         await connection.execute(
             f"DELETE FROM workers WHERE heartbeat_at < clock_timestamp() - interval '{WORKER_RETENTION}'",

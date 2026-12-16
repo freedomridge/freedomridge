@@ -197,7 +197,18 @@ export interface DatasetSchedule extends ScheduleRule {
     } | null; // null for an index review
 }
 
-export async function getSchedules(datasetId: number): Promise<{ items: DatasetSchedule[]; defaults: ScheduleRule; review_defaults?: ScheduleRule }> {
+export interface DatasetScheduleList {
+    items: DatasetSchedule[];
+    defaults: ScheduleRule;
+    review_defaults?: ScheduleRule;
+    // While nothing can run a map re-fit queued now, the server's sentence saying so.
+    refit_warning?: string | null;
+    // An administrator's: whether "Run on this server" is offered, or why the server cannot run a re-fit.
+    can_run_on_server?: boolean;
+    run_on_server_refusal?: string | null;
+}
+
+export async function getSchedules(datasetId: number): Promise<DatasetScheduleList> {
     const response = await fetch(`${API_BASE}/datasets/${datasetId}/schedules`, { credentials: 'include' });
     await ensureOk(response, 'Could not read schedules');
     return response.json();
@@ -238,10 +249,22 @@ export async function deleteSchedule(datasetId: number, scheduleId: number): Pro
     await ensureOk(response, 'Could not delete the schedule');
 }
 
-export async function runSchedule(datasetId: number, scheduleId: number): Promise<{ job_id: string; state: string; created: boolean }> {
+export interface ScheduleRun {
+    job_id: string;
+    state: string;
+    created: boolean;
+    // The server's sentence when the job waits for a compute worker that nothing can bring.
+    warning?: string | null;
+    // Run on this server: the re-fit of the map that waited for a compute worker, cancelled for it.
+    replaced_job_id?: string | null;
+}
+
+// `onServer`: an administrator's "Run on this server" of a map re-fit.
+export async function runSchedule(datasetId: number, scheduleId: number, onServer = false): Promise<ScheduleRun> {
     const response = await fetch(`${API_BASE}/datasets/${datasetId}/schedules/${scheduleId}/run`, {
         method: 'POST',
         credentials: 'include',
+        ...(onServer ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on_server: true }) } : {}),
     });
     await ensureOk(response, 'Could not start the job');
     return response.json();

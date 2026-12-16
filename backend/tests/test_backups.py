@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import backups, job_queue, job_service, schema_check, statistics, system_status
+from backend import backups, job_queue, job_service, map_refit, schema_check, statistics, system_status
 from backend.job_runner import StepResult
 from backend.main import app
 from backend.routers import backup_settings
@@ -393,7 +393,7 @@ def test_the_runner_service_runs_and_schedules_backups(monkeypatch, tmp_path):
             return True
 
         @asynccontextmanager
-        async def local_runner(dsn, handlers, policies, placements):
+        async def local_runner(dsn, handlers, policies, placements, fit=None):  # fit: the slots' fit record (g25)
             seen.update(handlers=handlers, policies=policies, placements=placements)
             yield SimpleNamespace(
                 workers=[SimpleNamespace(pool=SimpleNamespace(fetchval=fetchval))],
@@ -411,6 +411,8 @@ def test_the_runner_service_runs_and_schedules_backups(monkeypatch, tmp_path):
         monkeypatch.setattr(loop, 'add_signal_handler', lambda signum, callback: callbacks.update({signum: callback}))
         monkeypatch.setattr(loop, 'remove_signal_handler', lambda signum: None)
         monkeypatch.setattr(job_service, 'local_runner', local_runner)
+        # The service finds the runner's fit record once at its start (contract g25, rule 7a): no probe here.
+        monkeypatch.setattr(map_refit, 'fit_capability', lambda: {'contained': True, 'ceiling_bytes': 0}, raising=False)
         monkeypatch.setattr(job_service, 'schedule_cleanup', nothing_due)
         monkeypatch.setattr(statistics, 'schedule_statistics', nothing_due)
         monkeypatch.setattr(backups, 'schedule_backups', schedule_backups)

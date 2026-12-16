@@ -24,7 +24,8 @@ as soon as the job is no longer queued or running. Files live behind ``map_artif
 Each step names where the next one runs (``StepResult.placement``): the export, the publish and the ranks on
 the server, the fit on compute. A runner that takes both placements (the default, one machine) carries on; one
 that takes only one gives the job back to the queue for the other side, so a compute worker can do the fit.
-The job is queued as compute work.
+The job is queued as compute work, except an administrator's "Run on this server" (``args.on_server``): queued as
+server work, and every step of it, the fit too, runs in the server's runner (``submit``, ``handler``).
 """
 
 import asyncio
@@ -173,6 +174,19 @@ class MapAdmissionBusy(job_queue.QueueContended):
     """A full layout write or another admission currently owns this map's admission lock."""
 
 
+# The message of a re-fit that waited for a compute worker and was replaced by an on-server one (replace_waiting_refit).
+REPLACED = 'Replaced by a re-fit run on this server'
+
+
+async def _admission(connection, dataset_id: int, field: str, wait: bool) -> None:
+    """Take this map's admission lock for the transaction (waiting for it, or MapAdmissionBusy)."""
+    key = json.dumps([KIND, dataset_id, field])
+    if wait:
+        await connection.execute('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', key)
+    elif not await connection.fetchval('SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))', key):
+        raise MapAdmissionBusy('This map has an in-flight layout write or admission; retry shortly')
+
+
 async def submit(
     connection,
     dataset_id: int,
@@ -182,33 +196,62 @@ async def submit(
     created_by: Optional[int] = None,
     window_end: Optional[datetime] = None,
     wait: bool = True,
+    on_server: bool = False,
 ) -> Tuple[Dict[str, Any], bool]:
     """Queue a re-fit of one map, or return the one already queued or running for it. A scheduled run
     carries the end of its start window; Run now has none. A rank-only heal job does not count: the
-    re-fit queues behind it in the dataset's maintenance lane (and re-ranks anyway)."""
-    key = json.dumps([KIND, dataset_id, field])
-    if wait:
-        await connection.execute('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', key)
-    elif not await connection.fetchval('SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))', key):
-        raise MapAdmissionBusy('This map has an in-flight layout write or admission; retry shortly')
+    re-fit queues behind it in the dataset's maintenance lane (and re-ranks anyway). `on_server` (an
+    administrator's "Run on this server"): queued for the server's runner, with `args.on_server`, which no other
+    re-fit's arguments have."""
+    await _admission(connection, dataset_id, field, wait)
     existing = await unfinished_job(connection, dataset_id, field, refits_only=True)
     if existing is not None:
         return existing, False
+    args: Dict[str, Any] = {
+        'field': field,
+        'schedule_id': schedule['id'] if schedule else None,
+        'window_end': window_end.isoformat() if window_end else None,
+    }
+    if on_server:
+        args['on_server'] = True
     job = await job_queue.enqueue_job(
         connection,
         KIND,
         dataset_id=dataset_id,
-        args={
-            'field': field,
-            'schedule_id': schedule['id'] if schedule else None,
-            'window_end': window_end.isoformat() if window_end else None,
-        },
-        placement='compute',
+        args=args,
+        placement='server' if on_server else 'compute',
         lane='maintenance',
         resources=dict(RESOURCES),
         created_by=created_by,
     )
     return job, True
+
+
+async def replace_waiting_refit(connection, dataset_id: int, field: str) -> Optional[Any]:
+    """Before an on-server re-fit of this map is queued in the same transaction (submit), under the map's admission
+    lock: cancel a re-fit of it that is queued for compute and never started, and return its id (else None). Its row
+    is locked waiting, not skipped and not through job_queue.cancel_job (which asks for the cancel before it looks
+    whether a claim holds the row), and only then is it decided: a claim holds its candidates to its end and skips a
+    row this holds, and never takes the admission lock, so either the claim started it (then it is left untouched,
+    and submit returns it) or it is cancelled (job_queue._cancel_locked) and no claim gets it. One that started, or is
+    itself on the server, is left as it is; a rank-only heal job does not count. The wait is bounded by the queue
+    transaction's statement timeout."""
+    await _admission(connection, dataset_id, field, wait=False)
+    existing = await unfinished_job(connection, dataset_id, field, refits_only=True)
+    if existing is None or existing['placement'] != 'compute' or existing['started_at'] is not None:
+        return None
+    lock_timeout = await connection.fetchval("SELECT current_setting('lock_timeout')")
+    await connection.execute("SELECT set_config('lock_timeout', '0', true)")
+    row = await connection.fetchrow(
+        'SELECT state, placement, started_at FROM jobs WHERE id=$1 FOR UPDATE',
+        existing['id'],
+    )
+    await connection.execute("SELECT set_config('lock_timeout', $1, true)", lock_timeout)
+    if row is None or row['state'] != 'queued' or row['started_at'] is not None or row['placement'] != 'compute':
+        return None
+    await job_queue._cancel_locked(connection, existing['id'])
+    await connection.execute('UPDATE jobs SET message=$2 WHERE id=$1', existing['id'], REPLACED)
+    return existing['id']
 
 
 # --- Memory ---------------------------------------------------------------------------------------
@@ -386,6 +429,47 @@ def _systemd_scope(allowance: int) -> list:
     return [*command, '--']
 
 
+def fit_capability() -> Dict[str, Any]:
+    """What a slot of the server's runner records about fitting a map on this machine, as the key `fit` of its
+    `workers` row's capabilities, beside its placements: whether it can contain a fit (containment(), with the reason
+    it gives when it cannot), and `ceiling_bytes`, the most a fit can ever use here: RAM less KEEP_FREE_FRACTION of it,
+    and no more than this process's own memory limit where it has one. Every allowance fit_allowance works out is
+    within it (what is available is no more than RAM, and the limit's headroom no more than the limit), so a map that
+    needs more can never pass its start's check. The job service finds it once, when the runner starts (it may block:
+    containment() can run a probe), and gives it to each slot (job_runner.ServerWorker's `fit`)."""
+    total, _ = host_memory()
+    ceiling = total - int(KEEP_FREE_FRACTION * total)
+    limit = cgroup_limit()
+    if limit is not None:
+        ceiling = min(ceiling, limit)
+    try:
+        containment(ceiling)
+    except ContainmentUnavailable as error:
+        return {'contained': False, 'reason': str(error), 'ceiling_bytes': ceiling}
+    return {'contained': True, 'ceiling_bytes': ceiling}
+
+
+# What the server runner's slots heard from in the last 60 seconds record about a fit (fit_capability), by id.
+_SERVER_FITS = """SELECT capabilities->'fit' AS fit FROM workers
+    WHERE placement = 'server' AND heartbeat_at > clock_timestamp() - interval '60 seconds' ORDER BY id"""
+
+
+async def server_fit(connection) -> Tuple[Optional[str], Optional[int]]:
+    """Whether this server can run a map re-fit, as its live runner slots record it (fit_capability): (None, the most
+    a fit can use, the smallest of theirs) when a slot was heard from in the last minute and every such slot says it
+    can contain a fit; otherwise (why not, None), the reason of the first slot by id that cannot or does not say (an
+    older runner records nothing, which counts as cannot)."""
+    fits = [row['fit'] if isinstance(row['fit'], dict) else {} for row in await connection.fetch(_SERVER_FITS)]
+    if not fits:
+        return 'its job runner has not been heard from in the last minute', None
+    for fit in fits:
+        if fit.get('contained') is False and fit.get('reason'):
+            return str(fit['reason']), None
+        if fit.get('contained') is not True or not isinstance(fit.get('ceiling_bytes'), int):
+            return 'its job runner does not say whether it can contain a fit', None
+    return None, min(fit['ceiling_bytes'] for fit in fits)
+
+
 # --- Steps ----------------------------------------------------------------------------------------
 
 
@@ -451,6 +535,16 @@ def _memory_check(rows: int, dim: int, bytes_per_point: Optional[int] = None) ->
     return None, allowance
 
 
+async def least_fit_bytes(pool, dataset_id: int, field: str) -> Optional[int]:
+    """The least memory a fit of this map needs, worked out as its start works it out (_start): minimum_fit_bytes of
+    its points and those waiting to be placed, its dimension and the cost per point its last fit measured. None for a
+    map with no points or no dimension yet, which its start does not check either."""
+    rows, dim = await _estimate(pool, dataset_id, field)
+    if not (rows and dim):
+        return None
+    return minimum_fit_bytes(rows, dim, (await _learned_sizing(pool, dataset_id, field))[0])
+
+
 async def _start(pool, job, store, fits_here=True):
     dataset_id, field = _job_args(job)
     window_end = (job['args'] or {}).get('window_end')
@@ -462,7 +556,8 @@ async def _start(pool, job, store, fits_here=True):
         )
     await _wait_for_backup(pool)
     # Skip before pausing projection and exporting when this machine cannot fit the map anyway. A runner that
-    # leaves fits to compute workers doesn't measure itself: the worker sizes the fit to its own memory.
+    # leaves fits to compute workers doesn't measure itself (unless the re-fit is run on it: handler), as the worker
+    # sizes the fit to its own memory.
     rows, dim = await _estimate(pool, dataset_id, field)
     if rows and dim and fits_here:
         reason, allowance = _memory_check(rows, dim, (await _learned_sizing(pool, dataset_id, field))[0])
@@ -549,7 +644,9 @@ async def _export(pool, job, store, fits_here=True):
             if fits_here
             else f'Waiting for a compute worker to fit the map on {rows:,} vectors; new samples wait to be placed'
         ),
-        placement='compute',  # the fit is pure computation, so a compute worker can take it
+        # A re-fit run on this server fits here too, so no compute worker can claim it; any other's fit is pure
+        # computation, so a compute worker can take it.
+        placement='server' if (job['args'] or {}).get('on_server') else 'compute',
     )
 
 
@@ -1305,7 +1402,9 @@ def _quietly(operation, *args) -> None:
 
 def handler(pool, store: Optional[LocalArtifactStore] = None, fits_here: bool = True):
     """`fits_here`: this runner takes compute work, so it fits too; otherwise compute workers do (start and export
-    then neither measure this machine nor say the fit is running)."""
+    then neither measure this machine nor say the fit is running). A re-fit run on this server (`args.on_server`)
+    fits here whatever the runner takes: its start and export measure this machine, and its export keeps the fit on
+    the server."""
     store = store or LocalArtifactStore()
     steps = {'fit': _fit, 'publish': _publish, 'rank': _rank}
 
@@ -1313,10 +1412,11 @@ def handler(pool, store: Optional[LocalArtifactStore] = None, fits_here: bool = 
         if job['lane'] != 'maintenance':
             raise MapRefitError('Map re-fits belong to the maintenance lane')
         phase = job['checkpoint'].get('phase', 'start')
+        here = fits_here or bool((job['args'] or {}).get('on_server'))
         if phase == 'start':
-            return await _start(pool, job, store, fits_here)
+            return await _start(pool, job, store, here)
         if phase == 'export':
-            return await _export(pool, job, store, fits_here)
+            return await _export(pool, job, store, here)
         return await steps[phase](pool, job, store)
 
     return measure

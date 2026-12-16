@@ -65,6 +65,7 @@ class ServerWorker:
         policies: Mapping[str, JobPolicy] | None = None,
         lanes: tuple[str, ...] | None = None,
         placements: tuple[str, ...] = ('server',),
+        fit: Optional[dict] = None,
         worker_id: Optional[str] = None,
         lease_seconds: float = 60,
         heartbeat_seconds: float = 10,
@@ -87,6 +88,8 @@ class ServerWorker:
         self.pool = pool
         self.lanes = lanes
         self.placements = placements
+        # What this machine says about fitting a map (map_refit.fit_capability), recorded beside the placements.
+        self.fit = fit
         self.handlers = dict(handlers)
         self.policies = {kind: (policies or {}).get(kind, JobPolicy(retry_seconds=retry_seconds)) for kind in handlers}
         self.heartbeat_connect = heartbeat_connect
@@ -103,7 +106,14 @@ class ServerWorker:
         self.stopping.set()
 
     async def heartbeat(self, current_job_id=None):
-        await worker_heartbeat(self.pool, self.worker_id, self.handlers, current_job_id, placements=self.placements)
+        await worker_heartbeat(
+            self.pool,
+            self.worker_id,
+            self.handlers,
+            current_job_id,
+            placements=self.placements,
+            fit=self.fit,
+        )
 
     async def _telemetry(self, current_job_id=None):
         try:
@@ -299,7 +309,8 @@ class ServerWorker:
         self.lease_session = LeaseSession(self.heartbeat_connect, self.worker_id)
         await self.lease_session.start()
         try:
-            # The slot's placements are in its row before its first job, whose lease thread's heartbeats keep them.
+            # The slot's placements and fit are in its row before its first job, whose lease thread's heartbeats keep
+            # them.
             await self._telemetry()
             await self._run_loop()
         finally:

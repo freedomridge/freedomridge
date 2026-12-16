@@ -16,6 +16,7 @@ import {
     type ScheduleJobType,
     type ScheduleRule,
 } from '@/lib/api';
+import { RUN_ON_SERVER_QUESTION, runResult, standingWarning } from '@/lib/schedule-refit';
 
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const STATES: Record<string, string> = {
@@ -71,7 +72,18 @@ export const REVIEW_NOTE =
     'A read-only review of this dataset\'s indexes: suggested, possibly unused and overlapping indexes, shown in '
     + 'Dataset Settings → Indexes. It never adds or removes an index.';
 
-function ScheduleForm({ datasetId, schedule, defaults, fields, onDone, canReview = false, reviewDefaults }: {
+// The server's sentence while nothing can run a map re-fit queued now (the list's refit_warning): at the top of the
+// tab ('refit-warning'), and its plain copy in a re-fit schedule's form ('refit-warning-form').
+function RefitWarning({ text, testId = 'refit-warning' }: { text: string; testId?: string }) {
+    return (
+        <p className="mt-2 flex gap-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-200" data-testid={testId}>
+            <Info size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
+            {text}
+        </p>
+    );
+}
+
+function ScheduleForm({ datasetId, schedule, defaults, fields, onDone, canReview = false, reviewDefaults, refitWarning }: {
     datasetId: number;
     schedule?: DatasetSchedule;
     defaults: ScheduleRule;
@@ -79,6 +91,7 @@ function ScheduleForm({ datasetId, schedule, defaults, fields, onDone, canReview
     onDone: () => void;
     canReview?: boolean;
     reviewDefaults?: ScheduleRule;
+    refitWarning?: string | null;
 }) {
     const queryClient = useQueryClient();
     const [jobType, setJobType] = useState<ScheduleJobType>(schedule?.job_type ?? (fields.length ? 'map_refit' : 'index_review'));
@@ -232,6 +245,7 @@ function ScheduleForm({ datasetId, schedule, defaults, fields, onDone, canReview
                 <Info size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
                 {review ? REVIEW_NOTE : REFIT_NOTE}
             </p>
+            {!review && refitWarning && <RefitWarning text={refitWarning} testId="refit-warning-form" />}
             {save.isError && <p className="text-xs text-red-300" role="alert">{save.error.message}</p>}
             <div className="flex justify-end gap-2">
                 <button type="button" className="px-3 py-1 rounded text-zinc-300 hover:text-white" onClick={onDone}>Cancel</button>
@@ -248,17 +262,22 @@ function ScheduleForm({ datasetId, schedule, defaults, fields, onDone, canReview
     );
 }
 
-function ScheduleRow({ schedule, datasetId, canEdit, editRefusal, defaults }: {
+function ScheduleRow({ schedule, datasetId, canEdit, editRefusal, defaults, refitWarning, canRunOnServer = false, runOnServerRefusal }: {
     schedule: DatasetSchedule;
     datasetId: number;
     canEdit: boolean;
     // Why its controls are disabled (the user's level); without one, a row they can't edit shows no controls.
     editRefusal?: string;
     defaults: ScheduleRule;
+    refitWarning?: string | null;
+    // An administrator's, on a map re-fit's row: "Run on this server" is offered, or why the server can't run it.
+    canRunOnServer?: boolean;
+    runOnServerRefusal?: string | null;
 }) {
     const queryClient = useQueryClient();
     const [editing, setEditing] = useState(false);
     const [confirmDelete, setConfirmDelete] = useState(false);
+    const [confirmOnServer, setConfirmOnServer] = useState(false);
     const refresh = () => {
         queryClient.invalidateQueries({ queryKey: ['dataset-schedules', datasetId] });
         queryClient.invalidateQueries({ queryKey: ['dataset-active-jobs', datasetId] });
@@ -268,7 +287,8 @@ function ScheduleRow({ schedule, datasetId, canEdit, editRefusal, defaults }: {
         mutationFn: () => updateSchedule(datasetId, schedule.id, { ...schedule, enabled: !schedule.enabled }),
         onSuccess: refresh,
     });
-    const run = useMutation({ mutationFn: () => runSchedule(datasetId, schedule.id), onSuccess: refresh });
+    // Run now (false), or Run on this server (true): `run.variables` says which the result is of.
+    const run = useMutation({ mutationFn: (onServer: boolean) => runSchedule(datasetId, schedule.id, onServer), onSuccess: refresh });
     const remove = useMutation({ mutationFn: () => deleteSchedule(datasetId, schedule.id), onSuccess: refresh });
     const error = toggle.error ?? run.error ?? remove.error;
     const zone = schedule.timezone;
@@ -309,9 +329,16 @@ function ScheduleRow({ schedule, datasetId, canEdit, editRefusal, defaults }: {
             </div>}
             {offered && !editing && (
                 <div className="mt-1 flex flex-wrap justify-end gap-3 text-xs">
-                    <button data-testid="schedule-run-now" className="underline hover:text-white text-zinc-300 disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:text-zinc-300" disabled={run.isPending || !canEdit} title={editRefusal} onClick={() => run.mutate()}>
-                        {run.isPending ? 'Starting…' : 'Run now'}
+                    <button data-testid="schedule-run-now" className="underline hover:text-white text-zinc-300 disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:text-zinc-300" disabled={run.isPending || !canEdit} title={editRefusal} onClick={() => run.mutate(false)}>
+                        {run.isPending && !run.variables ? 'Starting…' : 'Run now'}
                     </button>
+                    {!review && runOnServerRefusal ? (
+                        <span className="text-zinc-400" data-testid="schedule-run-on-server-refusal">{runOnServerRefusal}</span>
+                    ) : !review && canRunOnServer && !confirmOnServer && (
+                        <button data-testid="schedule-run-on-server" className="underline hover:text-white text-zinc-300 disabled:opacity-60" disabled={run.isPending} onClick={() => setConfirmOnServer(true)}>
+                            Run on this server
+                        </button>
+                    )}
                     <button data-testid="schedule-edit" className="underline hover:text-white text-zinc-300 disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:text-zinc-300" disabled={!canEdit} title={editRefusal} onClick={() => setEditing(true)}>Edit</button>
                     {confirmDelete ? (
                         <span className="flex gap-2">
@@ -322,17 +349,33 @@ function ScheduleRow({ schedule, datasetId, canEdit, editRefusal, defaults }: {
                     ) : (
                         <button data-testid="schedule-delete" className="underline hover:text-white text-zinc-300 disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:text-zinc-300" disabled={!canEdit} title={editRefusal} onClick={() => setConfirmDelete(true)}>Delete</button>
                     )}
+                    {!review && canRunOnServer && !runOnServerRefusal && confirmOnServer && (
+                        <span className="flex basis-full flex-wrap justify-end gap-2">
+                            <span className="text-zinc-300">{RUN_ON_SERVER_QUESTION}</span>
+                            <button
+                                data-testid="schedule-run-on-server-confirm"
+                                className="underline text-cyan-300"
+                                disabled={run.isPending}
+                                onClick={() => { setConfirmOnServer(false); run.mutate(true); }}
+                            >
+                                Run on this server
+                            </button>
+                            <button className="underline text-zinc-300" onClick={() => setConfirmOnServer(false)}>Cancel</button>
+                        </span>
+                    )}
                 </div>
             )}
             {run.data && (
                 <p className="mt-1 text-xs text-zinc-400" role="status">
-                    {run.data.created ? 'Queued; it shows under Running.'
-                        : review ? 'A review of this dataset is already queued or running.' : 'A re-fit of this map is already queued or running.'}
+                    {runResult(run.data, { review, onServer: !!run.variables })}
                 </p>
+            )}
+            {run.data?.warning && (
+                <p className="mt-1 text-xs text-amber-200" data-testid="schedule-run-warning">{run.data.warning}</p>
             )}
             {error && <p className="mt-1 text-xs text-red-300" role="alert">{error.message}</p>}
             {editing && (
-                <ScheduleForm datasetId={datasetId} schedule={schedule} defaults={defaults} fields={[schedule.target]} onDone={() => setEditing(false)} />
+                <ScheduleForm datasetId={datasetId} schedule={schedule} defaults={defaults} fields={[schedule.target]} onDone={() => setEditing(false)} refitWarning={refitWarning} />
             )}
         </li>
     );
@@ -373,6 +416,9 @@ export function DatasetSchedules({ datasetId, level = null }: { datasetId: numbe
     const available = (fields.data ?? []).filter(field => !field.includes('_patch_') && !scheduled.has(field));
     // The index review is an administrator's tool; one schedule per dataset.
     const canReview = isAdmin && !schedules.data.items.some(item => item.job_type === 'index_review');
+    // Shown to who can use the controls it is about (edit in the dataset), as the server says it.
+    const warning = standingWarning(schedules.data, canEdit);
+    const refitWarning = canEdit ? schedules.data.refit_warning : null;
     return (
         <div data-testid="dataset-schedules">
             <div className="flex items-center justify-between">
@@ -383,6 +429,7 @@ export function DatasetSchedules({ datasetId, level = null }: { datasetId: numbe
                     </button>
                 )}
             </div>
+            {warning && <RefitWarning text={warning} />}
             {adding && (
                 fields.isLoading ? <p className="text-sm text-zinc-500">Loading maps…</p>
                     : fields.isError ? (
@@ -398,6 +445,7 @@ export function DatasetSchedules({ datasetId, level = null }: { datasetId: numbe
                             canReview={canReview}
                             reviewDefaults={schedules.data.review_defaults}
                             onDone={() => setAdding(false)}
+                            refitWarning={refitWarning}
                         />
                     ) : (
                         <p className="mt-2 text-sm text-zinc-400" data-testid="schedule-nothing-to-add">
@@ -418,6 +466,9 @@ export function DatasetSchedules({ datasetId, level = null }: { datasetId: numbe
                             canEdit={schedule.job_type === 'index_review' ? isAdmin : canEdit}
                             editRefusal={schedule.job_type === 'index_review' ? undefined : editRefusal}
                             defaults={schedules.data.defaults}
+                            refitWarning={refitWarning}
+                            canRunOnServer={isAdmin && !!schedules.data.can_run_on_server}
+                            runOnServerRefusal={isAdmin ? schedules.data.run_on_server_refusal : null}
                         />
                     ))}
                 </ul>
