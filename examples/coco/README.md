@@ -92,7 +92,7 @@ stops with a clear error on 403. No side asset service is needed.
 |---|---|
 | Instance boxes | `detections`: normalized `Detection` boxes labelled with the category name; `annotation_id`, `supercategory`, `area` and the boolean `is_crowd` on each label for element filters (COCO's category number and 0/1 `iscrowd` are not kept beside them) |
 | Polygon segmentations | `polygons`: closed, filled `Polygon` with all disconnected rings and normalized coordinates; `annotation_id` links it to its detection, which holds the annotation's facts |
-| Crowd RLE (also non-crowd RLE, if present) | Independent `Segmentation` fields `crowd_mask_000`, etc.; indexed PNG masks linked to the matching detection; overlapping masks are never flattened together |
+| Crowd RLE (also non-crowd RLE, if present) | `masks`: one list of `InstanceMask`, each with its category `label`, `detection_id` (its detection) and `is_crowd`; each mask's own black-and-white PNG, so overlapping masks are never flattened together; `mask_count` counts them |
 | Person poses | `keypoints`: every person annotation, including zero-visible-point records; per labelled point its joint name (`names`) and whether it is seen (`visible`: COCO's v=2) or only labelled behind something (v=1); `annotation_id` links it to the person's detection. The raw COCO record is not copied |
 | Visible pose skeleton | `skeletons`: one two-point open polyline per visible bone; visibility=0 points are omitted from rendering, visibility=1 occluded points remain |
 | Captions | `captions`: one searchable text, a caption per line (usually five, occasionally more) |
@@ -101,9 +101,8 @@ stops with a clear error on 403. No side asset service is needed.
 | Class facets | Native, indexed arrays `class_names`, `supercategory_names` (not repeated as metadata lists) |
 | Embeddings | Inline normalized CLIP vectors in `clip` (or `--field-name`); model registered for matching text-tower search |
 
-All label IDs are deterministic. Mask slots are per-image overlay positions, not
-class IDs; `labels` records each slot's class. The current frontend draws keypoints
-as dots, hence the separate skeleton polylines. Dataset segmentation settings assign distinct slot colors and class hover names.
+All label IDs are deterministic. The current frontend draws keypoints
+as dots, hence the separate skeleton polylines.
 
 ## Run
 

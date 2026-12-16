@@ -34,12 +34,15 @@ def verify_objects(client, dataset_name, expected_count, kind):
     first_page = client.query_samples(dataset_id, limit=1)
     parents, objects = {}, []
     checked_media: Counter[str] = Counter()
-    config = client.get_dataset_by_id(dataset_id).get('segmentation_config') or {}
 
-    def fetch(sample_id, field='filepath', thumbnail=False):
+    def fetch(sample_id, field='filepath', element=None, thumbnail=False):
         response = client.session.get(
             f'{client.base_url}/samples/{sample_id}/media',
-            params={'field': field, **({'w': 256} if thumbnail else {})},
+            params={
+                'field': field,
+                **({'element': element} if element is not None else {}),
+                **({'w': 256} if thumbnail else {}),
+            },
             timeout=30,
         )
         response.raise_for_status()
@@ -55,13 +58,13 @@ def verify_objects(client, dataset_name, expected_count, kind):
         else ('attribution', 'license', 'license_url', 'source_url', 'rotation')
     )
     list_fields = (
-        ('detections', 'polygons', 'keypoints', 'skeletons')
+        ('detections', 'polygons', 'keypoints', 'skeletons', 'masks')
         if kind == 'coco'
         else (
             'detections',
             'positive_labels',
             'points',
-            'mask_instances',
+            'masks',
             'relationships',
         )
     )
@@ -104,8 +107,8 @@ def verify_objects(client, dataset_name, expected_count, kind):
                 # A list field never set comes back null: no list.
                 values = sample.get('array_fields', {}).get(field, sample.get(field)) or []
                 assert all(isinstance(x, str) for x in values)
-            for instance in metadata.get('mask_instances', []):
-                assert any(d['id'] == instance['detection_id'] for d in metadata['detections'])
+            for mask in metadata.get('masks', []):
+                assert any(d['id'] == mask['detection_id'] for d in metadata['detections'])
             fetch(sample['id'])
             checked_media['images'] += 1
 
@@ -120,25 +123,20 @@ def verify_objects(client, dataset_name, expected_count, kind):
                 values = sample.get('array_fields', {}).get(field, sample.get(field)) or []  # null: never set
                 if values:
                     arrays.setdefault(field, values[0])
-            for field, value in metadata.items():
-                if isinstance(value, dict) and 'maskPath' in value:
-                    assert stored(value['maskPath']), value['maskPath']
-                    assert config['mask_targets'][field] == {**config['mask_targets'][field], **value['mask_targets']}
-                    assert all(
-                        pixel in config['color_scheme']['fields'][field]['idColors'] for pixel in value['mask_targets']
-                    )
-                    response = fetch(sample['id'], f'{field}.maskPath')
-                    with Image.open(io.BytesIO(response.content)) as mask:
-                        pixels = set(mask.getdata()) - {0}
-                        assert all(str(pixel) in config['mask_targets'][field] for pixel in pixels)
-                    checked_media['masks'] += 1
-                    counts[field] += 1
-                    media.setdefault('mask', (sample['id'], f'{field}.maskPath'))
-                    if metadata.get('rotation'):
-                        media.setdefault('rotated_mask', (sample['id'], f'{field}.maskPath'))
-            media.setdefault('image', (sample['id'], 'filepath'))
+            for mask in metadata.get('masks', []):
+                assert stored(mask['maskPath']), mask['maskPath']
+                response = fetch(sample['id'], 'masks.maskPath', mask['id'])
+                # It decodes. Not that it has pixels: a few of Open Images' own mask files are empty.
+                with Image.open(io.BytesIO(response.content)) as picture:
+                    picture.load()
+                checked_media['masks'] += 1
+                where = (sample['id'], 'masks.maskPath', mask['id'])
+                media.setdefault('mask', where)
+                if metadata.get('rotation'):
+                    media.setdefault('rotated_mask', where)
+            media.setdefault('image', (sample['id'], 'filepath', None))
             if metadata.get('rotation'):
-                media.setdefault('rotated_image', (sample['id'], 'filepath'))
+                media.setdefault('rotated_image', (sample['id'], 'filepath', None))
             if metadata['captions']:
                 caption = metadata['captions'].split('\n')[0][:40]
         after_id = page['items'][-1]['id']
@@ -193,15 +191,15 @@ def verify_objects(client, dataset_name, expected_count, kind):
         assert all(p['x'] is not None and p['y'] is not None for p in points)
         coordinates[field] = len(points)
     media_status = {}
-    for label, (sample_id, field) in media.items():
-        response = fetch(sample_id, field)
+    for label, (sample_id, field, element) in media.items():
+        response = fetch(sample_id, field, element)
         media_status[label] = {
             'status': response.status_code,
             'bytes': len(response.content),
             'redirects': len(response.history),
         }
         if label in ('image', 'rotated_image'):
-            thumbnail = fetch(sample_id, field, thumbnail=True)
+            thumbnail = fetch(sample_id, field, element, thumbnail=True)
             media_status[f'{label}_thumbnail'] = {
                 'status': thumbnail.status_code,
                 'bytes': len(thumbnail.content),
