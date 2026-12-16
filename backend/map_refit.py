@@ -1563,9 +1563,10 @@ async def expire_unclaimed_fits(pool) -> int:
 
 
 async def sweep(pool, store: Optional[LocalArtifactStore] = None) -> int:
-    """Delete work folders of finished re-fits and model files that are neither current nor owned by an
-    unfinished re-fit (replaced models, failed or cancelled fits, deleted datasets). Returns the count.
-    Files are listed before the database is read, so a re-fit that starts meanwhile keeps its files."""
+    """Delete work folders of jobs that are not unfinished, whatever their kind (a finished re-fit's; a run of image
+    metrics' units, contract g14b 7.9), and model files that are neither current nor owned by an unfinished re-fit
+    (replaced models, failed or cancelled fits, deleted datasets). Returns the count. Files are listed before the
+    database is read, so a job that starts meanwhile keeps its files."""
     store = store or LocalArtifactStore()
     work = store.work_jobs()
     models = list(store.models())
@@ -1577,8 +1578,8 @@ async def sweep(pool, store: Optional[LocalArtifactStore] = None) -> int:
         rows = await connection.fetch(
             """SELECT NULL::uuid AS job_id, model_id FROM embedding_map_state WHERE model_id IS NOT NULL
                UNION ALL
-               SELECT id, (checkpoint->>'model_id')::uuid FROM jobs
-               WHERE kind=$1 AND state IN ('queued','running')""",
+               SELECT id, CASE WHEN kind=$1 THEN (checkpoint->>'model_id')::uuid END FROM jobs
+               WHERE state IN ('queued','running')""",
             KIND,
         )
     owned = {row['job_id'] for row in rows if row['job_id'] is not None}

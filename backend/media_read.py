@@ -328,6 +328,68 @@ async def file_bytes(
     return body, content_type
 
 
+def once_a_bucket(rules: Rules = DEFAULT_RULES) -> Rules:
+    """`rules` whose routing of a bucket (storage.route_s3_bucket: a read of the storage configurations) is made once
+    for each bucket, for the many samples of one dataset located at once (an offer of image metrics, a worker's
+    links)."""
+    routes: dict[str, Optional[StorageRoute]] = {}
+
+    async def route(dataset_id: int, bucket: str, source: Any = None) -> Optional[StorageRoute]:
+        if bucket not in routes:
+            routes[bucket] = await (rules.route or route_s3_bucket)(dataset_id, bucket, source)
+        return routes[bucket]
+
+    return Rules(resolve=rules.resolve, route=route, backend=rules.backend)
+
+
+async def links(
+    dataset_id: int,
+    paths: dict[int, str],
+    seconds: int,
+    *,
+    source: Any = None,
+    rules: Rules = DEFAULT_RULES,
+) -> dict[int, tuple[str, int]]:
+    """A link for each sample's file (by sample id) that a compute worker may read without the server (contract
+    g14b, 8.3), as (address, seconds to live), by the path rules (locate): an object whose storage can sign gets a
+    link signed for its own bucket and key with the keys and region of the configuration that serves it, living at
+    most `seconds` and never past those keys' expiry; a public bucket's object its plain address with `seconds`. The
+    others are left out, to be read through the server: a local file, gcs, storage without S3, a path the rules
+    refuse, and an object no link could be made for. The configurations are read once a bucket."""
+    once = once_a_bucket(rules)
+    signers: dict[StorageRoute, Any] = {}
+    signing: list[tuple[int, Any, str, str]] = []
+    for sample_id, path in paths.items():
+        try:
+            target = await locate(dataset_id, path, source=source, rules=once)
+        except MediaReadError:
+            continue
+        if not isinstance(target, S3Object):
+            continue
+        if target.route not in signers:
+            backend = await (rules.backend or backend_for_route)(target.route, source)
+            get_signer = getattr(backend, 'get_signer', None)
+            try:
+                signers[target.route] = None if get_signer is None else await get_signer()
+            except Exception:  # its client could not be made: its objects go through the server
+                signers[target.route] = None
+        if signers[target.route] is not None:
+            signing.append((sample_id, signers[target.route], target.bucket, target.key))
+
+    def sign() -> dict[int, tuple[str, int]]:
+        made = {}
+        for sample_id, signer, bucket, key in signing:
+            try:
+                link = signer.link(bucket, key, seconds)
+            except Exception:  # the keys could not be had or refreshed: that sample goes through the server
+                link = None
+            if link is not None:
+                made[sample_id] = link
+        return made
+
+    return await asyncio.to_thread(sign) if signing else {}
+
+
 class S3ObjectFile(io.RawIOBase):
     """An S3 object as a seekable file read by byte ranges, so Pillow reads an image's header without the whole object
     (a PNG's header is in its first bytes; a TIFF's directory can be anywhere in the file). A storage error is a

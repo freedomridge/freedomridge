@@ -320,17 +320,18 @@ async def waiting_jobs(pool, settings) -> list:
     )
 
 
-async def free_workers(pool, waiting: list) -> int:
+async def free_workers(pool, waiting: list, kinds=None) -> int:
     """Online compute workers without a job that could claim one of the `waiting` jobs, by the claim route's rules
     (routers/workers.py): an active admin's worker takes any job, a power user's only a job on a dataset its owner
-    may edit. A power user's own worker mustn't hold back a machine for a job it can never take."""
+    may edit. A power user's own worker mustn't hold back a machine for a job it can never take. Workers registered
+    for one of `kinds` (the launcher's, WORKER_KINDS, unless named: image metrics asks for its own)."""
     workers = await pool.fetch(
         """SELECT w.user_id, u.role FROM workers w JOIN users u ON u.id = w.user_id
            WHERE w.placement = 'compute' AND w.current_job_id IS NULL
              AND w.heartbeat_at > clock_timestamp() - interval '60 seconds'
              AND (NOT w.capabilities ? 'kinds' OR w.capabilities->'kinds' ?| $1::text[])
              AND u.is_active AND u.role IN ('admin', 'power_user')""",
-        list(WORKER_KINDS),
+        list(WORKER_KINDS if kinds is None else kinds),
     )
     dataset_ids = sorted({row['dataset_id'] for row in waiting if row['dataset_id'] is not None})
     free = 0

@@ -1516,6 +1516,7 @@ MACHINE = {
     ('POST', '/api/workers/{worker_id}/jobs/{job_id}/complete'): 'a compute worker token',
     ('POST', '/api/workers/{worker_id}/jobs/{job_id}/fail'): 'a compute worker token',
     ('POST', '/api/workers/{worker_id}/jobs/{job_id}/release'): 'a compute worker token',
+    ('POST', '/api/workers/{worker_id}/jobs/{job_id}/links'): 'a compute worker token',
     ('PUT', '/api/workers/{worker_id}/jobs/{job_id}/files/{name}'): 'a compute worker token',
     ('POST', '/api/follower/leave'): "a follower token, allowed by the admin's subscription",
     ('POST', '/api/follower/return'): "a follower token, allowed by the admin's subscription",
