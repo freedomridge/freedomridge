@@ -970,7 +970,7 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
     // Fetch schema to get available metadata fields and polygon labels
     const { data: schema } = useQuery({
         queryKey: ['dataset-schema', dataset.id],
-        queryFn: () => getDatasetSchema(dataset.id)
+        queryFn: async () => (await getDatasetSchema(dataset.id)).fields
     });
 
     // Filter for filepath fields that aren't already selected

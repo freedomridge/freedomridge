@@ -8,6 +8,14 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ### Fixed
 
+- **An open dataset page follows a field's kind without a reload**
+  ([JOBS.md](docs/architecture/JOBS.md#dataset-indicator)). A field written from elsewhere (the SDK, another tab) while
+  the page was open never showed in its sidebar; class probabilities, boxes or masks written just as a statistics run
+  started showed no Overlays row; and class probabilities rewritten as a classification kept their old kind, each
+  until a reload. Now the page notices within about five seconds and asks again for its fields and opened sections:
+  the Overlays row appears or goes, the type shown changes, a new field is listed, and the filters and opened sections
+  stay. The grid still shows the samples it opened with (an open page does not follow samples written elsewhere), and
+  writes of values and statistics runs cost an open page no request.
 - **A dataset's Job history and the Background jobs on System status no longer count a job's steps as attempts.** A
   job that runs in steps, such as image metrics or updating statistics, is picked up once a step, so a healthy run
   read "19 attempts", which looked like trouble. That count is no longer shown. A job that is trying again after a

@@ -347,6 +347,29 @@ and waiting work, including cancellation requests and retry delays. Maintenance 
 not a warning. A failed status read says status is unavailable rather than pretending
 there is no work; it does not block dataset use.
 
+The same poll keeps an open dataset page's fields current. Each answer carries the dataset's `fields_digest`
+(`backend/fields_digest.py`): a short text that changes exactly when what its fields' kinds are made of changes, that
+is every field's name, registered type, display type and whether it is indexed (a mirror's own `@local.` fields too),
+and the names in each overlay record (boxes, masks, class probabilities and the rest; a record not yet published has
+none). Nothing that moves with values is in it: no counts, ranges, value lists or times, and not whether a field has
+statistics yet. Every `POST /api/datasets/{id}/field-stats` answer (the sidebar's fields, an opened section's facets,
+streamed or not) carries the same digest in its `X-Fields-Digest` header, read before anything the answer shows, so
+it is never newer than the answer; only the sidebar answer's own first scan of the overlay records a dataset never
+published comes before it, so a first open's header already holds them. When a poll's digest differs from the one the
+sidebar's fields came with, the page asks again for those fields with its opened sections' facets, and for the
+dataset settings' field list, and nothing else: not the grid's samples, the counts, the map or the embeddings. So a
+field written from elsewhere (the SDK, another tab), an overlay kind a statistics run adds or takes away, or a type,
+display type or index changed in another tab reaches an open page within one poll, without a reload; the opened
+sections, filters and selection stay. The page remembers the polled digests it asked for, so an answer that keeps
+disagreeing costs one request, not one a poll, and forgets them all once its newest poll and its fields agree, so a
+kind that changes back and forth is asked for each time. A poll or a fields answer without a digest (an older server, a
+proxy that drops the header) is not compared. Writes of values, update-mode writes of the same fields and statistics
+runs leave the digest as it was, so continuous ingest into a fixed set of fields costs an open page no field request.
+A field's first statistics are not in the digest either. A number written with new samples comes with its range,
+but one a sample's edit or a bulk set brings is "Statistics pending" until the statistics count it: a page that
+lists it before then shows it so until it next asks for its fields (a filter change, its own edits, a refreshing
+job's end, a kind change).
+
 Expired leases read as stalled, not running, even if no worker is alive to reap them.
 The database supplies stalled and retry-delayed flags, so browser clock skew cannot
 change those labels. The response contains only public progress and display state,

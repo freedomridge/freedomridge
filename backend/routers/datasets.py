@@ -120,6 +120,7 @@ from ..assistant.rule import NEW_DATASET_CLOSED_SQL
 from ..database import db
 from ..dataset_creation import blockers_message, creation_blockers, refusal_message
 from ..diskspace import INGEST_ROW_BYTES, require_free_space
+from ..fields_digest import fields_digest
 from ..models import Dataset, Sample
 from ..request_limits import guest_heavy
 from ..security import private_guest, production
@@ -941,31 +942,72 @@ class FieldStatsRequest(BaseModel):
 async def get_dataset_field_stats_post(id: int, request: FieldStatsRequest, http_request: Request):
     """
     POST version of get_dataset_field_stats to handle large filter payloads.
+
+    Every answer carries the dataset's fields digest (X-Fields-Digest, backend/fields_digest.py), read before anything
+    the answer reads: a write meanwhile makes it older than the answer, which costs the page one more asking, never
+    newer, which would hide that write's change from the page for good. Only the sidebar answer's own publication of
+    the overlay records a dataset never had comes before it (_publish_first_records), so that a first open's header
+    holds them and its next poll asks nothing more; that scan is part of the answer's work, stopped when the reader
+    leaves.
     """
+    headers: Dict[str, str] = {}
     known_broad = None if request.breadth is None else request.breadth == 'broad'
     if request.fields is not None:
+        headers['X-Fields-Digest'] = await fields_digest(db, id)
         # A missing dataset is a 404 and a malformed filter a 400 for the whole facet request, as on
         # main, not an error on each field; a stream must know before it starts.
         await _check_facet_request(id, request.filters)
         if request.stream:
-            return await _stream_field_facets(id, request.filters, request.lightning_mode, request.fields, known_broad)
+            streamed = await _stream_field_facets(
+                id,
+                request.filters,
+                request.lightning_mode,
+                request.fields,
+                known_broad,
+            )
+            streamed.headers.update(headers)  # sent before the body is made
+            return streamed
     report: Dict[str, Any] = {}
-    result = await _cancel_on_disconnect(
-        http_request,
-        _get_dataset_field_stats_impl(
+
+    async def answer() -> Any:
+        scanned: Dict[str, List[str]] = {}
+        if request.fields is None:
+            scanned = await _publish_first_records(id)
+            headers['X-Fields-Digest'] = await fields_digest(db, id)
+        return await _get_dataset_field_stats_impl(
             id,
             request.filters,
             request.lightning_mode,
             request.fields,
             known_broad=known_broad,
             report=report,
-        ),
-    )
-    if 'breadth' not in report or isinstance(result, Response):
+            scanned=scanned,
+        )
+
+    result = await _cancel_on_disconnect(http_request, answer())
+    if isinstance(result, Response):
         return result
-    # The lightning sidebar request's breadth decision, for the same filter's facet request (above).
-    breadth = {True: 'broad', False: 'selective', None: 'undecided'}[report['breadth']]
-    return JSONResponse(jsonable_encoder(result), headers={'X-Filter-Breadth': breadth})
+    if 'breadth' in report:
+        # The lightning sidebar request's breadth decision, for the same filter's facet request (above).
+        headers['X-Filter-Breadth'] = {True: 'broad', False: 'selective', None: 'undecided'}[report['breadth']]
+    return JSONResponse(jsonable_encoder(result), headers=headers)
+
+
+async def _publish_first_records(id: int) -> Dict[str, List[str]]:
+    """The sidebar's first scan (label_fields.discover_fields) of each overlay record the dataset has not published,
+    made before the answer's digest is read; what each scan found, by record. A record it published is read back by
+    the answer after the digest. One it found but could not publish (a dataset being deleted, readable to the end, or
+    sealed while it scanned) is answered with what it found, as on main, and not scanned a second time: names of a
+    record that stays unpublished are no digest fact (the digest has none for it). One it did not scan (out of time, a
+    full refresh running) found nothing."""
+    published = await db.fetch(
+        'SELECT field_name FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = ANY($2::text[]) '
+        'AND unique_values IS NOT NULL',
+        id,
+        list(DISCOVERY_TYPES),
+    )
+    unpublished = sorted(set(DISCOVERY_TYPES) - {row['field_name'] for row in published})
+    return dict(zip(unpublished, await asyncio.gather(*[discover_fields(db.pool, id, cache) for cache in unpublished])))
 
 
 async def _check_facet_request(id: int, filter_obj: Optional[Dict[str, Any]]) -> None:
@@ -1764,6 +1806,7 @@ async def _get_dataset_field_stats_impl(
     emit: Optional[Callable[[Dict[str, Any]], None]] = None,
     report: Optional[Dict[str, Any]] = None,
     brief: bool = False,
+    scanned: Optional[Dict[str, List[str]]] = None,
 ):
     """Sidebar field schema with per-field facet provenance (see _LIGHTNING_SIDEBAR_BUDGET_S).
 
@@ -1776,6 +1819,8 @@ async def _get_dataset_field_stats_impl(
     (the rest at the end). Its selectivity probe runs once, when a field first needs it (a promoted
     MIN/MAX never does), and not at all when `known_broad` brings the sidebar request's decision.
     `report` receives the lightning sidebar request's decision as `breadth` (None: undecided).
+    `scanned`: what the caller's scan found just before, by overlay record (_publish_first_records); a record still
+    not published is answered with that instead of scanned again.
     """
     loop = asyncio.get_running_loop()
     wanted = None if fields is None else set(fields)
@@ -2047,7 +2092,10 @@ async def _get_dataset_field_stats_impl(
             return []
 
     async def get_or_cache_discovery(cache: str) -> List[str]:
-        return await discover_fields(db.pool, id, cache, get_cached_stat(cache))
+        cached = get_cached_stat(cache)
+        if scanned is not None and cache in scanned and (cached is None or cached['unique_values'] is None):
+            return scanned[cache]  # the caller's scan just now, which could not publish it (_publish_first_records)
+        return await discover_fields(db.pool, id, cache, cached)
 
     @with_record
     async def compute_filtered_segmentation_labels() -> List[str]:

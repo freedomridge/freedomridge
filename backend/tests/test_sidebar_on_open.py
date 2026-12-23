@@ -161,7 +161,10 @@ def test_opened_field_fills_in_under_the_unchanged_gates(registry_database, monk
             datasets.FieldStatsRequest(filters=SELECTIVE, fields=['score', 'color']),
             client(),
         )
-        assert {field['name']: field['provenance'] for field in response} == {'score': 'exact', 'color': 'exact'}
+        assert {field['name']: field['provenance'] for field in json.loads(response.body)} == {
+            'score': 'exact',
+            'color': 'exact',
+        }
 
         # Lightning-off stays eager: one request computes every facet, even on a broad set.
         eager = by_name(await datasets._get_dataset_field_stats_impl(1, BROAD, lightning_mode=False))

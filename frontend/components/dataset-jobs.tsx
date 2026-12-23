@@ -89,7 +89,8 @@ function CancelJob({ job, datasetId }: { job: ActiveDatasetJob; datasetId: numbe
     );
 }
 
-export function DatasetJobs({ datasetId, onShowHistory }: { datasetId: number; onShowHistory?: () => void }) {
+// `fieldsDigest`: the digest the page's sidebar fields came with (X-Fields-Digest), when the page has them.
+export function DatasetJobs({ datasetId, onShowHistory, fieldsDigest }: { datasetId: number; onShowHistory?: () => void; fieldsDigest?: string | null }) {
     const queryClient = useQueryClient();
     const [cursors, setCursors] = useState<string[]>([]);
     const cursor = cursors.at(-1);
@@ -128,6 +129,25 @@ export function DatasetJobs({ datasetId, onShowHistory }: { datasetId: number; o
         }
         hadBulk.current = watched;
     }, [watched, datasetId, queryClient]);
+    // A field's kind changed since the sidebar's fields were read (written from elsewhere, or decided by statistics):
+    // the poll's digest differs from theirs. Ask again for what a field's kind feeds, the sidebar's fields and opened
+    // sections and the settings' field list, and nothing else. The polled digests asked for are remembered, so an
+    // answer that keeps disagreeing costs one asking, not one a poll; all are forgotten once the newest poll and the
+    // fields agree, which this notices whichever of the two came last (a poll's answer or the fields' answer).
+    // Without both digests (an older server, a proxy that drops the header) nothing is compared.
+    const polledDigest = jobs.data?.fields_digest;
+    const askedFor = useRef(new Set<string>());
+    useEffect(() => {
+        if (!polledDigest || !fieldsDigest) return;
+        if (polledDigest === fieldsDigest) {
+            askedFor.current.clear();
+            return;
+        }
+        if (askedFor.current.has(polledDigest)) return;
+        askedFor.current.add(polledDigest);
+        queryClient.invalidateQueries({ queryKey: ['schema', datasetId] });
+        queryClient.invalidateQueries({ queryKey: ['dataset-schema', datasetId] });
+    }, [polledDigest, fieldsDigest, datasetId, queryClient]);
     const recent = useQuery({
         queryKey: ['dataset-job-history', datasetId, undefined],
         queryFn: () => getDatasetJobHistory(datasetId),

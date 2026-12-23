@@ -5,7 +5,7 @@ import { toggleOverlayField } from '@/lib/labels';
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import type { Feature, Polygon } from 'geojson';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ApiError, isRescoringRefusal, getSamples, getDatasetSchema, getDataset, getEmbeddingFields, searchSimilar, searchByImage, searchObjectToPatches, setClassRule, sampleDuplicates, notifySamplesMutated, createSelectionToken, getView, getWorkingView, parseFilterQuery, formatFilterQuery, FilterQueryProblem, listConcepts, type Filters, type Sample, type SchemaField, type ComplexFilter, type ViewStage } from '@/lib/api';
+import { ApiError, isRescoringRefusal, getSamples, getDatasetSchema, getDataset, getEmbeddingFields, searchSimilar, searchByImage, searchObjectToPatches, setClassRule, sampleDuplicates, notifySamplesMutated, createSelectionToken, getView, getWorkingView, parseFilterQuery, formatFilterQuery, FilterQueryProblem, listConcepts, type Filters, type Sample, type SchemaField, type DatasetSchemaAnswer, type ComplexFilter, type ViewStage } from '@/lib/api';
 import { conceptNames, describeFilter, convertSimpleFiltersToComplex, stageOfFilter, workingViewStages } from '@/lib/filter-utils';
 import { filterHasConcept, missingConceptsNotice, sealedValuesNotice, withConceptChips, withoutMissingConcepts, withoutSealedValues } from '@/lib/filter-query';
 import { copyLink, datasetAddress, datasetLink, decodeStages, joinQueryParts, LinkError, mayBeText, UNKNOWN_WORKING_VIEW_NOTICE, type DatasetLink } from '@/lib/links';
@@ -561,7 +561,7 @@ function DatasetPageContent() {
         [globalFilters, previewedSelections, hasObjects],
     );
 
-    const { data: schema, isLoading: schemaLoading, isPlaceholderData: schemaIsPrevious } = useQuery<SchemaField[]>({
+    const { data: schemaAnswer, isLoading: schemaLoading, isPlaceholderData: schemaIsPrevious, isFetching: schemaFetching } = useQuery<DatasetSchemaAnswer>({
         queryKey: ['schema', datasetId, schemaFilters, lightningMode],
         queryFn: ({ signal }) => getDatasetSchema(datasetId!, schemaFilters, lightningMode, signal),
         enabled: !!datasetId && !linkPending,  // not for the saved filters a link is about to replace
@@ -576,8 +576,9 @@ function DatasetPageContent() {
         // applying a filter changes the queryKey, and without this every consumer
         // (sidebar, stage editor field types/operators) sees schema=[] until the slow
         // filtered field-stats call returns.
-        placeholderData: (prev: SchemaField[] | undefined) => prev,
+        placeholderData: (prev: DatasetSchemaAnswer | undefined) => prev,
     });
+    const schema = schemaAnswer?.fields;
 
     // Per-field overlay display config (heatmap colormap/range/opacity), keyed by field
     // name, derived from the schema and passed to the renderers (grid composite URL +
@@ -1709,7 +1710,10 @@ function DatasetPageContent() {
     return (
         <div className="h-screen flex flex-col bg-zinc-950">
             <Header />
-            {dataset && datasetId != null && <DatasetJobs key={datasetId} datasetId={datasetId} onShowHistory={() => setIsJobHistoryOpen(true)} />}
+            {/* The digest the sidebar's fields came with, for the key in use (not the previous key's, shown meanwhile),
+                once no newer answer for it is on its way (the page's own edits ask for one): the jobs poll's differs
+                from it once a field's kind changed. */}
+            {dataset && datasetId != null && <DatasetJobs key={datasetId} datasetId={datasetId} onShowHistory={() => setIsJobHistoryOpen(true)} fieldsDigest={schemaIsPrevious || schemaFetching ? undefined : schemaAnswer?.digest} />}
             {dataset?.deleting && <DatasetDeletion dataset={dataset} />}
 
             {/* Sub-header: the dataset, its draft (not yet applied) filters, and its tools */}

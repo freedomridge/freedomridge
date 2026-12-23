@@ -78,6 +78,7 @@ def api(monkeypatch):
         pool=object(),
         fetchrow=AsyncMock(return_value=job_row()),
         fetch=AsyncMock(return_value=[]),
+        fetchval=AsyncMock(return_value='0' * 32),  # the fields digest the active list carries
     )
     allowed = AsyncMock(return_value={'id': 1})
     cancellation = AsyncMock(return_value=job_row(cancel_requested=True, state='cancelled'))

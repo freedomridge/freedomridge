@@ -95,6 +95,9 @@ export interface ActiveDatasetJobs {
     resuming: ActiveDatasetJob[];
     waiting: ActiveDatasetJob[];
     next_cursor: string | null;
+    // What the dataset's fields' kinds are made of now; differs from the digest of the fields a page shows once a
+    // field's kind changed (DatasetJobs asks for them again).
+    fields_digest?: string;
 }
 
 export async function getActiveDatasetJobs(datasetId: number, cursor?: string): Promise<ActiveDatasetJobs> {
@@ -1933,9 +1936,16 @@ export async function getSampleStats(datasetId: number, sampleIds?: number[]): P
     return res.json();
 }
 
+// A fields answer, with the fields digest it came with (X-Fields-Digest; null from a server without it), which the
+// page compares with its jobs poll's.
+export interface DatasetSchemaAnswer {
+    fields: SchemaField[];
+    digest: string | null;
+}
+
 export async function getDatasetSchema(
     id: number, filters?: ComplexFilter, lightningMode: boolean = true, signal?: AbortSignal,
-): Promise<SchemaField[]> {
+): Promise<DatasetSchemaAnswer> {
     // Use fast field-stats endpoint
     // For PROMOTED fields: backend computes filtered min/max based on current filters
     // For NON-PROMOTED fields: backend returns cached global min/max
@@ -1954,7 +1964,7 @@ export async function getDatasetSchema(
     const breadth = res.headers.get('X-Filter-Breadth');
     if (breadth === 'broad' || breadth === 'selective') rememberBreadth(facetKey(id, filters), breadth);
     else if (lightningMode) knownBreadth.delete(facetKey(id, filters));  // undecided now: forget a stale answer
-    return res.json();
+    return { fields: await res.json(), digest: res.headers.get('X-Fields-Digest') };
 }
 
 const facetKey = (id: number, filters: ComplexFilter | undefined) => JSON.stringify([id, filters ?? null]);

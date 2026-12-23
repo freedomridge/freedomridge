@@ -26,6 +26,7 @@ from ..access import (
 )
 from ..assistant.identity import assistant_door
 from ..database import db
+from ..fields_digest import fields_digest
 from ..index_actions import public_message
 from ..job_heartbeat import COMPUTE_LEFT_TO_WORKERS
 from ..job_queue import (
@@ -187,6 +188,9 @@ class ActiveJobPage(BaseModel):
     resuming: list[ActiveJobStatus]
     waiting: list[ActiveJobStatus]
     next_cursor: str | None
+    # What the dataset's fields' kinds are made of now (backend/fields_digest.py): a page compares it with the
+    # X-Fields-Digest of the fields it shows, and asks for them again when the two differ.
+    fields_digest: str
 
 
 def _kind_level(job) -> Optional[str]:
@@ -795,6 +799,7 @@ async def list_active_dataset_jobs(
         resuming=[public(row) for row in resuming],
         waiting=[public(row) for row in waiting[:limit]],
         next_cursor=_active_cursor(waiting[limit - 1]) if len(waiting) > limit else None,
+        fields_digest=await fields_digest(db, dataset_id),
     )
 
 
