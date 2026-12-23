@@ -4,7 +4,15 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
-## Unreleased
+## 3.3.0 (2026-12-22)
+
+The embeddings map is drawn on the graphics card, so moving around a large one is smooth, and it stays on screen while a
+colour field's values load, in about half the time. Back, Forward and links out of a dataset keep each step as it was,
+and the saved-version viewer moves one sample at every press. An open dataset page shows new fields, changed kinds and
+counted statistics without a reload. An index review finishes when something is dropped while it runs, and the job
+lists say when a job is trying again instead of counting its steps. Next.js, transformers and docutils are updated for
+December's advisories, the image resizer serves only the logo, and models load without kernel code from the Hugging Face
+Hub. No migrations: the standard upgrade steps.
 
 ### Changed
 
@@ -69,8 +77,9 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   started showed no Overlays row; and class probabilities rewritten as a classification kept their old kind, each
   until a reload. Now the page notices within about five seconds and asks again for its fields and opened sections:
   the Overlays row appears or goes, the type shown changes, a new field is listed, and the filters and opened sections
-  stay. The grid still shows the samples it opened with (an open page does not follow samples written elsewhere), and
-  writes of values and statistics runs cost an open page no request.
+  stay. The grid still shows the samples it opened with (an open page does not follow samples written elsewhere).
+  Writes of values cost an open page no request, and neither does a statistics run, unless a field shows "Statistics
+  pending" (next item).
 - **"Statistics pending" no longer stays on an open dataset page after the statistics have counted the field**
   ([JOBS.md](docs/architecture/JOBS.md#dataset-indicator)). A number or datetime field made by a sample's edit, a bulk
   set, an update-mode write or a type change in Dataset Settings showed "Statistics pending" in the sidebar until a
