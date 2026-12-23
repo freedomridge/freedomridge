@@ -40,6 +40,8 @@
 # - Every database is a new container on a loopback port, kept in memory. DATABASE_URL, FRIDGE_DATA_ROOT
 #   and the e2e URLs point at this run's database, clone and servers, and the run refuses ports that are
 #   already in use, so nothing reaches a database or server holding real data.
+# - The database image is built once for each version of Dockerfile.db (its tag is the file's hash) and later runs
+#   use it as it is; each ci.yml job builds its own.
 # - The jobs run one after another, except that frontend, the build and quality run beside the backend suite's
 #   shards (they need no database). The Python jobs share uv environments synced from uv.lock.
 # - e2e serves the same production build as ci.yml's job, but starts `next start` itself (output in next.log) on
@@ -227,9 +229,28 @@ if want lint || want example-tests || want quality; then sync_env cpu --extra cp
 if want backend-tests || want db-recovery; then sync_env lean --no-default-groups --group dev; fi
 if want e2e; then sync_env e2e --no-default-groups; fi
 if want backend-tests || want db-recovery || want e2e; then
-  docker build -q -f Dockerfile.db -t "$IMAGE" . > "$L/db-image.log" 2>&1
+  # Built only when its tag is missing. The tag is Dockerfile.db's hash and the file copies nothing in (a COPY or ADD
+  # line stops the step), so an image with that tag is the one this run would build. A rebuild gave the tag a new image
+  # id (with Docker's containerd image store, even from its cache), and the old id stopped resolving while another
+  # run's database still ran from it. The check and the build hold a lock in the folder of the clones (CI_LOCAL_DIR),
+  # so runs that start together build it once: the second waits for the first's build, then finds the tag.
+  (
+    if grep -qiE '^[[:space:]]*(COPY|ADD)([[:space:]]|$)' Dockerfile.db; then
+      echo "Dockerfile.db copies a file into the image (COPY or ADD), but the image tag is the hash of Dockerfile.db" \
+        "alone, so a change to a copied file would not change the tag"
+      exit 1
+    fi
+    flock -n 4 || { echo "Waiting for another run's build of $IMAGE"; flock 4; } || exit 1
+    if docker image inspect "$IMAGE" > /dev/null 2>&1; then
+      how="already there"
+    else
+      docker build -q -f Dockerfile.db -t "$IMAGE" . || exit 1
+      how=built
+    fi
+    echo "$IMAGE $how: $(docker image inspect --format '{{.Id}}' "$IMAGE")"
+  ) 4>> "${W%/*}/ci-db-image.lock" > "$L/db-image.log" 2>&1
   status=$?
-  result "database image" $status
+  result "database image" $status "$(tail -1 "$L/db-image.log")"
   [ $status = 0 ] || exit 1
 fi
 
