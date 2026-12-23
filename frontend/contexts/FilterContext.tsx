@@ -644,6 +644,9 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
     // The default view applied on opening, or a link's filters, replace the opening entry: Back doesn't step to "no
     // filters", nor to filters the address never said.
     const replaceHistoryRef = useRef(false);
+    // How many times that replace was set. A history write armed before it holds the state from before the opening,
+    // whose own write follows: once it is set, such a write writes nothing, neither taking the replace nor pushing.
+    const replacesSetRef = useRef(0);
 
     // --- The address of each entry (issue #391) ---
     // An entry's address is made from its own state, never the reverse (except a link, which opens as a link). It is
@@ -774,7 +777,9 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
     useEffect(() => {
         if (typeof window === 'undefined' || !historyInitializedRef.current) return;
         if (historyTimerRef.current) clearTimeout(historyTimerRef.current);
+        const armedAt = replacesSetRef.current;
         const write = () => {
+            if (armedAt !== replacesSetRef.current) return;  // armed before the opening's replace (replacesSetRef)
             writeHistoryNowRef.current = null;
             const snap = buildHistorySnapshot();
             const state = { stages: viewStages, expired: expiredSelections, source: sourceView };
@@ -1167,6 +1172,7 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
         openedRef.current = true;
         if (!linkAppliedRef.current && defaultView && opensOnDefaultView(viewStages, dismissedDefaultViewId, defaultView, expiredSelections)) {
             replaceHistoryRef.current = true;
+            replacesSetRef.current += 1;
             openView(publicView(defaultView), defaultViewStages(defaultView), defaultViewSaved(defaultView));
         }
         ownIfOpened();
@@ -1181,6 +1187,7 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
         if (stages) {
             linkAppliedRef.current = true;
             replaceHistoryRef.current = true;
+            replacesSetRef.current += 1;
             setViewStages(stages);
             setRestoredStages(stages);
             setSourceView(source);

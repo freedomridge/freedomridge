@@ -26,6 +26,10 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   And after Next and then Back, opening the same sample again showed the next one instead, and put it in the address.
   Back within a quarter of a second of a step now drops that step, as the dataset page does: Forward reopens the
   sample before it.
+- **Back after opening a dataset leaves it.** Opening a dataset on its default view, or by a link to a view or to
+  filters, could now and then add a second step to the browser's history, at a slow or busy moment: the page looked
+  right, but Back stayed on the dataset, showing every sample or the filters the link had replaced, and only a second
+  Back left.
 
 ## 3.2.0 (2026-12-16)
 
