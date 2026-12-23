@@ -58,9 +58,11 @@ def load_patch_model(model_id: str = PATCH_MODEL_ID, revision: Optional[str] = P
     download_only_loaded_weights()
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
-    # transformers 5's @wraps(Module.to) hides the bound self from mypy.
     # "main" is what Hugging Face loads without a revision.
-    model = CLIPModel.from_pretrained(model_id, revision=revision or "main").to(device)  # type: ignore[arg-type]
+    # use_kernels=False: run no kernel code from the Hub (docs/DEPENDENCIES.md, "Hub kernels").
+    model = CLIPModel.from_pretrained(model_id, revision=revision or "main", use_kernels=False)
+    # transformers 5's @wraps(Module.to) hides the bound self from mypy.
+    model = model.to(device)  # type: ignore[arg-type]
     processor = CLIPProcessor.from_pretrained(model_id, revision=revision or "main")
     return model, processor, device
 

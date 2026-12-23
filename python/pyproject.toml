@@ -20,7 +20,8 @@ dependencies = [
 [project.optional-dependencies]
 # CLIP embeddings + UMAP visualization (compute_embeddings / compute_visualization).
 # psutil: RAM-aware auto fit-size (optional; falls back to /proc/meminfo).
-embeddings = ["sentence-transformers", "umap-learn", "psutil"]
+# transformers: the floor the other extras have; sentence-transformers itself allows versions too old for the SDK.
+embeddings = ["sentence-transformers", "transformers>=5.21", "umap-learn", "psutil"]
 # Transformers image models for compute_embeddings(model_source="huggingface"), e.g. DINOv3.
 # torchvision: their fast image processors need it (DINOv3 has no other kind).
 huggingface-embeddings = ["torch", "torchvision", "transformers>=5.21"]

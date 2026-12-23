@@ -68,6 +68,16 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   65,535 pixels. `sharp`, which does the resizing, moves to 0.35.6 with it. Next.js also installs its new
   `@next/safe-image-optimization`, which stays off unless `experimental.imgOptSafeMode` is set; Freedom Ridge doesn't
   set it.
+- **transformers 5.25.1 and docutils 0.23.1**, for advisories published in December. GHSA-p9cj-vqc4-6qf6
+  (transformers) is in the `transformers serve` command, which Freedom Ridge doesn't run. transformers 5.25 requires
+  two more packages, `kernels` and `tomlkit`, and by default downloads compiled code from the Hugging Face Hub for a
+  model loaded straight onto a GPU. Freedom Ridge turns that off for every model it loads
+  ([DEPENDENCIES.md](docs/DEPENDENCIES.md#hub-kernels)), and the CLIP embeddings it computes on the CPU are the same as
+  with 5.22.2, value for value. The SDK's `embeddings` extra now asks for transformers 5.21 or newer, as its other
+  extras do; before, it took any version sentence-transformers accepts. GHSA-c3cf-rq9c-2hg9 and GHSA-v94f-35v7-v735
+  (docutils) are in its LaTeX and HTML writers, used here only by a packaging tool. Pillow's GHSA-rr9w-vmjp-9cg9
+  (`ImageMath`, which Freedom Ridge never calls) has no fixed release yet and is accepted until one ships
+  ([DEPENDENCIES.md](docs/DEPENDENCIES.md#known-audit-exceptions)).
 - **An index review no longer fails when a table or an index is dropped while it runs**
   ([JOBS.md](docs/architecture/JOBS.md#index-advisor-the-review)). Deleting a dataset leaves a table behind that the
   server drops within a minute. A review that ran just then, or just as an index was removed, could fail with "could

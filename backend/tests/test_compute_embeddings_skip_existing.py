@@ -59,7 +59,7 @@ def encoded(monkeypatch):
     seen = []
 
     class FakeModel:
-        def __init__(self, name):
+        def __init__(self, name, model_kwargs):
             self.name = name
 
         def encode(self, imgs, normalize_embeddings=False):
