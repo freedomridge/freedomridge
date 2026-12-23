@@ -36,6 +36,15 @@ async def stale_fields(source, dataset_id):
     return lambda field: everything or field in names or statistics_measure.parent_field(field) in names
 
 
+# The fields a run's barrier finds never counted (no statistics row, or one never counted: field_registry.field_stats'
+# stats_pending), each with its definition (statistics_measure.DEFINITION_TOKEN), read with the barrier's snapshot. Such
+# a field's write that made it so is in that snapshot, so the run measures it (_publish_field).
+UNCOUNTED_AT_BARRIER = f"""(SELECT COALESCE(jsonb_object_agg(field_name, {statistics_measure.DEFINITION_TOKEN}), '{{}}')
+    FROM dataset_fields definition WHERE dataset_id=$1 AND origin IN ('metadata','local') AND NOT EXISTS(
+        SELECT 1 FROM dataset_field_stats counted WHERE counted.dataset_id=$1
+          AND counted.field_name=definition.field_name AND counted.last_updated IS NOT NULL))"""
+
+
 async def request_refresh(pool, dataset_id, *, created_by=None, force=False, unless_full_active=False):
     """unless_full_active: a full refresh already queued or running is returned instead, with no new request,
     checked under the enqueue's lock so callers arriving together get one job."""
@@ -55,12 +64,13 @@ async def request_refresh(pool, dataset_id, *, created_by=None, force=False, unl
             if force:
                 await connection.execute(REQUEST_FULL_REFRESH, dataset_id)
         boundary = await connection.fetchrow(
-            """SELECT txid_current_snapshot()::text AS snapshot, stats_full_requests,
+            f"""SELECT txid_current_snapshot()::text AS snapshot, stats_full_requests,
                       GREATEST(COALESCE((SELECT max(id) FROM samples WHERE dataset_id=$1),0),
                         COALESCE((SELECT max(block_id)*4096+4095 FROM dataset_stats_blocks WHERE dataset_id=$1),0))
                         AS upper_id,
                       NOT COALESCE((SELECT initialized FROM dataset_stats_state WHERE dataset_id=$1),FALSE)
-                        OR EXISTS(SELECT 1 FROM dataset_stats_pending WHERE dataset_id=$1 AND block_id=-1) AS full
+                        OR EXISTS(SELECT 1 FROM dataset_stats_pending WHERE dataset_id=$1 AND block_id=-1) AS full,
+                      {UNCOUNTED_AT_BARRIER} AS uncounted
                FROM datasets WHERE id=$1 AND NOT deleting""",
             dataset_id,
         )
@@ -244,10 +254,13 @@ async def _publish_part(connection, job, block_id, part_id, split_level, measure
     )
 
 
-async def _publish_field(connection, dataset_id, field):
+async def _publish_field(connection, dataset_id, field, uncounted=None):
+    """uncounted: the fields the run's barrier found never counted, with their definitions (UNCOUNTED_AT_BARRIER); None
+    for a barrier without that record (one restore recovery rebuilt, or one taken before the record was kept), which
+    publishes every field as before."""
     await _lifecycle(connection, dataset_id)
-    token = await connection.fetchval(
-        f'SELECT {statistics_measure.DEFINITION_TOKEN} FROM dataset_fields '
+    definition = await connection.fetchrow(
+        f'SELECT {statistics_measure.DEFINITION_TOKEN} AS token, field_name, origin FROM dataset_fields '
         "WHERE dataset_id=$1 AND field_name=ANY($2::text[]) AND origin<>'system' "
         f'AND NOT {leftover_row_sql()} '  # as the measurement's definitions (statistics_measure)
         'ORDER BY (field_name=$3) DESC LIMIT 1',
@@ -255,6 +268,7 @@ async def _publish_field(connection, dataset_id, field):
         [field['field_name'], field.get('parent_field', statistics_measure.parent_field(field['field_name']))],
         field['field_name'],
     )
+    token = definition['token'] if definition else None
     if token != field['definition_token']:
         return
     cached = await connection.fetchrow(
@@ -276,6 +290,22 @@ async def _publish_field(connection, dataset_id, field):
         [field['field_name'], field.get('parent_field', statistics_measure.parent_field(field['field_name']))],
         field['field_name'] in statistics_measure.INDEX_TYPES,
     )
+    # A field shown as "Statistics pending" (its own definition, of origin metadata or local, without a counted row) is
+    # counted only by a run that took in the write that made it so: one whose barrier found it never counted with this
+    # definition (that write is in the barrier's snapshot, so the run measured it; writes after it are as for any
+    # counted field, below), or one whose measurement left no work naming it (it took in all the field's writes so far).
+    # Otherwise that write landed while this run was under way: the field stays pending, never counted without its
+    # range, and the work left queues the next run, whose barrier finds it.
+    if (
+        uncounted is not None
+        and pending
+        and definition is not None
+        and definition['field_name'] == field['field_name']
+        and definition['origin'] in ('metadata', 'local')
+        and (cached is None or cached['last_updated'] is None)
+        and uncounted.get(field['field_name']) != token
+    ):
+        return
     values = field['unique_values']
     minimum, maximum = field['min_value'], field['max_value']
     if cached is not None and pending:
@@ -466,7 +496,7 @@ def handler(pool):
                 )
 
             async def publish_field(connection):
-                await _publish_field(connection, dataset_id, field)
+                await _publish_field(connection, dataset_id, field, barrier.get('uncounted'))
 
             checkpoint.pop('aggregate', None)
             checkpoint.pop('aggregate_page_size', None)

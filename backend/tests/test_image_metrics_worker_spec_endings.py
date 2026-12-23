@@ -4,8 +4,9 @@ Written from the contract, not from the code; the world is in image_metrics_work
 
 The 60 seconds an offer is left to compute workers pass by moving the job's `updated_at` and `available_at` back
 (16.7); the 10 minutes after an offer that ended without an accepted answer pass by setting
-`image_metrics.OFFER_PAUSE_SECONDS` and waiting on the database's clock. A lost worker is its lease run out
-(`lease_expires_at` moved into the past) and its row silent.
+`image_metrics.OFFER_PAUSE_SECONDS` and waiting on the database's clock, for the wait of the one offer that needs them
+passed and no longer (`pause_passes`). A lost worker is its lease run out (`lease_expires_at` moved into the past)
+and its row silent.
 
 On the code before the change no worker can register for `image_metrics` (400), so every test here fails there.
 """
@@ -123,8 +124,8 @@ async def t04_scenario(r: Regions, placements: tuple[str, ...]) -> None:
         assert await worker.claim() is None
         await server_unit(r, slot, job_id)
         # After them, an offer again.
-        await pause_passes(r, job_id)
-        await offer_made(r, slot, job_id, unit=2)
+        async with pause_passes(r, job_id):
+            await offer_made(r, slot, job_id, unit=2)
 
 
 def test_t04_an_offer_nobody_claims_is_the_servers_after_60_seconds_then_no_offer_for_10_minutes(regions_world):
@@ -489,9 +490,9 @@ def test_t12_six_workers_each_lose_the_same_runs_units_in_turn_and_the_run_finis
         async with spec.upkeep(r):
             for turn in range(6):
                 if turn:
-                    await pause_passes(r, job_id)
-                    worker = await scripted(r, name=f'lost-{turn}')
-                    await offer_made(r, slot, job_id, unit=turn + 1)
+                    async with pause_passes(r, job_id):
+                        worker = await scripted(r, name=f'lost-{turn}')
+                        await offer_made(r, slot, job_id, unit=turn + 1)
                 await worker.claimed(job_id)
                 await lose_lease(r, job_id)
                 await worker.silent()

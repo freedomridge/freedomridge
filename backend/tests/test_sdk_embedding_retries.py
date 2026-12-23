@@ -133,7 +133,7 @@ def test_compute_continues_after_deletion_and_reports_drops(monkeypatch, patches
             return self
 
     class Model:
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             pass
 
         def to(self, device):

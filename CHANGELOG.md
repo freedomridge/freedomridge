@@ -4,6 +4,134 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## 3.3.0 (2026-12-22)
+
+The embeddings map is drawn on the graphics card, so moving around a large one is smooth, and it stays on screen while a
+colour field's values load, in about half the time. Back, Forward and links out of a dataset keep each step as it was,
+and the saved-version viewer moves one sample at every press. An open dataset page shows new fields, changed kinds and
+counted statistics without a reload. An index review finishes when something is dropped while it runs, and the job
+lists say when a job is trying again instead of counting its steps. Next.js, transformers and docutils are updated for
+December's advisories, the image resizer serves only the logo, and models load without kernel code from the Hugging Face
+Hub. No migrations: the standard upgrade steps.
+
+### Changed
+
+- **The embeddings scatter draws its points on the graphics card.** Panning and zooming a large map no longer redraws
+  every point on the processor: the points are sent to the graphics card once, and a frame is one draw call per layer
+  (points, grid ticks, patch results, selection). What is drawn, where and in which colours is as before, with two
+  differences you can see. Points have sharp edges: the earlier drawing blended a point's edge into the pixels next
+  to it, so a map now looks crisper and, zoomed all the way out, a little less filled. And where points of different
+  colours overlap, the one on top follows the order of the points instead of the order of the colours, so a group
+  that another colour used to cover can show. Dragging a map of a million points, a redraw took 650 ms and now takes
+  one screen refresh (16.7 ms) on a machine with a graphics card; with none, and WebGL drawn in software, 333 ms
+  became 83 ms. A browser that gives the page no WebGL2 (Chrome on a machine without a usable graphics card) draws as
+  before, and so does a page whose graphics context is lost.
+- **Colouring the embeddings map by a field is faster, and the map stays on screen while the colours load.** Choosing a
+  colour field used to put "Loading embeddings..." over the whole panel until every point had come again with its
+  value, which on a large map was the map gone for ten seconds or more. Now the map stays where it is, in its plain
+  colour, with "Loading colours for ..." where the legend will be, and the points take their colours when the values
+  arrive. If the values cannot be read, the map stays and the note says so, with a Retry.
+  The values come as one more column of the binary answer the points already used, in place of a JSON object for every
+  point. On a dataset of 3.7 million images, colouring a map of 1.1 million points by a field of 11 values took the
+  server 16 s and 121 MB and now takes 9 s and 18 MB; with every point, 32 s and 404 MB became 12 s and 60 MB. A number
+  field's values come as numbers. What remains of the wait is the server reading the value from each sample.
+  The page keeps the points as columns of numbers instead of an object for each. With 3.7 million points it held
+  389 MB before any colour and now holds 101 MB; coloured by a field of 12 values, a change of colour field left the
+  page unresponsive for 3 s or more and now for 0.14 s; coloured by a measurement that differs in every point, 5 s or
+  more and 1.5 GB became 0.4 s and 0.4 GB. The legend and every point's colour are as before.
+  `POST /datasets/{id}/embeddings/query?format=bin` now answers in binary when `include_fields` names one field (it
+  answered JSON as soon as a field was named): after the ids, x and y comes one more column, described in the answer's
+  header. More than one field, and a patch map, still answer JSON. A caller that reads the answer by its content type,
+  as the web app does, needs no change.
+- **The image resizer serves only the logo.** Next.js's image resizer (`/_next/image`) now answers only for
+  `/logo.png` without a query string, the one image the web app draws through it, and answers 400 for every other
+  source. It used to take any path of the app's own address as a source, the API's included, and a leftover
+  setting still listed `http://localhost:3000/media/` as a source, which nothing serves any more. The web app never
+  resizes or alters the images people are shown: sample media reaches the page as the server sends it (the grid's
+  small previews are made by the server, as before).
+
+### Fixed
+
+- **Back and Forward after a reload show each step as it was.** After a reload, or Back into the app from another
+  site, the first Back or Forward to an earlier step could show the step before it: on a dataset's page its filters,
+  ticked samples, lasso or polygon, and on a version's snapshot page an empty search, the first page and no Compare
+  filter. Next.js rewrites the history entry of the step it moves to, and that rewrite dropped what the page keeps in
+  it; the page's state now goes into the same write. With the live address on, the dataset page could also write the
+  step before's filters, and their address, onto that step, leaving two copies of one step in the history: it no
+  longer writes on an entry that isn't one of its own. And Escape on a sample that Forward opened again goes Back, as
+  it does before a reload.
+- **Leaving a dataset's page just after a change goes where you meant, and keeps the change.** The page writes a
+  step's address a moment after the step, asking the server for its query text. A link to another page clicked in that
+  moment (or Users or Access tokens in the user menu) could be undone by that late write, leaving you on the dataset,
+  and the change could be lost from its step. Back to another page could put the dataset's state on that page's entry
+  and drop the pages Forward would have gone to; Back or Forward to another dataset, while it was still loading, could
+  save that dataset's filters as this one's. Now the move completes, the step keeps the change (Back to it shows it,
+  and its address is written then), and nothing is written onto another page's entry or kept as another dataset's
+  filters. One exception: on a version's snapshot page, a sample that Previous or Next moved to just before the app
+  itself left the page (when a session ends, say) may be missing when you come back; the sample before it shows. After
+  a move away that never finishes (for instance Stop pressed during it), the address bar may lag the filters until the
+  next move or a reload, so don't share a link from it then; every step still keeps what it shows.
+- **An open dataset page follows a field's kind without a reload**
+  ([JOBS.md](docs/architecture/JOBS.md#dataset-indicator)). A field written from elsewhere (the SDK, another tab) while
+  the page was open never showed in its sidebar; class probabilities, boxes or masks written just as a statistics run
+  started showed no Overlays row; and class probabilities rewritten as a classification kept their old kind, each
+  until a reload. Now the page notices within about five seconds and asks again for its fields and opened sections:
+  the Overlays row appears or goes, the type shown changes, a new field is listed, and the filters and opened sections
+  stay. The grid still shows the samples it opened with (an open page does not follow samples written elsewhere).
+  Writes of values cost an open page no request, and neither does a statistics run, unless a field shows "Statistics
+  pending" (next item).
+- **"Statistics pending" no longer stays on an open dataset page after the statistics have counted the field**
+  ([JOBS.md](docs/architecture/JOBS.md#dataset-indicator)). A number or datetime field made by a sample's edit, a bulk
+  set, an update-mode write or a type change in Dataset Settings showed "Statistics pending" in the sidebar until a
+  reload or a filter change, often long after its range was known. Now the page notices within about five seconds of
+  the statistics run that counted it and shows its range, with the opened sections, filters and selection kept. A
+  page with no pending field asks nothing more than before. Two states that could stay wrong the same way are gone
+  too: a field written while a statistics run was under way no longer reads "No compatible range available" until
+  the next run, and an append right after a type change no longer shows that one batch's values as the field's
+  range: the field stays pending until a run has counted all of it.
+- **A dataset's Job history and the Background jobs on System status no longer count a job's steps as attempts.** A
+  job that runs in steps, such as image metrics or updating statistics, is picked up once a step, so a healthy run
+  read "19 attempts", which looked like trouble. That count is no longer shown. A job that is trying again after a
+  step failed says so instead, for example "2 failed tries, trying again (gives up after 6 in a row)", until the job
+  gets further or ends.
+- **Previous and Next on a version's snapshot page move one sample at every press.** A press about a quarter of a
+  second after the one before could show the next sample for a moment and fall back to the one before, or do nothing.
+  And after Next and then Back, opening the same sample again showed the next one instead, and put it in the address.
+  Back within a quarter of a second of a step now drops that step, as the dataset page does: Forward reopens the
+  sample before it.
+- **Back after opening a dataset leaves it.** Opening a dataset on its default view, or by a link to a view or to
+  filters, could now and then add a second step to the browser's history, at a slow or busy moment: the page looked
+  right, but Back stayed on the dataset, showing every sample or the filters the link had replaced, and only a second
+  Back left.
+- **Next.js 16.5.3**, for the eight advisories Next.js published on 2026-12-15: GHSA-4f2j-f7g9-g3gf,
+  GHSA-rq6j-fh97-5944, GHSA-88fg-wmqf-r2vf, GHSA-8887-pcm3-cj28 and GHSA-7v27-pfr2-q832 (high),
+  GHSA-v7pf-f7p7-pj9g, GHSA-v3w4-h9c5-whmh and GHSA-ccxq-p9j9-rxm5 (medium). Five need something Freedom Ridge
+  doesn't use: Server Actions, middleware, a streaming route handler, a build folder inside `public/`, or a link
+  whose target outside input can change. One is in fetching Google Fonts while the frontend is built. The two in the
+  image resizer (`/_next/image`, which the app uses only for the logo) need crafted image bytes from a source it
+  accepts: 16.5.3 returns TIFF images unchanged instead of resizing them, and a PNG unchanged when a side is over
+  65,535 pixels. `sharp`, which does the resizing, moves to 0.35.6 with it. Next.js also installs its new
+  `@next/safe-image-optimization`, which stays off unless `experimental.imgOptSafeMode` is set; Freedom Ridge doesn't
+  set it.
+- **transformers 5.25.1 and docutils 0.23.1**, for advisories published in December. GHSA-p9cj-vqc4-6qf6
+  (transformers) is in the `transformers serve` command, which Freedom Ridge doesn't run. transformers 5.25 requires
+  two more packages, `kernels` and `tomlkit`, and by default downloads compiled code from the Hugging Face Hub for a
+  model loaded straight onto a GPU. Freedom Ridge turns that off for every model it loads
+  ([DEPENDENCIES.md](docs/DEPENDENCIES.md#hub-kernels)), and the CLIP embeddings it computes on the CPU are the same as
+  with 5.22.2, value for value. The SDK's `embeddings` extra now asks for transformers 5.21 or newer, as its other
+  extras do; before, it took any version sentence-transformers accepts. GHSA-c3cf-rq9c-2hg9 and GHSA-v94f-35v7-v735
+  (docutils) are in its LaTeX and HTML writers, used here only by a packaging tool. Pillow's GHSA-rr9w-vmjp-9cg9
+  (`ImageMath`, which Freedom Ridge never calls) has no fixed release yet and is accepted until one ships
+  ([DEPENDENCIES.md](docs/DEPENDENCIES.md#known-audit-exceptions)).
+- **An index review no longer fails when a table or an index is dropped while it runs**
+  ([JOBS.md](docs/architecture/JOBS.md#index-advisor-the-review)). Deleting a dataset leaves a table behind that the
+  server drops within a minute. A review that ran just then, or just as an index was removed, could fail with "could
+  not open relation with OID …" or a message such as "sequence item 0: expected str instance, NoneType found", and a
+  weekly review that failed this way was not tried again until the next week. A review could also succeed and list an
+  index that was already gone, or say an index was needed for a foreign key of a table that was gone. Now the review
+  finishes, and leaves out whatever it finds already dropped when it reads it. Removing an index in the Indexes panel
+  just as its table is dropped answers that there is no such index, not with an internal error.
+
 ## 3.2.0 (2026-12-16)
 
 A compute worker can compute image metrics, so a long run's computing moves off a small server. Creating a dataset

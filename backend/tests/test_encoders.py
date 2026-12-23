@@ -1,8 +1,10 @@
 """CLIP tower loading regressions (issue #5); no model downloads required."""
 
+import ast
 import io
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,6 +13,7 @@ from fastapi import HTTPException
 from PIL import Image
 
 from backend import encoders
+from backend.tests.test_patch_vectors import tiny_clip  # noqa: F401  (a fixture)
 
 
 @pytest.fixture(autouse=True)
@@ -36,7 +39,7 @@ async def test_explicit_tower_config_and_cached_projected_embedding(monkeypatch,
     model = Mock(return_value=SimpleNamespace(**{f'{"text" if tower == "text" else "image"}_embeds': [vector]}))
     model_class = Mock()
 
-    def load(checkpoint, *, config):
+    def load(checkpoint, *, config, use_kernels):
         # A missing/wrong config reproduces the production loading failure.
         assert config is config_class.from_pretrained.return_value
         return SimpleNamespace(eval=lambda: model)
@@ -65,7 +68,7 @@ async def test_explicit_tower_config_and_cached_projected_embedding(monkeypatch,
             assert await encoders.encode_image(image_bytes(), 'clip-ViT-L-14') == [0.25, -0.5]
     checkpoint = 'openai/clip-vit-large-patch14'
     config_class.from_pretrained.assert_called_once_with(checkpoint)
-    model_class.from_pretrained.assert_called_once_with(checkpoint, config=config)
+    model_class.from_pretrained.assert_called_once_with(checkpoint, config=config, use_kernels=False)
     processor_class.from_pretrained.assert_called_once_with(checkpoint)
     assert model.call_count == 2
 
@@ -166,3 +169,117 @@ async def test_a_failed_text_model_load_is_remembered_for_a_minute_and_a_loaded_
     clock[0] += 10 * encoders.FAILED_LOAD_SECONDS
     assert await encoders.encode_text('a tractor') == [0.25, -0.5]
     assert tokenizer_class.from_pretrained.call_count == 3  # loaded once, and kept
+
+
+def _load_server_text(checkpoint, image):
+    encoders._encode_sync('a', checkpoint)
+
+
+def _load_server_image(checkpoint, image):
+    encoders._encode_image_sync(image_bytes(), checkpoint)
+
+
+def _load_sdk_huggingface(checkpoint, image):
+    from fridge.core.image_encoders import load_image_encoder
+
+    load_image_encoder(checkpoint, 'huggingface')
+
+
+def _load_sdk_sentence_transformers(checkpoint, image):
+    from fridge.core.image_encoders import load_image_encoder
+
+    load_image_encoder(checkpoint)
+
+
+def _load_sdk_text(checkpoint, image):
+    from fridge.core.text import encode_text
+
+    encode_text('a', checkpoint)
+
+
+def _load_sdk_patches(checkpoint, image):
+    from fridge.core.patches import load_patch_model
+
+    load_patch_model(checkpoint, revision=None)
+
+
+def _load_sdk_demo(checkpoint, image):
+    from fridge.synth.demo import _clip_image_embeddings
+
+    _clip_image_embeddings([image])
+
+
+def _load_examples(checkpoint, image):
+    from examples._shared.importer import ClipEncoder
+
+    ClipEncoder(SimpleNamespace(model=checkpoint, device='cpu'))([Image.open(image)])
+
+
+@pytest.mark.parametrize(
+    'load',
+    [
+        _load_server_text,
+        _load_server_image,
+        _load_sdk_huggingface,
+        _load_sdk_sentence_transformers,
+        _load_sdk_text,
+        _load_sdk_patches,
+        _load_sdk_demo,
+        _load_examples,
+    ],
+)
+def test_no_model_load_turns_hub_kernels_on(load, tiny_clip, tmp_path, monkeypatch):  # noqa: F811
+    """transformers 5.25 turns hub kernels (code downloaded from the Hub when a model loads onto a GPU) on for a load
+    that doesn't say. Each place that loads a model does so here for real, from a tiny checkpoint."""
+    transformers = pytest.importorskip('transformers')
+    if load in (_load_sdk_sentence_transformers, _load_sdk_text):
+        pytest.importorskip('sentence_transformers')
+    monkeypatch.delenv('USE_HUB_KERNELS', raising=False)  # which would turn them off for every load
+    model, processor, _ = tiny_clip
+    checkpoint = tmp_path / 'clip'
+    model.save_pretrained(checkpoint)
+    processor.save_pretrained(checkpoint)
+    image = tmp_path / 'image.png'
+    image.write_bytes(image_bytes())
+    # The demo names its checkpoint itself: give it the tiny one.
+    demo_checkpoint = 'openai/clip-vit-base-patch32'
+    for cls in (transformers.CLIPModel, transformers.CLIPProcessor):
+        original = cls.from_pretrained
+        monkeypatch.setattr(
+            cls,
+            'from_pretrained',
+            lambda name, *, original=original, **kwargs: original(
+                str(checkpoint) if name == demo_checkpoint else name,
+                **kwargs,
+            ),
+        )
+    # Every load of a transformers model ends in this call.
+    loaded = []
+    set_use_kernels = transformers.PreTrainedModel.set_use_kernels
+
+    def record(self, *args, **kwargs):
+        set_use_kernels(self, *args, **kwargs)
+        loaded.append(self)
+
+    monkeypatch.setattr(transformers.PreTrainedModel, 'set_use_kernels', record)
+    load(str(checkpoint), str(image))
+    assert [model.use_kernels for model in loaded] == [False]
+
+
+def test_every_model_load_in_the_source_says_use_kernels_false():
+    """A load added later has to say it too, and then belongs in the test above."""
+    root = Path(__file__).parents[2]
+    loads = []
+    for path in sorted(p for top in ('backend', 'python', 'examples') for p in (root / top).rglob('*.py')):
+        if 'test' in path.name or 'tests' in path.parts:
+            continue
+        for call in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(call, ast.Call):
+                continue
+            name = ast.unparse(call.func)
+            if name.endswith('SentenceTransformer') or ('Model' in name and name.endswith('.from_pretrained')):
+                loads.append((f'{path.relative_to(root)}:{call.lineno}', ast.unparse(call)))
+    assert len(loads) == 8, loads
+    assert [
+        where for where, call in loads if 'use_kernels=False' not in call and "'use_kernels': False" not in call
+    ] == []

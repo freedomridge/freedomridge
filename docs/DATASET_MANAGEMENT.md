@@ -506,9 +506,15 @@ requests.patch(
 The address of a dataset's page is a link to what it shows (unless [switched off](#switching-the-live-address-off)):
 the applied filters, the grid's sort and the sample whose view is open. It changes as they do, so a bookmark,
 a reload or the address pasted elsewhere opens the same filters and sample. Back and Forward step through the
-filters applied, each with its address,
+filters applied, each with its address and its own selections, lasso and polygon (after a reload too),
 and through opening a sample's view: Back closes it and Forward opens it again. Next and previous in the
-view change the sample in the address without adding to the history. The web app also copies links:
+view change the sample in the address without adding to the history. A step's address is written a moment after
+the step: leaving the page in that moment (a link to another page, Back to one) still leaves it, and the step keeps
+what it shows, its address written when you come Back to it. After a move away that never finishes (for instance
+Stop pressed during it), the address bar may lag the filters until the next move or a reload, so don't share a link
+from it then; every step still keeps what it shows. On a version's snapshot page, a sample that Previous or Next
+moved to just before the app itself left the page (when a session ends, say) may be missing when you come back: the
+sample before it shows. The web app also copies links:
 
 - **Copy link**, beside **Saved Views**: the applied filters and the grid's sort.
 - The link icon on a view in **Saved Views**: that view.

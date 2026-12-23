@@ -64,7 +64,7 @@ def transformers_calls(monkeypatch):
             n = int(pixel_values.split()[-1])
             return FakeTensor([[6.0, 8.0]] * n)
 
-    def from_pretrained_model(name):
+    def from_pretrained_model(name, use_kernels):
         calls["model"] = name
         return FakeClipModel() if calls["output"] == "clip" else FakeModel()
 

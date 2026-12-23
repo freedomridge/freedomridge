@@ -73,6 +73,14 @@ commit the changed `pyproject.toml`/`uv.lock` or `package.json`/`package-lock.js
   [Backup and migration](BACKUP_AND_MIGRATION.md); the backup image's `pg_dump` must not
   be newer than the server it restores into.
 
+## Hub kernels
+
+Since 5.25, transformers turns *hub kernels* on for every model it loads: on a model loaded straight onto a GPU
+it replaces some layers with compiled code that it downloads from the Hugging Face Hub at that moment. That code
+is in no lock file, and it can change the numbers a model computes. Freedom Ridge passes `use_kernels=False` to
+every model it loads, in the server, the SDK and the examples; `backend/tests/test_encoders.py` checks each load.
+The SDK leaves transformers' `USE_HUB_KERNELS` setting alone, so your own models in the same process keep theirs.
+
 ## Known audit exceptions
 
 CI's Python dependency audit (`pip-audit`, quality job) fails on any known vulnerability
@@ -83,3 +91,4 @@ in the last column is met.
 | Package | Advisories | Why it is accepted | Remove when |
 |---|---|---|---|
 | setuptools 81 | PYSEC-2026-3447, GHSA-xmj3-9gf7-h52w | PyTorch requires `setuptools<82`. The advisories concern building source distributions (`MANIFEST.in`) and legacy Windows egg installs, neither of which happens when running Freedom Ridge. | PyTorch allows setuptools 84.1 or newer |
+| Pillow 13.0.0 | GHSA-rr9w-vmjp-9cg9 (accepted 2026-12-22) | `ImageMath`'s integer divide and modulo crash the process on `INT32_MIN` by `-1`, a value a crafted 32-bit TIFF can carry. The crash needs a program that runs an `ImageMath` expression on such an image; Freedom Ridge, its SDK and its examples never call `ImageMath`. No Pillow release fixes it yet. | A Pillow release fixes it and `uv.lock` takes it |

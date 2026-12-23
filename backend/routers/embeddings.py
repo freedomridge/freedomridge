@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Set
 import asyncpg
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field, FiniteFloat, model_validator
 
 from .. import map_placement, patch_import, patch_search
@@ -161,6 +162,9 @@ class EmbeddingsRequest(BaseModel):
     filters: Optional[Dict[str, Any]] = None
     include_fields: Optional[List[str]] = None
     sample_pct: int = 30  # 0-100, 0 or 100 = all
+    # With format=bin and one include field: give its values as numbers where every one of them is a number
+    # (_value_numbers). The panel asks this for a field its schema calls a number.
+    value_numbers: bool = False
 
 
 class ReduceRequest(BaseModel):
@@ -1208,37 +1212,111 @@ async def _query_embeddings_with_filter(
             )
 
 
+def _value_codes(rows, key: str):
+    """Each row's value under `key` as a number, and the list those numbers index: every different value once, in the
+    order first met. A row without the key has no value (None), as the JSON answer leaves the key out of its point.
+    Values are told apart by type too (Python holds True equal to 1), and a list, an array field's value, by its items.
+    """
+    codes = np.empty(len(rows), dtype='<u4')
+    seen: dict = {}
+    values: list = []
+    for at, row in enumerate(rows):
+        value = row[key] if key in row else None
+        mark = (type(value), tuple(value) if isinstance(value, list) else value)
+        try:
+            code = seen.get(mark)
+        except TypeError:  # a value that cannot be a dictionary key (a list holding lists): told by its JSON text
+            mark = (type(value), json.dumps(jsonable_encoder(value), sort_keys=True))
+            code = seen.get(mark)
+        if code is None:
+            code = seen[mark] = len(values)
+            values.append(value)
+        codes[at] = code
+    return codes, values
+
+
+# A number as PostgreSQL writes a JSON one and as a person would type one: JavaScript's Number() and Python's float()
+# read exactly these alike. Not a blank, a padded number, hexadecimal, "Infinity" or digits with "_": the two read
+# those differently, or the panel has a rule of its own for them. The digits are 0 to 9 and no others: `\d` would
+# also take the digits of every other script, which float() reads as numbers and Number() does not.
+_PLAIN_NUMBER = re.compile(r'[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
+
+
+def _value_numbers(rows, key: str):
+    """Each row's value under `key` as a float64, NaN where it has no number, or None when the values cannot be told
+    as numbers for certain. The panel colours a number field by `Number(value)` of a number or a non-blank text, kept
+    if finite (frontend/components/embeddings-panel.tsx, finiteNumericValue), and what is sent here must give it the
+    same numbers: a number is itself, a text that is a plain number is that number, no value and true or false are no
+    number, and a number too large to be finite is none either. Any other text (a word, a blank, a padded or
+    hexadecimal number) makes this None: the caller then sends the values as they are and the panel applies its rule.
+    """
+    numbers = np.full(len(rows), np.nan, dtype='<f8')
+    for at, row in enumerate(rows):
+        value = row[key] if key in row else None
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, str):
+            if not _PLAIN_NUMBER.fullmatch(value):
+                return None
+        elif not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        if math.isfinite(number):
+            numbers[at] = number
+    return numbers
+
+
 def _embeddings_binary_response(
     rows,
     total: int,
     rank_stale: bool = False,
     map_state=None,
     layout_id=None,
+    value_key: Optional[str] = None,
+    value_numbers: bool = False,
 ) -> Response:
-    """Pack base scatter coords as a columnar binary payload (Part 2): a 4-byte LE
-    header length, a JSON header (space-padded to a 4-byte boundary), then
-    int32[count] sample_id, float32[count] x, float32[count] y. ~½ the bytes of JSON
-    and no big-array JSON.parse on the client — the typed arrays drop straight into
-    the scatter's Float32Array storage. Base coords only (no include_fields / patches).
+    """Pack the scatter's points as a columnar binary payload: a 4-byte LE header length, a JSON header (space-padded
+    to a 4-byte boundary), then int32[count] sample_id, float32[count] x, float32[count] y. ~½ the bytes of JSON and
+    no big-array JSON.parse on the client — the typed arrays drop straight into the scatter's Float32Array storage.
+
+    With `value_key` (the one include field, the map's colour-by) a fourth column follows, uint32[count]: each point's
+    value as an index into the header's `value.values`, which lists every different value once, exactly as the JSON
+    answer gives it under `value.key`. A million points with one field are then 16 MB plus the different values,
+    where the JSON answer repeats the field's name and value in every point. Not for patch maps.
+
+    A field whose every value differs (a measurement) would list as many values as there are points. With
+    `value_numbers`, and when every value is a number for certain (_value_numbers), the fourth column is instead
+    float64[count], NaN where a point has no number, and the header's `value` is `{"key", "numbers": true}`. It starts
+    4 bytes off an 8-byte boundary when the count is odd: a reader copies it out before reading it as float64.
     """
     n = len(rows)
     ids = np.fromiter((r['sample_id'] for r in rows), dtype='<i4', count=n)
     xs = np.fromiter((r['x'] for r in rows), dtype='<f4', count=n)
     ys = np.fromiter((r['y'] for r in rows), dtype='<f4', count=n)
-    header = json.dumps(
-        {
-            "count": n,
-            "total": total,
-            "sampled": n < total,
-            "rank_stale": rank_stale,
-            "map_state": map_state,
-            "layout_id": layout_id,
-            "fields": ["sample_id", "x", "y"],
-        },
-    ).encode("utf-8")
+    described: dict = {
+        "count": n,
+        "total": total,
+        "sampled": n < total,
+        "rank_stale": rank_stale,
+        "map_state": map_state,
+        "layout_id": layout_id,
+        "fields": ["sample_id", "x", "y"],
+    }
+    columns = ids.tobytes() + xs.tobytes() + ys.tobytes()
+    if value_key is not None:
+        described["fields"] = ["sample_id", "x", "y", "value"]
+        numbers = _value_numbers(rows, value_key) if value_numbers else None
+        if numbers is not None:
+            described["value"] = {"key": value_key, "numbers": True}
+            columns += numbers.tobytes()
+        else:
+            codes, values = _value_codes(rows, value_key)
+            described["value"] = {"key": value_key, "values": values}
+            columns += codes.tobytes()
+    # `default` is asked only for a value JSON has no form for (a datetime): the form the JSON answer gives it.
+    header = json.dumps(described, default=jsonable_encoder).encode("utf-8")
     header += b" " * ((-len(header)) % 4)  # pad so the columns start 4-byte aligned
-    body = struct.pack("<I", len(header)) + header + ids.tobytes() + xs.tobytes() + ys.tobytes()
-    return Response(content=body, media_type="application/octet-stream")
+    return Response(content=struct.pack("<I", len(header)) + header + columns, media_type="application/octet-stream")
 
 
 async def _map_status(dataset_id: int, field: str):
@@ -1265,8 +1343,9 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
     while keeping spatial coverage of the UMAP space, including sparse outlier regions.
     Use /select-region for lasso selection which queries ALL points.
 
-    `format=bin` returns a columnar binary payload (base coords only) — see
-    _embeddings_binary_response. Falls back to JSON for patch/include_fields requests.
+    `format=bin` returns a columnar binary payload — see _embeddings_binary_response: the points, and with one
+    include field (the map's colour-by) its values as one more column. Falls back to JSON for a patch map and for
+    more than one include field.
     """
     # Build SELECT — qualified for direct JOIN, unqualified for subquery wrapper
     array_fields = await _array_field_names(id) if request.include_fields else None
@@ -1347,9 +1426,24 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
     rank_stale = bool(status['rank_stale'])
     map_state = map_state_summary(status)
 
-    # Binary fast path: base coords only (no include_fields, no patch metadata).
-    if format == "bin" and not request.include_fields and not is_patch:
-        return _embeddings_binary_response(rows, total, rank_stale, map_state, status['layout_id'])
+    # Binary: the points, and one include field's values with them. Patch maps (their points carry a tile) and more
+    # than one include field stay JSON.
+    if format == "bin" and not is_patch and len(request.include_fields or []) <= 1:
+        value_key = None
+        if request.include_fields:
+            # The key the JSON answer below gives this field's value: a dotted name's alias, or the name.
+            fn = request.include_fields[0]
+            alias = fn.replace('.', '_')
+            value_key = alias if not rows or alias in rows[0] else fn
+        return _embeddings_binary_response(
+            rows,
+            total,
+            rank_stale,
+            map_state,
+            status['layout_id'],
+            value_key,
+            request.value_numbers,
+        )
 
     results = []
     for row in rows:

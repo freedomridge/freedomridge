@@ -1,4 +1,5 @@
 import type { PatchScaleInfo } from './patch-scales';
+import type { ScatterPoints, ScatterRow } from './scatter-points';
 import type { ClassRule } from './class-rules';
 import type { DefaultView } from './default-view';
 import type { AccessLevel } from './access-level';
@@ -95,6 +96,13 @@ export interface ActiveDatasetJobs {
     resuming: ActiveDatasetJob[];
     waiting: ActiveDatasetJob[];
     next_cursor: string | null;
+    // What the dataset's fields' kinds are made of now; differs from the digest of the fields a page shows once a
+    // field's kind changed (DatasetJobs asks for them again).
+    fields_digest?: string;
+    // The dataset's last finished statistics run, as an opaque text (null while none ever finished); differs from the
+    // marker of the fields a page shows once a run finished since (DatasetJobs asks again while one shows as pending).
+    // Absent from an older server.
+    stats_marker?: string | null;
 }
 
 export async function getActiveDatasetJobs(datasetId: number, cursor?: string): Promise<ActiveDatasetJobs> {
@@ -119,6 +127,8 @@ export interface JobRecord {
     started_at: string | null;
     finished_at: string | null;
     attempt: number;
+    failures: number; // failed tries in a row: only a step that publishes a new checkpoint sets it back to 0
+    max_failures: number; // the failures in a row after which the job fails, by kind
     field?: string | null; // an index build's field
     cancel_requested: boolean;
     waiting_for?: string | null; // a queued job not started yet: what it waits for
@@ -1515,7 +1525,10 @@ export async function startImageMetrics(datasetId: number, recompute: boolean): 
 }
 
 export interface EmbeddingsResponse {
-    points: Array<{ sample_id: number; x: number; y: number; [key: string]: unknown }>;
+    /** The points as columns (lib/scatter-points.ts), read off the binary answer. */
+    points?: ScatterPoints;
+    /** The points of a JSON answer (a patch map, an older server), one object each: the panel makes columns of them. */
+    rows?: ScatterRow[];
     total: number;
     sampled: boolean;
     /** Coverage ranks predate a re-projection (coords are current; sampling is approximate until a re-rank). */
@@ -1527,20 +1540,32 @@ export interface EmbeddingsResponse {
     layout_id?: string | null;
 }
 
-// Parse the columnar binary scatter payload (see _embeddings_binary_response in the
-// backend): 4-byte LE header length, JSON header, then int32 ids / float32 x / float32 y.
-// Reading typed arrays straight off the buffer avoids JSON.parse of a multi-MB array.
-function parseEmbeddingsBinary(buf: ArrayBuffer): EmbeddingsResponse {
-    const dv = new DataView(buf);
-    const headerLen = dv.getUint32(0, true);
+/** Reads the scatter's columnar binary answer (backend/routers/embeddings.py, _embeddings_binary_response) into the
+ * points' columns: a 4-byte LE header length, a JSON header, then int32 ids, float32 x and float32 y, each kept as a
+ * typed array looking straight at the answer's bytes. No object is made for a point, and no JSON.parse of a multi-MB
+ * array happens.
+ * When the request named one include field (the map's colour-by) a fourth column follows. Either a uint32 index for
+ * each point into the header's `value.values`, which lists every different value once, exactly as the JSON answer
+ * gives it under `value.key`. Or, for a field asked as numbers and with nothing but numbers (`value.numbers`), one
+ * float64 for each point: its number, or NaN where it has none. */
+export function parseEmbeddingsBinary(buf: ArrayBuffer): EmbeddingsResponse {
+    const headerLen = new DataView(buf).getUint32(0, true);
     const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, headerLen)));
-    const n: number = header.count;
-    let off = 4 + headerLen;
-    const ids = new Int32Array(buf, off, n); off += n * 4;
-    const xs = new Float32Array(buf, off, n); off += n * 4;
-    const ys = new Float32Array(buf, off, n);
-    const points = new Array(n);
-    for (let i = 0; i < n; i++) points[i] = { sample_id: ids[i], x: xs[i], y: ys[i] };
+    const count: number = header.count;
+    const at = 4 + headerLen;
+    const points: ScatterPoints = {
+        count,
+        ids: new Int32Array(buf, at, count),
+        xs: new Float32Array(buf, at + count * 4, count),
+        ys: new Float32Array(buf, at + count * 8, count),
+    };
+    if (header.value?.numbers) {
+        // Copied out: after three 4-byte columns this one starts off an 8-byte boundary when the count is odd, where
+        // no Float64Array can look.
+        points.value = { key: header.value.key, numbers: new Float64Array(buf.slice(at + count * 12, at + count * 20)) };
+    } else if (header.value) {
+        points.value = { key: header.value.key, codes: new Uint32Array(buf, at + count * 12, count), values: header.value.values };
+    }
     return {
         points,
         total: header.total,
@@ -1557,11 +1582,13 @@ export async function getEmbeddings(
     filters?: ComplexFilter,
     includeFields?: string[],
     samplePct: number = 30,
+    /** The one include field is a number field: its values may come as numbers (the binary answer's number column). */
+    valueNumbers: boolean = false,
 ): Promise<EmbeddingsResponse> {
-    // Base coords (no include_fields) come back as binary; color-by/patch requests
-    // need extra per-point fields, so they stay JSON. The server also falls back to
-    // JSON for patch fields, so branch on the actual response content-type.
-    const wantBin = !includeFields || includeFields.length === 0;
+    // The points come back as binary, with one include field (the colour-by) as one more column. More fields stay
+    // JSON; the server also answers JSON for a patch map, and an older server for any include field, so branch on
+    // the actual response content-type.
+    const wantBin = !includeFields || includeFields.length <= 1;
     const url = `${API_BASE}/datasets/${datasetId}/embeddings/query${wantBin ? '?format=bin' : ''}`;
     const res = await fetch(url, {
         method: 'POST',
@@ -1571,6 +1598,7 @@ export async function getEmbeddings(
             filters,
             include_fields: includeFields,
             sample_pct: samplePct,
+            value_numbers: valueNumbers || undefined,
         })
     });
     await ensureOk(res, 'Failed to fetch embeddings');
@@ -1578,8 +1606,9 @@ export async function getEmbeddings(
         return parseEmbeddingsBinary(await res.arrayBuffer());
     }
     const data = await res.json();
-    if (Array.isArray(data)) return { points: data, total: data.length, sampled: false };
-    return data;
+    if (Array.isArray(data)) return { rows: data, total: data.length, sampled: false };
+    const { points: rows, ...rest } = data;
+    return { ...rest, rows };
 }
 
 // The lookups and the region selection below are asked outside the query library only: asked again after a network
@@ -1931,9 +1960,18 @@ export async function getSampleStats(datasetId: number, sampleIds?: number[]): P
     return res.json();
 }
 
+// A fields answer, with the fields digest it came with (X-Fields-Digest; null from a server without it) and the
+// statistics marker (X-Stats-Marker; null while no statistics run had finished, or from a server without it), which
+// the page compares with its jobs poll's.
+export interface DatasetSchemaAnswer {
+    fields: SchemaField[];
+    digest: string | null;
+    statsMarker: string | null;
+}
+
 export async function getDatasetSchema(
     id: number, filters?: ComplexFilter, lightningMode: boolean = true, signal?: AbortSignal,
-): Promise<SchemaField[]> {
+): Promise<DatasetSchemaAnswer> {
     // Use fast field-stats endpoint
     // For PROMOTED fields: backend computes filtered min/max based on current filters
     // For NON-PROMOTED fields: backend returns cached global min/max
@@ -1952,7 +1990,7 @@ export async function getDatasetSchema(
     const breadth = res.headers.get('X-Filter-Breadth');
     if (breadth === 'broad' || breadth === 'selective') rememberBreadth(facetKey(id, filters), breadth);
     else if (lightningMode) knownBreadth.delete(facetKey(id, filters));  // undecided now: forget a stale answer
-    return res.json();
+    return { fields: await res.json(), digest: res.headers.get('X-Fields-Digest'), statsMarker: res.headers.get('X-Stats-Marker') };
 }
 
 const facetKey = (id: number, filters: ComplexFilter | undefined) => JSON.stringify([id, filters ?? null]);

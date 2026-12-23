@@ -347,6 +347,42 @@ and waiting work, including cancellation requests and retry delays. Maintenance 
 not a warning. A failed status read says status is unavailable rather than pretending
 there is no work; it does not block dataset use.
 
+The same poll keeps an open dataset page's fields current. Each answer carries the dataset's `fields_digest`
+(`backend/fields_digest.py`): a short text that changes exactly when what its fields' kinds are made of changes, that
+is every field's name, registered type, display type and whether it is indexed (a mirror's own `@local.` fields too),
+and the names in each overlay record (boxes, masks, class probabilities and the rest; a record not yet published has
+none). Nothing that moves with values is in it: no counts, ranges, value lists or times, and not whether a field has
+statistics yet. Every `POST /api/datasets/{id}/field-stats` answer (the sidebar's fields, an opened section's facets,
+streamed or not) carries the same digest in its `X-Fields-Digest` header, read before anything the answer shows, so
+it is never newer than the answer; only the sidebar answer's own first scan of the overlay records a dataset never
+published comes before it, so a first open's header already holds them. When a poll's digest differs from the one the
+sidebar's fields came with, the page asks again for those fields with its opened sections' facets, and for the
+dataset settings' field list, and nothing else: not the grid's samples, the counts, the map or the embeddings. So a
+field written from elsewhere (the SDK, another tab), an overlay kind a statistics run adds or takes away, or a type,
+display type or index changed in another tab reaches an open page within one poll, without a reload; the opened
+sections, filters and selection stay. The page remembers the polled digests it asked for, so an answer that keeps
+disagreeing costs one request, not one a poll, and forgets them all once its newest poll and its fields agree, so a
+kind that changes back and forth is asked for each time. A poll or a fields answer without a digest (an older server, a
+proxy that drops the header) is not compared. Writes of values, update-mode writes of the same fields and statistics
+runs leave the digest as it was, so continuous ingest into a fixed set of fields costs an open page no field request.
+A field's first statistics are not in the digest either. A number written with new samples (append mode) comes with
+its range, but one a sample's edit, a bulk set, an update-mode write or a type change brings is "Statistics pending"
+until a statistics run counts it. For that the same poll carries `stats_marker` and every field-stats answer the
+`X-Stats-Marker` header (the end of the dataset's last finished statistics run as an opaque text, null and no header
+while none ever finished; read in the digest's statement, so before the answer's statistics). When a poll's marker
+differs from the one the sidebar's fields came with and they show a field as "Statistics pending", the page asks
+again for what a kind change asks for, once per polled marker: within one poll of the run that counted the field, it
+shows its range, with the opened sections, filters and selection kept. A page that shows no pending field asks
+nothing whatever the runs do, so continuous ingest still costs it no field request. A poll without the key (an older
+server) is not compared; fields without the header are compared as null, so a field pending before the dataset's
+first run is followed too, and a proxy that drops only the header costs a page showing a pending field one asking per
+finished run. "Pending" is truthful on the server: a run under way when the write that made a field pending landed
+counts it only if its measurement took in all of the field's writes (`backend/statistics.py`, `_publish_field`, by
+the fields the run's barrier found never counted); otherwise the field stays pending, never counted without its
+range, and the next run counts it. The append's range merge counts a new statistics row only for a field the write
+created (its range is then exact); a field that existed without one, after a type change, a rename or clone onto one
+with values or a restore, stays pending until a run counts it.
+
 Expired leases read as stalled, not running, even if no worker is alive to reap them.
 The database supplies stalled and retry-delayed flags, so browser clock skew cannot
 change those labels. The response contains only public progress and display state,
@@ -1351,6 +1387,23 @@ hand-made ones). Both are administrator-only (`/api/datasets/{id}/index-advisor`
   snapshot (catalogs, `pg_stat_*`, `pg_relation_size`; no table scan; 5 s lock timeout); its fenced
   publication only records `index_observations`. The result is the job's `result`; the views read the
   newest one per scope.
+- **A drop while the review reads.** The snapshot holds the catalog's rows, but an index's definition, column
+  texts, predicate and size are read as the catalog is now, so a table or index dropped meanwhile (a deleted
+  dataset's embeddings partition, which the partition sweep drops within a minute; a removal) would come back
+  empty or fail the read. The listing (`_index_query`) deparses an index only once `pg_relation_size` has taken
+  its table's lock (the lock the deparse takes, released at once) and found the table still there, and leaves out
+  every index that did not read whole: it was dropped while read. Nothing is computed from it, it gets no
+  observation, and it closes no removal record. A foreign key whose table or referenced table is already gone when
+  the review reads its foreign keys is not used either (a swept partition keeps its own copy of each foreign key
+  into `embeddings`): it makes no index "needed".
+  That is asked by OID with `pg_table_is_visible` (NULL for a table that is gone; no lock, and no name lookup, so no
+  schema permission check: a role without rights on other schemas reads the same keys), after the listing, whose
+  locks have already shown the session every drop it waited out. The keys are read in `pg_constraint.oid` order, so
+  two reviews of one catalog give an index's reasons in one order. For the instant between the listing's check and
+  its deparse, a read that
+  fails with a database error the queue would not retry is read again in a new transaction, three reads at most
+  (the third error is the review's); a lock timeout goes to the queue's retries as before. Remove and Restore read
+  an index the same way: one whose table is dropped as they read it does not exist.
 - **Telemetry** (`backend/field_usage.py`, `field_usage_daily`). The grid (filter fields compared with
   `=`, `in`, `<`, `<=`, `>`, `>=`, and the sort field; `''` when none, the dataset's baseline), each
   field's filtered sidebar facet and autocomplete, and histograms record (dataset, usage, field, UTC day):

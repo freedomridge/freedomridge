@@ -533,7 +533,9 @@ class ClipEncoder:
             if self.device in (None, 'auto'):
                 self.device = auto_device(torch)
             print(f'Loading cached {self.args.model} on {self.device}', flush=True)
-            self.model = CLIPModel.from_pretrained(self.args.model, local_files_only=True).to(self.device).eval()
+            # use_kernels=False: run no kernel code from the Hub (docs/DEPENDENCIES.md, "Hub kernels").
+            model = CLIPModel.from_pretrained(self.args.model, local_files_only=True, use_kernels=False)
+            self.model = model.to(self.device).eval()
             self.processor = CLIPProcessor.from_pretrained(self.args.model, local_files_only=True)
         assert self.processor is not None
         inputs = pixel_inputs(self.processor, images).to(self.device)

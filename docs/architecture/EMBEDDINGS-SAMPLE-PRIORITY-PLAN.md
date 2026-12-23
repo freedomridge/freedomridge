@@ -29,10 +29,11 @@ rebuilt via DELETE+INSERT (one index, x/y denormalized so the scatter needs no j
   scaled up by `global_total/filtered_total` to fill the budget.
 - Patch-scale scatter (LIKE across r/c field_names) keeps the grid window-sort fallback — no single
   meta row. Fallback also covers any field not yet backfilled.
-- Binary transfer (Part 2): `format=bin` on `/query`, base coords only (no include_fields/patch);
-  4-byte LE header-len + space-padded JSON header + int32 ids / float32 x / float32 y. Frontend
-  branches on response content-type so patch/include_fields (which stay JSON) still work. Format
-  locked by `backend/tests/test_embeddings_binary.py`.
+- Binary transfer (Part 2): `format=bin` on `/query`, for the points and, since the release after
+  3.2.0, one include field's values as a fourth column (DESIGN_DECISIONS.md, "Scatter Data"); not
+  for a patch map or more than one include field. 4-byte LE header-len + space-padded JSON header +
+  int32 ids / float32 x / float32 y. Frontend branches on response content-type, so the answers
+  that stay JSON still work. Format locked by `backend/tests/test_embeddings_binary.py`.
 - Coords stored float4 (REAL) in the rank table — viz doesn't need float8; halves the row width.
 
 Backfill existing data: `DATABASE_URL=... python3 scripts/backfill_viz_rank.py`. Open follow-up

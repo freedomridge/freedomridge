@@ -35,21 +35,27 @@ async function addIdxStage(page: Page, op: string, value: string) {
     await editor.getByRole('button', { name: 'Apply' }).click();
 }
 
-// Every pushState and replaceState from here on, Next's own included (its history patch calls through to these).
+// Every pushState and replaceState from here on, Next's own included (its history patch calls through to these), with
+// the sample it names: its address's `sample=`, or, written without an address, the sample its entry records.
+type HistoryWrite = { write: string; sample: string | null };
 async function recordHistoryWrites(page: Page) {
     await page.addInitScript(() => {
-        const writes: string[] = [];
-        (window as unknown as { __writes: string[] }).__writes = writes;
+        const writes: HistoryWrite[] = [];
+        (window as unknown as { __writes: HistoryWrite[] }).__writes = writes;
         for (const name of ['pushState', 'replaceState'] as const) {
             const write = window.history[name].bind(window.history);
             window.history[name] = (data: unknown, unused: string, url?: string | URL | null) => {
-                writes.push(url ? `${name} url` : name);
+                const sample = url
+                    ? new URL(url, window.location.href).searchParams.get('sample')
+                    : (data as { sample?: { id?: unknown } } | null)?.sample?.id;
+                writes.push({ write: url ? `${name} url` : name, sample: sample == null ? null : String(sample) });
                 write(data, unused, url);
             };
         }
     });
 }
-const historyWrites = (page: Page) => page.evaluate(() => (window as unknown as { __writes: string[] }).__writes.splice(0));
+const historyWrites = (page: Page) => page.evaluate(() => (window as unknown as { __writes: HistoryWrite[] }).__writes.splice(0));
+const pushes = (writes: HistoryWrite[]) => writes.filter((write) => write.write.startsWith('pushState'));
 
 // Every history.back() the page makes from here on (Playwright's own Back isn't one).
 async function countBacks(page: Page) {
@@ -69,6 +75,7 @@ const backs = (page: Page) => page.evaluate(() => (window as unknown as { __back
 const closeButton = (page: Page) => dialog(page).locator('button:has(path[d="M6 18L18 6M6 6l12 12"])');
 
 test('opening a sample is one entry naming it; next and previous add none; Back closes it, Forward and a reload reopen it', async ({ page }) => {
+    await page.clock.install();  // the page's timers, which the test holds still while it steps (below)
     await recordHistoryWrites(page);
     await gotoDataset(page);
     await expectTotal(page, TOTAL);
@@ -83,18 +90,28 @@ test('opening a sample is one entry naming it; next and previous add none; Back 
     await expectAddress(page, { q: '', sample: first });
     expect(await historyLength(page)).toBe(before + 1);
     await page.waitForTimeout(500);
-    expect((await historyWrites(page)).filter((write) => write.startsWith('pushState'))).toHaveLength(1);
+    expect(pushes(await historyWrites(page))).toHaveLength(1);
 
-    // Stepping quickly through samples rewrites the entry once, when the stepping pauses: browsers refuse or drop
-    // history calls past about a hundred in a short while.
+    // Stepping quickly through samples writes nothing until the stepping pauses, then rewrites the entry once: browsers
+    // refuse or drop history calls past about a hundred in a short while. The page's clock stands still while the five
+    // steps are pressed, so no pause falls between them however long each takes to be handled; then it runs on: the
+    // pause. It stops 5 s past the page's time as read here, a time the call can't arrive after (it can't go back).
+    // The steps' writes are all but the opening's late addresses: the router's copy of an address can come a second or
+    // two after it on a slow machine, so copies of the opening's addresses (a replace with an address naming the first
+    // sample, or none) may still be arriving. Every push and every write without an address counts.
+    const ofSteps = (writes: HistoryWrite[]) => writes.filter((write) => write.write !== 'replaceState url' || (write.sample ?? first) !== first);
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 5_000);
     for (let i = 0; i < 5; i += 1) await page.keyboard.press('ArrowRight');
     await expect(heading(page)).not.toHaveText(`Sample ${first}`);
-    await page.waitForTimeout(800);
     const stepped = await shownId(page);
+    expect(ofSteps(await historyWrites(page))).toEqual([]);
+    await page.clock.resume();
     await expectAddress(page, { q: '', sample: stepped });
-    const writes = await historyWrites(page);
-    expect(writes.filter((write) => write.startsWith('pushState'))).toEqual([]);
-    expect(writes.length).toBeLessThanOrEqual(3);  // the entry, its address, and the router's copy of it
+    await page.clock.runFor(1_000);  // a second more of the page's time: anything else due is written by now
+    const writes = ofSteps(await historyWrites(page));
+    expect(pushes(writes)).toEqual([]);
+    expect(writes.filter((write) => write.write === 'replaceState')).toHaveLength(1);  // the entry, rewritten once
+    expect(writes.length).toBeLessThanOrEqual(3);  // with its address and the router's copy of it
     await page.keyboard.press('ArrowLeft');
     await expect(heading(page)).not.toHaveText(`Sample ${stepped}`);
     const shown = await shownId(page);

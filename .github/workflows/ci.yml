@@ -406,11 +406,13 @@ jobs:
         # Known vulnerabilities in any locked package (server, SDK, examples, dev tools). Each
         # ignored ID is an accepted exception explained in docs/DEPENDENCIES.md ("Known audit
         # exceptions"); a new advisory fails this step until it is fixed or accepted there.
+        # GHSA-rr9w-vmjp-9cg9 (Pillow ImageMath, accepted 2026-12-22): no Pillow release fixes it yet; remove it when
+        # one ships and uv.lock takes it.
         run: |
           uv export --frozen --extra cpu --all-groups --no-emit-workspace --no-hashes --format requirements-txt \
             | sed 's/+cpu / /' > "$RUNNER_TEMP/requirements-audit.txt"
           pip-audit --strict --no-deps --disable-pip -r "$RUNNER_TEMP/requirements-audit.txt" \
-            --ignore-vuln PYSEC-2026-3447 --ignore-vuln GHSA-xmj3-9gf7-h52w
+            --ignore-vuln PYSEC-2026-3447 --ignore-vuln GHSA-xmj3-9gf7-h52w --ignore-vuln GHSA-rr9w-vmjp-9cg9
       - name: eslint
         working-directory: frontend
         run: |

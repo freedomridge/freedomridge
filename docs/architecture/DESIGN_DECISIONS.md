@@ -102,8 +102,19 @@ Without tuning: 27s for hash stats. With tuning: 2-3s.
 - `refetchOnWindowFocus: false` everywhere
 - Exponential retry delay: 1s, 2s, 4s (capped 10s), max 3 retries
 
-### Canvas Rendering
-Embeddings panel uses batched `ctx.rect()` with color-bucketed coordinate arrays instead of per-point `ctx.arc()`. Single pass fills typed arrays, one `ctx.fill()` per color bucket. Handles 500K+ points.
+### Scatter Rendering
+The embeddings panel draws its points with WebGL2 (`frontend/lib/scatter-gl.ts`, no library): positions, colours and one byte of layer bits per point are uploaded when they change, and a pan or zoom frame is one `gl.POINTS` draw call per layer in use (points, grid ticks, patch results, selection). A selection uploads the layer bytes only.
+
+A browser that gives no WebGL2 context (Chrome on a machine with no usable graphics card), or loses it, gets the earlier Canvas 2D drawing: color-bucketed coordinate arrays and one `fillRect` per point. Both drawings read the same layer bytes (`scatterLayers`), and `frontend/e2e/embeddings-drawing.spec.ts` reads the picture of each.
+
+The WebGL points have hard edges. Canvas 2D blends a point's edge into the pixels next to it, so the fallback looks a little softer and, zoomed all the way out, a little more filled. The difference is kept on purpose: the crisp points were preferred to softening them in the shader.
+
+### Scatter Data
+The scatter's points travel and are held as columns, never as an object a point. `POST /embeddings/query?format=bin` answers with a small JSON header and one typed column after another: sample ids, x, y, and, when the map is coloured by a field, that field's values (`_embeddings_binary_response`). The values are an index for each point into the header's list of the different values, each exactly as the JSON answer gives it; or, for a field the panel asks as numbers (`value_numbers`) whose every value is a number for certain, one float64 a point. One text that JavaScript and Python might read differently sends the whole column as the list again, so the panel's own rule for what counts as a number decides, as it does for a JSON answer. More than one include field and a patch map answer JSON.
+
+The panel reads the columns as typed arrays over the answer's bytes (`parseEmbeddingsBinary`) and keeps them (`frontend/lib/scatter-points.ts`); a JSON answer's rows and the points looked up for a selection become the same columns. The legend and each point's colour come from the columns by one rule (`colourStats`, `valueColours`), and `frontend/tests/scatter-points.test.cjs` holds that rule to what the panel did while it kept an object a point. At a few million points the objects were the page's memory, and a JSON answer of several hundred MB is written out by the server in one stretch during which the worker answers nothing, its health check included: past five seconds the server replaces the worker and the request is lost.
+
+The map and its colours are two requests. Reading a value from every sample takes the server several times as long as reading the points, so the panel shows the map as soon as it has it and keeps it on screen, in its plain colour and with a note, while a colour field's values are on their way.
 
 ## Versioning
 

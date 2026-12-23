@@ -3724,7 +3724,7 @@ def test_the_existing_job_routes_answer_as_before(world):
         assert set(seen) == (JOB_STATUS_KEYS - {'result', 'error'}) | {'can_control'}, sorted(seen)
         assert seen['can_control'] is False
         active = (await w.call(ADMIN, 'GET', f'/api/datasets/{ORDINARY_DS}/jobs/active')).json()
-        assert set(active) == {'running', 'resuming', 'waiting', 'next_cursor'}
+        assert set(active) == {'running', 'resuming', 'waiting', 'next_cursor', 'fields_digest', 'stats_marker'}
         running = {entry['id']: entry for entry in active['running']}[jobs['ordinary_running']]
         assert set(running) == ACTIVE_KEYS, sorted(running)
         assert running['progress'] == {'done': 5, 'total': None, 'message': ORD_PROGRESS}

@@ -143,8 +143,9 @@ function FieldDescriptionTip({ field, children }: { field?: SchemaField; childre
     );
 }
 
-// A field whose statistics are still pending shows only its header: there is nothing to expand.
-function isStatsPending(field: SchemaField): boolean {
+// A field whose statistics are still pending shows only its header: there is nothing to expand. The page's jobs poll
+// asks for the fields again when a statistics run finishes while one shows so (DatasetJobs).
+export function isStatsPending(field: SchemaField): boolean {
     return !!field.stats_pending && (field.type === 'number' || field.type === 'datetime' || field.type === 'unknown');
 }
 

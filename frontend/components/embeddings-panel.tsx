@@ -7,6 +7,11 @@ import { crashedBefore, currentPageLoad, loadMarker } from '@/lib/load-marker';
 import { useUser } from '@/contexts/UserContext';
 import { refusal, type AccessLevel } from '@/lib/access-level';
 import { withGrain } from '@/contexts/FilterContext';
+import { createScatterGl, scatterLayers, LAYER_BACKGROUND, LAYER_HIGHLIGHT, LAYER_PATCH, LAYER_SELECTED, type ScatterGl } from '@/lib/scatter-gl';
+import {
+    NO_POINTS, NO_COLOUR_STATS, PLAIN_COLOUR, appendPoints, colourStats, hasId, pointColourBytes, pointsFromRows, sortedIds, valueAt, valueColours, valuesFor,
+    type ScatterRow,
+} from '@/lib/scatter-points';
 
 interface Props {
     datasetId: number;
@@ -24,34 +29,20 @@ interface Props {
     level?: AccessLevel | null;  // the user's level in the dataset: running the reduction takes edit
 }
 
-interface Point {
-    sample_id: number;
-    x: number;
-    y: number;
-    [key: string]: unknown;
-}
-
-// Stable empty-array reference so `embeddingsData?.points ?? EMPTY_POINTS` keeps the
-// same identity across renders when there are no points (a fresh `[]` would change the
-// identity of basePoints every render and re-fire the effects/memos that depend on it).
-const EMPTY_POINTS: Point[] = [];
-
-const PALETTE = [
-    '#e6194b', '#3cb44b', '#ffe119', '#4363d8', '#f58231', '#911eb4', '#46f0f0', '#f032e6', '#bcf60c', '#fabebe',
-    '#008080', '#e6beff', '#9a6324', '#fffac8', '#800000', '#aaffc3', '#808000', '#ffd8b1', '#000075', '#808080'
-];
-
-function finiteNumericValue(value: unknown): number | null {
-    if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
-    const numeric = Number(value);
-    return Number.isFinite(numeric) ? numeric : null;
-}
+const NO_PATCH_KEYS: ReadonlySet<string> = new Set();
+const NO_BYTES = new Uint8Array(0);
+// PLAIN_COLOUR (#3b82f6) as bytes: every point when the map is not coloured by a field.
+const PLAIN_BYTES = [59, 130, 246] as const;
 
 export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, filters, hasObjects = false, highlightedIds = [], patchHighlightKeys, onPatchSelection, level = null }: Props) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
     // The lasso outline lives on its own canvas above the points, so drawing it never repaints them.
     const overlayRef = useRef<HTMLCanvasElement>(null);
     const containerRef = useRef<HTMLDivElement>(null);
+    // The points are drawn with WebGL2 (lib/scatter-gl.ts), or with Canvas 2D where the browser gives no WebGL2
+    // context or loses it. A canvas keeps the kind of context it first gave, so each drawing has its own canvas.
+    const [drawing, setDrawing] = useState<'webgl' | 'canvas2d'>('webgl');
+    const scatterGl = useRef<ScatterGl | null>(null);
     const { user } = useUser();
 
     const [colorField, setColorField] = useState<string>('');
@@ -150,27 +141,76 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     }, [availableFields, embeddingField]);
 
 
-    const { data: embeddingsData, isLoading, isFetching, isPlaceholderData, status, refetch } = useQuery({
-        queryKey: ['embeddings', datasetId, embeddingField, scatterFilters, colorField, samplePct],
-        queryFn: () => {
-            // Mark this load in-progress; cleared on successful render / normal unmount. A
-            // leftover marker on the next mount means the tab crashed mid-load (see init).
-            try { sessionStorage.setItem(attemptKey, loadMarker(samplePct, currentPageLoad())); } catch { /* ignore */ }
-            // patch_position is a synthetic field added by the backend for patch queries — don't request it as include_field
-            const includeFields = colorField && colorField !== 'patch_position' ? [colorField] : undefined;
-            return getEmbeddings(datasetId, embeddingField, scatterFilters, includeFields, samplePct);
-        },
-        // Gate on the field actually being one of availableFields: the default
-        // embeddingField ('clip') may not exist for this dataset, and firing a query for
-        // an invalid field wastes a request + flashes the empty state before the
-        // auto-select effect switches to a real field.
-        enabled: !!datasetId && !!availableFields && availableFields.includes(embeddingField),
+    // A number field's values are asked for as numbers: the answer then holds one number a point, where it would list
+    // every different value as text (a measurement differs in nearly every point).
+    const colorFieldType = schema.find(f => f.name === colorField)?.type;
+    const colorIsNumber = colorFieldType === 'number';
+    // patch_position is a synthetic field added by the backend for patch queries — it is not requested as an include field.
+    const wantsValues = !!colorField && colorField !== 'patch_position';
+    // Gate on the field actually being one of availableFields: the default
+    // embeddingField ('clip') may not exist for this dataset, and firing a query for
+    // an invalid field wastes a request + flashes the empty state before the
+    // auto-select effect switches to a real field.
+    const mapEnabled = !!datasetId && !!availableFields && availableFields.includes(embeddingField);
+    const askMap = (includeFields: string[] | undefined, asNumbers: boolean) => {
+        // Mark this load in-progress; cleared on successful render / normal unmount. A
+        // leftover marker on the next mount means the tab crashed mid-load (see init).
+        try { sessionStorage.setItem(attemptKey, loadMarker(samplePct, currentPageLoad())); } catch { /* ignore */ }
+        return getEmbeddings(datasetId, embeddingField, scatterFilters, includeFields, samplePct, asNumbers);
+    };
+    // The map itself: its points, with no field's values. It is on screen as soon as it has come, and it stays there
+    // while a colour field's values are on their way: reading a value from every sample takes the server several
+    // times as long as reading the points.
+    const plainMap = useQuery({
+        queryKey: ['embeddings', datasetId, embeddingField, scatterFilters, '', samplePct, false],
+        queryFn: () => askMap(undefined, false),
+        enabled: mapEnabled,
         staleTime: 60_000,
         refetchOnWindowFocus: false,
         placeholderData: (previousData: EmbeddingsResponse | undefined) => previousData,
     });
+    // The same points with the colour field's values. It has no placeholder: until its own answer has come there are
+    // no values, and the plain map is what is shown.
+    const colouredMap = useQuery({
+        queryKey: ['embeddings', datasetId, embeddingField, scatterFilters, colorField, samplePct, colorIsNumber, 'values'],
+        queryFn: () => askMap([colorField], colorIsNumber),
+        enabled: mapEnabled && wantsValues,
+        staleTime: 60_000,
+        refetchOnWindowFocus: false,
+    });
+    const coloured = wantsValues ? colouredMap.data : undefined;
+    const embeddingsData = coloured ?? plainMap.data;
+    const coloursLoading = wantsValues && !coloured && colouredMap.fetchStatus === 'fetching';
+    const coloursFailed = wantsValues && !coloured && colouredMap.status === 'error' && colouredMap.fetchStatus !== 'fetching';
+    // The field the points are coloured by now: none while its values are on their way (or could not be read), when the
+    // map is drawn in its plain colour with a note beside it and no legend.
+    const shownColorField = wantsValues && !coloured ? '' : colorField;
+    const isLoading = plainMap.isLoading;
+    // Lays "Loading embeddings..." over the map: only while there is no map to show for this field, these filters and
+    // this sample.
+    const isFetching = plainMap.isFetching && !coloured;
+    const isPlaceholderData = !coloured && plainMap.isPlaceholderData;
+    const status = plainMap.status;
+    const refetch = () => { void plainMap.refetch(); if (wantsValues) void colouredMap.refetch(); };
+    // Nothing of the map is on its way any more.
+    const settled = !plainMap.isFetching && !(wantsValues && colouredMap.isFetching);
 
-    const basePoints = embeddingsData?.points ?? EMPTY_POINTS;
+    // The points as columns (lib/scatter-points.ts): one typed array for each thing a point has, not one object a point.
+    // A JSON answer's rows (a patch map, an older server) become columns here. The values that came with the points
+    // are used only while they are those of the field now coloured by: points kept on screen while another field's
+    // are on their way are not coloured by the earlier field.
+    const colourKeys = useMemo(() => (colorField ? [colorField, colorField.replace('.', '_')] : undefined), [colorField]);
+    const basePoints = useMemo(() => {
+        if (!embeddingsData) return NO_POINTS;
+        return valuesFor(embeddingsData.points ?? pointsFromRows(embeddingsData.rows ?? [], colourKeys), colourKeys);
+    }, [embeddingsData, colourKeys]);
+    // Whether a sample is among them, by a sorted copy of their ids made when first asked (a map nothing is selected
+    // on never needs one). A set of every id, made each time the grid's selection changed, was a few hundred MB on a
+    // map of millions.
+    const baseHas = useMemo(() => {
+        let sorted: Int32Array | null = null;
+        return (id: number) => hasId(sorted ??= sortedIds(basePoints), id);
+    }, [basePoints]);
     const totalPoints = embeddingsData?.total || 0;
     const isSampled = embeddingsData?.sampled || false;
     const rankStale = embeddingsData?.rank_stale === true;
@@ -180,17 +220,16 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
 
 
     // Extra points fetched for IDs not in the base sample (e.g., grid selections)
-    const [extraPoints, setExtraPoints] = useState<Point[]>([]);
+    const [extraPoints, setExtraPoints] = useState<ScatterRow[]>([]);
 
     // Fetch coordinates for highlighted/selected IDs missing from base points
     useEffect(() => {
         if (!datasetId || !embeddingField) return;
         let cancelled = false;
 
-        const baseIdSet = new Set(basePoints.map((p: Point) => p.sample_id));
         const missingIds = [
-            ...highlightedIds.filter(id => !baseIdSet.has(id)),
-            ...selectedIds.filter(id => !baseIdSet.has(id)),
+            ...highlightedIds.filter(id => !baseHas(id)),
+            ...selectedIds.filter(id => !baseHas(id)),
         ];
         const uniqueMissing = [...new Set(missingIds)];
 
@@ -212,7 +251,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             .catch(() => {});
 
         return () => { cancelled = true; };
-    }, [highlightedIds, selectedIds, basePoints, datasetId, embeddingField, colorField]);
+    }, [highlightedIds, selectedIds, baseHas, datasetId, embeddingField, colorField]);
 
     // Clear extra points and patch selection when embedding field changes
     // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronize existing per-view UI state after a prop or client-mount change
@@ -243,8 +282,9 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         if (allKeys.size === 0) return;
 
         // Find keys not in base points
-        const baseKeySet = new Set(basePoints.map((p: Point) => p.field_name ? `${p.sample_id}_${p.field_name}` : ''));
-        const extraKeySet = new Set(extraPoints.map((p: Point) => p.field_name ? `${p.sample_id}_${p.field_name}` : ''));
+        const baseKeySet = new Set<string>();
+        if (basePoints.fieldNames) for (let i = 0; i < basePoints.count; i++) baseKeySet.add(`${basePoints.ids[i]}_${basePoints.fieldNames[i]}`);
+        const extraKeySet = new Set(extraPoints.map(p => p.field_name ? `${p.sample_id}_${p.field_name}` : ''));
         const missing: Array<{ sample_id: number; field_name: string }> = [];
         for (const key of allKeys) {
             if (baseKeySet.has(key) || extraKeySet.has(key)) continue;
@@ -283,157 +323,65 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         return () => document.removeEventListener('mousedown', handler);
     }, [samplePickerOpen]);
 
-    // Merge base + extra points
+    // The base points with the looked-up ones after them
     const points = useMemo(() => {
         if (extraPoints.length === 0) return basePoints;
         // For patches, dedup by (sample_id, field_name); for whole-image, by sample_id
+        let fresh: ScatterRow[];
         if (isPatchField) {
-            const baseKeySet = new Set(basePoints.map((p: Point) => p.field_name ? `${p.sample_id}_${p.field_name}` : `${p.sample_id}`));
-            const deduped = extraPoints.filter(p => {
-                const key = p.field_name ? `${p.sample_id}_${p.field_name}` : `${p.sample_id}`;
-                return !baseKeySet.has(key);
-            });
-            return [...basePoints, ...deduped];
+            const baseKeySet = new Set<string>();
+            for (let i = 0; i < basePoints.count; i++) {
+                const fieldName = basePoints.fieldNames?.[i];
+                baseKeySet.add(fieldName ? `${basePoints.ids[i]}_${fieldName}` : `${basePoints.ids[i]}`);
+            }
+            fresh = extraPoints.filter(p => !baseKeySet.has(p.field_name ? `${p.sample_id}_${p.field_name}` : `${p.sample_id}`));
+        } else {
+            fresh = extraPoints.filter(p => !baseHas(p.sample_id));
         }
-        const baseIdSet = new Set(basePoints.map((p: Point) => p.sample_id));
-        const deduped = extraPoints.filter(p => !baseIdSet.has(p.sample_id));
-        return [...basePoints, ...deduped];
-    }, [basePoints, extraPoints, isPatchField]);
+        return appendPoints(basePoints, valuesFor(pointsFromRows(fresh, colourKeys), colourKeys));
+    }, [basePoints, baseHas, extraPoints, isPatchField, colourKeys]);
 
     // Compute extent from base points only (stable across extra point additions)
     const extent = useMemo(() => {
-        if (basePoints.length === 0) return null;
+        if (basePoints.count === 0) return null;
+        const { xs, ys } = basePoints;
         let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-        for (const p of basePoints) {
-            if (p.x < minX) minX = p.x;
-            if (p.x > maxX) maxX = p.x;
-            if (p.y < minY) minY = p.y;
-            if (p.y > maxY) maxY = p.y;
+        for (let i = 0; i < basePoints.count; i++) {
+            if (xs[i] < minX) minX = xs[i];
+            if (xs[i] > maxX) maxX = xs[i];
+            if (ys[i] < minY) minY = ys[i];
+            if (ys[i] > maxY) maxY = ys[i];
         }
         return { minX, maxX, minY, maxY };
     }, [basePoints]);
 
-    // Normalize all points using the base extent. Coords live in two parallel
-    // Float32Arrays indexed against `points` (NOT a copied object array): at millions
-    // of points the old `points.map(p => ({...p, nx, ny}))` spread cost ~240MB of new
-    // objects on top of the base array; two Float32Arrays are ~8MB each. Read coords as
-    // norm.nx[i]/norm.ny[i] and the rest of the point as points[i].
+    // Normalize all points using the base extent, into two more columns beside the points' own:
+    // read coords as norm.nx[i]/norm.ny[i].
     const norm = useMemo(() => {
-        if (!extent || points.length === 0) return { nx: new Float32Array(0), ny: new Float32Array(0) };
+        if (!extent || points.count === 0) return { nx: new Float32Array(0), ny: new Float32Array(0) };
         const rangeX = extent.maxX - extent.minX || 1;
         const rangeY = extent.maxY - extent.minY || 1;
-        const n = points.length;
+        const n = points.count;
         const nx = new Float32Array(n);
         const ny = new Float32Array(n);
         for (let i = 0; i < n; i++) {
-            nx[i] = (points[i].x - extent.minX) / rangeX;
-            ny[i] = (points[i].y - extent.minY) / rangeY;
+            nx[i] = (points.xs[i] - extent.minX) / rangeX;
+            ny[i] = (points.ys[i] - extent.minY) / rangeY;
         }
         return { nx, ny };
     }, [points, extent]);
 
-    // Compute color stats and legend data. Keyed on the coloured field's type, not the whole schema:
-    // the schema gets a new identity each time a sidebar field's stats arrive, and a new colorStats
-    // repaints every point (also with no colour field chosen, and in the middle of a lasso drag).
-    const colorFieldType = schema.find(f => f.name === colorField)?.type;
-    const colorStats = useMemo(() => {
-        if (!points || !colorField) return { min: 0, max: 1, hasRange: false, type: 'string' as const, uniqueValues: [] as string[] };
-
-        const aliasedField = colorField.replace('.', '_');
-        const values = points.map((p: Point) => p[colorField] ?? p[aliasedField]).filter((v: unknown) => v !== undefined && v !== null);
-        const isNumber = colorFieldType === 'number';
-
-        if (isNumber) {
-            let min = Infinity, max = -Infinity;
-            let hasRange = false;
-            for (const value of values) {
-                const numericValue = finiteNumericValue(value);
-                if (numericValue === null) continue;
-                hasRange = true;
-                if (numericValue < min) min = numericValue;
-                if (numericValue > max) max = numericValue;
-            }
-            return { min: hasRange ? min : 0, max: hasRange ? max : 0, hasRange, type: 'number' as const, uniqueValues: [] as string[] };
-        }
-
-        // Categorical — compute unique values for legend
-        const uniqueSet = new Set<string>();
-        values.forEach((v: unknown) => {
-            if (Array.isArray(v)) {
-                if (v.length > 0) uniqueSet.add(String(v[v.length - 1]));
-            } else {
-                uniqueSet.add(String(v));
-            }
-        });
-
-        return {
-            min: 0, max: 1, hasRange: false,
-            type: 'string' as const,
-            uniqueValues: Array.from(uniqueSet).sort(),
-        };
-    }, [points, colorField, colorFieldType]);
-
-    // value -> position in the sorted unique list, as a Map so the lookup is O(1).
-    //
-    // This used to be `uniqueValues.indexOf(str)` inside getColorForValue — O(U) — and
-    // renderLayers resolves a colour for EVERY point inside a memo whose deps include
-    // selectedIdSet, so the whole O(N·U) pass was repaid on every selection change (each grid
-    // checkbox tick). `uniqueValues` is built from the data with no cardinality bound and the
-    // Color-by dropdown offers every string/enum/number field, so colouring samples by a
-    // high-cardinality field (filename, source_id) approached O(N²) and froze the tab.
-    //
-    // Same ordering as before — index into the same sorted array — so every point keeps the exact
-    // colour it had, and the legend still agrees with the points.
-    const colorIndex = useMemo(
-        () => new Map(colorStats.uniqueValues.map((v, i) => [v, i])),
-        [colorStats],
+    // The legend's data and each value's colour (lib/scatter-points.ts). Keyed on the coloured field's type
+    // (colorFieldType, above), not the whole schema: the schema gets a new identity each time a sidebar field's stats
+    // arrive, and new stats repaint every point (also with no colour field chosen, and in the middle of a lasso drag).
+    const colorStats = useMemo(
+        () => (shownColorField ? colourStats(points, colorFieldType === 'number') : NO_COLOUR_STATS),
+        [points, shownColorField, colorFieldType],
     );
-
-    // Helper to get color for a value (used by both points and legend)
-    const getColorForValue = useCallback((val: unknown) => {
-        if (val === undefined || val === null) return '#52525b';
-
-        if (colorStats.type === 'string') {
-            const str = String(val);
-            // Use index in sorted unique values for deterministic, collision-free colors
-            const idx = colorIndex.get(str);
-            // `!== undefined`, not a truthiness check — index 0 is a valid palette slot.
-            if (idx !== undefined) return PALETTE[idx % PALETTE.length];
-            // Fallback to hash for values not in the unique set
-            let hash = 0;
-            for (let i = 0; i < str.length; i++) {
-                hash = str.charCodeAt(i) + ((hash << 5) - hash);
-            }
-            return PALETTE[Math.abs(hash) % PALETTE.length];
-        }
-
-        if (colorStats.type === 'number') {
-            const num = finiteNumericValue(val);
-            if (num === null || !colorStats.hasRange) return '#52525b';
-            const range = colorStats.max - colorStats.min || 1;
-            const t = Math.max(0, Math.min(1, (num - colorStats.min) / range));
-            // Red (low) → Yellow (mid) → Green (high)
-            const r = t < 0.5 ? 255 : Math.round(255 * (1 - (t - 0.5) * 2));
-            const g = t < 0.5 ? Math.round(255 * t * 2) : 255;
-            return `rgb(${r}, ${g}, 60)`;
-        }
-
-        return '#3b82f6';
-    }, [colorStats, colorIndex]);
-
-    const getColor = useCallback((point: Point) => {
-        if (!colorField) return '#3b82f6'; // Default blue
-
-        // Backend aliases dotted fields: "detections.label" → "detections_label"
-        let val = point[colorField] ?? point[colorField.replace('.', '_')];
-
-        // Array fields (tags, inferred_tags, …) - color by the last/most-specific value
-        if (Array.isArray(val)) {
-            val = val.length > 0 ? val[val.length - 1] : null;
-        }
-
-        return getColorForValue(val);
-    }, [colorField, getColorForValue]);
+    // A value's colour, for the points and the legend alike. A different value's colour is worked out once, not once
+    // for each of its points.
+    const colours = useMemo(() => valueColours(colorStats), [colorStats]);
+    const getColorForValue = colours.css;
 
     // Point in Polygon (Ray Casting)
     const isPointInPolygon = (x: number, y: number, poly: { x: number, y: number }[]) => {
@@ -470,10 +418,30 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         return () => { cancelAnimationFrame(raf); ro.disconnect(); };
     }, []);
 
+    // Which layers each point is drawn in (lib/scatter-gl.ts). Both drawings read these, so they cannot disagree.
+    const pointLayers = useMemo(() => scatterLayers(points.ids, points.fieldNames, {
+        selectedIds: selectedIdSet,
+        selectedPatchKeys: isPatchField ? selectedPatchKeys : NO_PATCH_KEYS,
+        highlightedIds: highlightedIdSet,
+        patchHighlightKeys,
+    }), [points, selectedIdSet, highlightedIdSet, patchHighlightKeys, selectedPatchKeys, isPatchField]);
+
+    // WebGL: each point's colour as three bytes. Built when the points or their colouring change, not on a selection.
+    const pointColors = useMemo(() => {
+        if (drawing !== 'webgl') return NO_BYTES;
+        if (!shownColorField) {
+            const plain = new Uint8Array(points.count * 3);
+            for (let at = 0; at < plain.length; at += 3) plain.set(PLAIN_BYTES, at);
+            return plain;
+        }
+        return pointColourBytes(points, colours.bytes);
+    }, [points, colours, shownColorField, drawing]);
+
+    // Canvas 2D only (WebGL keeps the points on the GPU and needs none of this).
     // Precompute draw layers in PIXEL space (offset by +20, scaled by the canvas size),
     // keyed off everything EXCEPT the transform. Pan/zoom only change `transform`, which
     // is applied with ctx.translate/scale at draw time — so the per-point work (color
-    // resolution incl. the O(unique) indexOf in getColor, selection tests, bucketing) is
+    // resolution, selection tests, bucketing) is
     // done ONCE here per data/color/selection/size change instead of on every frame.
     const renderLayers = useMemo(() => {
         const drawW = canvasSize.w - 40;
@@ -484,46 +452,34 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             patch: new Float32Array(0),
             selected: [] as Array<{ color: string; coords: Float32Array }>,
         };
-        if (drawW <= 0 || drawH <= 0 || points.length === 0 || norm.nx.length !== points.length) return empty;
+        if (drawing !== 'canvas2d' || drawW <= 0 || drawH <= 0 || points.count === 0 || norm.nx.length !== points.count) return empty;
+        const colourAt = (i: number) => (shownColorField ? colours.css(valueAt(points, i)) : PLAIN_COLOUR);
 
         const { nx, ny } = norm;
-        const hasSelection = selectedIdSet.size > 0;
-        const usePatchSelection = isPatchField && selectedPatchKeys.size > 0;
-        const isPointSelected = (p: Point) =>
-            usePatchSelection && p.field_name
-                ? selectedPatchKeys.has(`${p.sample_id}_${p.field_name}`)
-                : selectedIdSet.has(p.sample_id);
-
         const bgMap = new Map<string, number[]>();
         const selMap = new Map<string, number[]>();
         const highlight: number[] = [];
         const patch: number[] = [];
 
-        for (let i = 0; i < points.length; i++) {
-            const p = points[i];
+        for (let i = 0; i < points.count; i++) {
             const px = nx[i] * drawW + 20;
             const py = ny[i] * drawH + 20;
-            const selected = hasSelection && isPointSelected(p);
-            const isHi = highlightedIdSet.has(p.sample_id);
+            const layers = pointLayers[i];
 
             // 1. Background — everything not selected and not (checkbox-)highlighted
-            if (!selected && !isHi) {
-                const color = getColor(p);
+            if (layers & LAYER_BACKGROUND) {
+                const color = colourAt(i);
                 let b = bgMap.get(color);
                 if (!b) { b = []; bgMap.set(color, b); }
                 b.push(px, py);
             }
             // 2. Highlighted checkboxes — highlighted and not sample-selected
-            if (isHi && !(hasSelection && selectedIdSet.has(p.sample_id))) {
-                highlight.push(px, py);
-            }
+            if (layers & LAYER_HIGHLIGHT) highlight.push(px, py);
             // 2b. Patch search results
-            if (p.field_name && patchHighlightKeys && patchHighlightKeys.has(`${p.sample_id}_${p.field_name}`)) {
-                patch.push(px, py);
-            }
+            if (layers & LAYER_PATCH) patch.push(px, py);
             // 3. Selected (brushed)
-            if (selected) {
-                const color = getColor(p);
+            if (layers & LAYER_SELECTED) {
+                const color = colourAt(i);
                 let b = selMap.get(color);
                 if (!b) { b = []; selMap.set(color, b); }
                 b.push(px, py);
@@ -538,16 +494,42 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             patch: Float32Array.from(patch),
             selected: toLayers(selMap),
         };
-    }, [norm, points, getColor, selectedIdSet, highlightedIdSet, patchHighlightKeys, selectedPatchKeys, isPatchField, canvasSize]);
+    }, [norm, points, colours, shownColorField, pointLayers, canvasSize, drawing]);
+
+    // WebGL: the drawer of this canvas, for as long as the canvas is the WebGL one. A browser that gives no WebGL2
+    // context, or loses it later, gets the Canvas 2D drawing below instead.
+    useEffect(() => {
+        const canvas = canvasRef.current;
+        if (drawing !== 'webgl' || !canvas) return;
+        const gl = createScatterGl(canvas, () => setDrawing('canvas2d'));
+        if (!gl) {
+            setDrawing('canvas2d');
+            return;
+        }
+        scatterGl.current = gl;
+        return () => { gl.destroy(); scatterGl.current = null; };
+    }, [drawing]);
+    // WebGL: the points go to the GPU when they change, each part by itself: a selection uploads one byte a point.
+    // These run before the draw below, and again after the drawer is made anew.
+    useEffect(() => { scatterGl.current?.setPositions(norm.nx, norm.ny); }, [norm, drawing]);
+    useEffect(() => { scatterGl.current?.setColors(pointColors); }, [pointColors, drawing]);
+    useEffect(() => { scatterGl.current?.setLayers(pointLayers); }, [pointLayers, drawing]);
 
     // Draw loop — replays the precomputed layers under the current transform. rAF-coalesced
     // so a burst of pan/zoom events (wheel, mousemove) collapses to one redraw per frame.
     useEffect(() => {
+        const { w, h } = canvasSize;
+        if (w <= 0 || h <= 0) return;
+        if (drawing === 'webgl') {
+            // The points are on the GPU already: a frame is the view and one draw per layer in use.
+            const raf = requestAnimationFrame(() => scatterGl.current?.draw({
+                width: w, height: h, zoom: transform.k, panX: transform.x, panY: transform.y, dimmed: selectedIdSet.size > 0,
+            }));
+            return () => cancelAnimationFrame(raf);
+        }
         const canvas = canvasRef.current;
         const ctx = canvas?.getContext('2d');
         if (!canvas || !ctx) return;
-        const { w, h } = canvasSize;
-        if (w <= 0 || h <= 0) return;
 
         const raf = requestAnimationFrame(() => {
             // Reassigning canvas.width/height resets all context state each frame (incl.
@@ -649,7 +631,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             ctx.restore();
         });
         return () => cancelAnimationFrame(raf);
-    }, [renderLayers, transform, selectedIdSet, canvasSize]);
+    }, [renderLayers, transform, selectedIdSet, canvasSize, drawing, norm, pointColors, pointLayers]);
 
     // Lasso outline (screen space) on the overlay canvas. Each mouse move during a shift-drag adds a
     // vertex; drawing it on the points canvas would repaint every point per move.
@@ -687,15 +669,15 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     }, [selectionPolygon, isSelecting, canvasSize]);
 
     // Persist the sample % as the last working value ONLY once the CURRENT sample's data
-    // has settled (!isFetching, so not stale placeholder data mid-refetch) and rendered,
+    // has settled (nothing on its way, so not stale placeholder data mid-refetch) and rendered,
     // and clear the crash sentinel. The draw effect above runs first, so a render crash
     // leaves the sentinel set -> small-sample recovery on reload.
     useEffect(() => {
-        if (!isFetching && norm.nx.length > 0) {
+        if (settled && norm.nx.length > 0) {
             try { localStorage.setItem(storageKey, String(samplePct)); } catch { /* ignore */ }
             try { sessionStorage.removeItem(attemptKey); } catch { /* ignore */ }
         }
-    }, [samplePct, storageKey, attemptKey, norm.nx.length, isFetching]);
+    }, [samplePct, storageKey, attemptKey, norm.nx.length, settled]);
 
     // Normal teardown clears the attempt sentinel; a crash (tab killed) skips this cleanup,
     // so the leftover sentinel triggers small-sample recovery on the next mount. A reload or
@@ -745,13 +727,13 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             const visibleSelectedIds: number[] = [];
             const patchKeys = new Set<string>();
             const { nx, ny } = norm;
-            for (let i = 0; i < points.length; i++) {
-                const p = points[i];
+            for (let i = 0; i < points.count; i++) {
                 const px = (nx[i] * drawW + 20) * transform.k + transform.x;
                 const py = (ny[i] * drawH + 20) * transform.k + transform.y;
                 if (isPointInPolygon(px, py, selectionPolygon)) {
-                    visibleSelectedIds.push(p.sample_id);
-                    if (p.field_name) patchKeys.add(`${p.sample_id}_${p.field_name}`);
+                    visibleSelectedIds.push(points.ids[i]);
+                    const fieldName = points.fieldNames?.[i];
+                    if (fieldName) patchKeys.add(`${points.ids[i]}_${fieldName}`);
                 }
             }
 
@@ -868,7 +850,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
 
         canvas.addEventListener('wheel', onWheel, { passive: false });
         return () => canvas.removeEventListener('wheel', onWheel);
-    }, []); // Empty dependency array - listener doesn't need to be recreated
+    }, [drawing]); // Each drawing has its own canvas element: the listener moves with it
 
     const handleResetZoom = () => {
         setTransform({ k: 1, x: 0, y: 0 });
@@ -937,7 +919,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                                     onClick={() => setSamplePickerOpen(true)}
                                     className="text-xs px-2 py-1 rounded border bg-zinc-800 border-zinc-700 text-zinc-400 hover:text-white hover:border-zinc-600 transition-colors"
                                 >
-                                    {!isSampled && points.length > 0
+                                    {!isSampled && points.count > 0
                                         ? 'Sample: All'
                                         : `Sample: ${samplePct >= 100 ? 'All' : `${samplePct}%`}`
                                     }
@@ -988,11 +970,11 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                             <span>✕</span>
                         </button>
                     )}
-                    {points.length > 0 && (
+                    {points.count > 0 && (
                         <span data-testid="embeddings-point-count" className="text-xs text-zinc-500 whitespace-nowrap">
                             {isSampled
-                                ? `${points.length.toLocaleString()} / ${totalPoints.toLocaleString()} points`
-                                : `${points.length.toLocaleString()} points`
+                                ? `${points.count.toLocaleString()} / ${totalPoints.toLocaleString()} points`
+                                : `${points.count.toLocaleString()} points`
                             }
                         </span>
                     )}
@@ -1005,8 +987,10 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                 className="flex-1 relative overflow-hidden cursor-crosshair"
             >
                 <canvas
+                    key={drawing}
                     ref={canvasRef}
                     data-testid="embeddings-canvas"
+                    data-drawing={drawing}
                     onMouseDown={handleMouseDown}
                     onMouseMove={handleMouseMove}
                     onMouseUp={handleMouseUp}
@@ -1030,6 +1014,26 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                             </svg>
                             <div className="text-sm text-zinc-400">Loading embeddings...</div>
                         </div>
+                    </div>
+                )}
+
+                {/* A colour field's values on their way, or not read: the map is on screen in its plain colour meanwhile,
+                    and this is where the legend will be. A failure is said, with a way to ask again. */}
+                {coloursLoading && !isFetching && (
+                    <div data-testid="embeddings-colours-loading" className="absolute top-4 right-4 flex items-center gap-2 bg-zinc-900/90 backdrop-blur-sm border border-zinc-700 rounded-lg px-3 py-2 text-xs text-zinc-300">
+                        <svg className="w-3.5 h-3.5 text-cyan-400 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                        Loading colours for {colorField}...
+                    </div>
+                )}
+                {coloursFailed && !isFetching && (
+                    <div data-testid="embeddings-colours-failed" className="absolute top-4 right-4 flex items-center gap-2 bg-zinc-900/90 backdrop-blur-sm border border-zinc-700 rounded-lg px-3 py-2 text-xs text-red-300">
+                        Could not load the values of {colorField}
+                        <button onClick={() => { void colouredMap.refetch(); }} className="px-2 py-0.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-medium">
+                            Retry
+                        </button>
                     </div>
                 )}
 
@@ -1072,7 +1076,7 @@ ds.compute_visualization()   # UMAP → this scatter`}</pre>
                 {/* Empty State (fields exist, loading completed, zero points). Two causes with
                     different fixes: active filters excluding everything, vs vectors uploaded but
                     never UMAP-reduced (x/y still NULL) — offer the reduction inline for the latter. */}
-                {!isLoading && !isFetching && status === 'success' && embeddingField && availableFields && availableFields.length > 0 && (!points || points.length === 0) && (
+                {!isLoading && !isFetching && status === 'success' && embeddingField && availableFields && availableFields.length > 0 && points.count === 0 && (
                     <div className="absolute inset-0 flex items-center justify-center">
                         <div className="text-center text-zinc-500 max-w-md px-4" data-testid="embeddings-empty-no-points">
                             {scatterFilters && scatterFilters.filters && scatterFilters.filters.length > 0 ? (
@@ -1109,7 +1113,7 @@ ds.compute_visualization()   # UMAP → this scatter`}</pre>
                 )}
 
                 {/* Legend */}
-                {colorField && colorStats && (
+                {shownColorField && colorStats && (
                     <div className="absolute top-4 right-4 bg-zinc-900/90 backdrop-blur-sm border border-zinc-700 rounded-lg p-3 text-xs max-h-64 overflow-y-auto">
                         <div className="font-semibold text-white mb-2">{colorField}</div>
                         {colorStats.type === 'number' ? colorStats.hasRange ? (

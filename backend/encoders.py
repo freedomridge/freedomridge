@@ -165,7 +165,8 @@ def _encode_sync(prompt: str, checkpoint: str) -> List[float]:
             # its `config:` annotation in cls.__dict__, which Python 3.14's lazy annotations leave
             # empty, so the towers inherit the full CLIPConfig and loading fails (no hidden_size).
             config = CLIPTextConfig.from_pretrained(checkpoint)
-            model = CLIPTextModelWithProjection.from_pretrained(checkpoint, config=config).eval()
+            # use_kernels=False: run no kernel code from the Hub (docs/DEPENDENCIES.md, "Hub kernels").
+            model = CLIPTextModelWithProjection.from_pretrained(checkpoint, config=config, use_kernels=False).eval()
         except Exception as error:
             # A model this server can't load (no internet for its first download, no disk, a checkpoint that
             # isn't one) is what it can't do, said in its words, not a fault: the details go to the log, where
@@ -225,7 +226,8 @@ def _encode_image_sync(image_bytes: bytes, checkpoint: str) -> List[float]:
         processor = CLIPImageProcessor.from_pretrained(checkpoint)
         # As with text, do not let from_pretrained infer the full CLIPConfig.
         config = CLIPVisionConfig.from_pretrained(checkpoint)
-        model = CLIPVisionModelWithProjection.from_pretrained(checkpoint, config=config).eval()
+        # use_kernels=False: run no kernel code from the Hub (docs/DEPENDENCIES.md, "Hub kernels").
+        model = CLIPVisionModelWithProjection.from_pretrained(checkpoint, config=config, use_kernels=False).eval()
         with _lock:
             cached = _image_cache.setdefault(checkpoint, (processor, model))
     processor, model = cached

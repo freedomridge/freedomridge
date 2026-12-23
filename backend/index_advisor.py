@@ -41,6 +41,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import asyncpg
+
 from . import field_usage, job_queue
 from .field_registry import leftover_row_sql
 from .job_queue import JobPolicy
@@ -53,6 +55,7 @@ REVIEW_PERIOD = timedelta(days=field_usage.WINDOW_DAYS)
 WINDOW = REVIEW_PERIOD  # the telemetry window shown with a review
 IDLE_WINDOW = 2 * REVIEW_PERIOD
 POLICY = JobPolicy(max_unit_seconds=300, max_failures=3, retry_seconds=5, max_retry_seconds=60)
+CATALOG_READS = 3  # a review's reads of the catalog when one fails as a drop overlaps it (collect)
 DB_DIR = Path(__file__).resolve().parent / 'db'
 INDEXABLE_TYPES = ('number', 'string', 'datetime')  # the field types promote can index
 # indoption bits (pg_index.h): a backward scan reverses both, so an index read backwards serves the other.
@@ -119,8 +122,21 @@ def core_index_statements() -> Dict[str, str]:
 # Collection: one read-only snapshot of catalogs, statistics, telemetry and build measurements
 
 
+# Whether the table of index row `i` is still there, asked as the deparse functions would open it: pg_relation_size
+# takes the table's ACCESS SHARE lock (waiting out a drop, under the same lock timeout) and releases it at once, and
+# answers NULL, never an error, when the table is gone. Its init fork is one file probe whatever the table's size.
+_TABLE_PRESENT = "pg_relation_size(i.indrelid, 'init') IS NOT NULL"
+
+
 def _index_query(has_last_scan: bool, *, table_of: bool = False) -> str:
-    """Every index of this schema; `table_of`: only those on the table of the index named $1."""
+    """Every index of this schema; `table_of`: only those on the table of the index named $1.
+
+    Only indexes read whole. The rows come from the statement's snapshot, but an index's definition, key and
+    included columns' texts, predicate and size are read from the catalog as it is now (`live`): once a drop has
+    committed they come back NULL, and pg_get_indexdef raises instead when it was waiting for the dropped table's
+    lock. So each deparse runs only after _TABLE_PRESENT has seen its table, and a row with any of those NULL (a
+    predicate only where the index is partial) was dropped while it was read and is left out. An index that exists
+    always reads whole. `live` is read once per row (OFFSET 0), so the filter tests the values listed."""
     last_scan = 's.last_idx_scan' if has_last_scan else 'NULL::timestamptz'
     only = (
         """ AND i.indrelid = (SELECT x.indrelid FROM pg_index x JOIN pg_class n ON n.oid = x.indexrelid
@@ -135,37 +151,76 @@ def _index_query(has_last_scan: bool, *, table_of: bool = False) -> str:
                EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = c.oid AND k.contype IN ('p', 'u', 'x'))
                    AS constraint_backed,
                EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = c.oid) AS building,
-               pg_get_indexdef(c.oid) AS definition,
-               pg_get_expr(i.indpred, i.indrelid) AS predicate,
-               ARRAY(SELECT pg_get_indexdef(c.oid, k, TRUE) FROM generate_series(1, i.indnkeyatts) k) AS keys,
-               ARRAY(SELECT pg_get_indexdef(c.oid, k, TRUE) FROM generate_series(i.indnkeyatts + 1, i.indnatts) k)
-                   AS include,
+               live.definition, live.predicate, live.keys, live.include,
                ARRAY(SELECT oc.opcfamily::bigint FROM unnest(i.indclass::oid[]) WITH ORDINALITY AS x(cls, n)
                      JOIN pg_opclass oc ON oc.oid = x.cls WHERE x.n <= i.indnkeyatts ORDER BY x.n) AS families,
                ARRAY(SELECT x.coll::bigint FROM unnest(i.indcollation::oid[]) WITH ORDINALITY AS x(coll, n)
                      WHERE x.n <= i.indnkeyatts ORDER BY x.n) AS collations,
                ARRAY(SELECT x.opt::int FROM unnest(i.indoption::int2[]) WITH ORDINALITY AS x(opt, n)
                      WHERE x.n <= i.indnkeyatts ORDER BY x.n) AS options,
-               pg_relation_size(c.oid) AS size_bytes,
+               live.size_bytes,
                COALESCE(s.idx_scan, 0) AS scans, {last_scan} AS last_scan
         FROM pg_index i
         JOIN pg_class c ON c.oid = i.indexrelid
         JOIN pg_class t ON t.oid = i.indrelid
         JOIN pg_am am ON am.oid = c.relam
         LEFT JOIN pg_stat_user_indexes s ON s.indexrelid = c.oid
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN {_TABLE_PRESENT} THEN pg_get_indexdef(c.oid) END AS definition,
+                   CASE WHEN {_TABLE_PRESENT} THEN pg_get_expr(i.indpred, i.indrelid) END AS predicate,
+                   ARRAY(SELECT CASE WHEN {_TABLE_PRESENT} THEN pg_get_indexdef(c.oid, k, TRUE) END
+                         FROM generate_series(1, i.indnkeyatts) k) AS keys,
+                   ARRAY(SELECT CASE WHEN {_TABLE_PRESENT} THEN pg_get_indexdef(c.oid, k, TRUE) END
+                         FROM generate_series(i.indnkeyatts + 1, i.indnatts) k) AS include,
+                   pg_relation_size(c.oid) AS size_bytes
+            OFFSET 0) live
         WHERE c.relnamespace = current_schema()::regnamespace{only}
+          AND live.definition IS NOT NULL AND live.size_bytes IS NOT NULL
+          AND (live.predicate IS NOT NULL OR i.indpred IS NULL)
+          AND array_position(live.keys, NULL) IS NULL AND array_position(live.include, NULL) IS NULL
         ORDER BY c.relname"""
 
 
+# Foreign keys whose table and referenced table are both still there: a key of a dropped table (a swept partition keeps
+# its own copy of every foreign key into `embeddings`) stays in the snapshot, and is not used. Asked by OID with
+# pg_table_is_visible, which answers from the session's catalog caches: NULL when the relation is gone, true or false
+# (never NULL) when it exists, wherever it is. By OID there is no name lookup, so no schema permission check, and no
+# lock: a plan may run it on any row of pg_constraint (on one that is no foreign key, confrelid 0 gives NULL), and an
+# application role without rights on other schemas (pg_toast, other sessions' temporary ones) still reads every key.
+# The session brings its caches up to date only when it takes a lock its transaction does not already hold. The
+# listing runs first and takes such a lock on a table at each check and deparse (each releases its lock at once), so a
+# drop it waited out or found done is seen here too: no key is used from a table the listing found gone (a table that
+# only lost an index to a plain DROP INDEX keeps its keys, rightly). In pg_constraint.oid order: a review appends an
+# index's reasons, and keeps each key's last index, key by key, so two reviews of one catalog must read the keys in one
+# order whatever plan the statement gets.
 _FOREIGN_KEYS = """
     SELECT k.conname AS name, t.relname AS table_name, p.relname AS parent,
            ARRAY(SELECT quote_ident(a.attname) FROM unnest(k.conkey) WITH ORDINALITY AS x(attnum, n)
                  JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = x.attnum ORDER BY x.n) AS columns
     FROM pg_constraint k JOIN pg_class t ON t.oid = k.conrelid JOIN pg_class p ON p.oid = k.confrelid
-    WHERE k.contype = 'f' AND t.relnamespace = current_schema()::regnamespace"""
+    WHERE k.contype = 'f' AND t.relnamespace = current_schema()::regnamespace
+      AND pg_table_is_visible(k.conrelid) IS NOT NULL AND pg_table_is_visible(k.confrelid) IS NOT NULL
+    ORDER BY k.oid"""
 
 
 async def collect(pool, dataset_id: Optional[int]) -> Dict[str, Any]:
+    """Everything a review needs (see _read). The listing leaves out what is dropped while it reads, but no single
+    statement can close the instant between _TABLE_PRESENT releasing a table's lock and a deparse taking it again:
+    a drop committed there fails the read. So a database error that the job queue would not retry is read again, in
+    a new transaction (repeatable read would keep the old snapshot), at most CATALOG_READS reads in all; the last
+    read's error is the review's. An error the queue retries (a lock timeout) goes to it at once, as does any other
+    error: a Python error here is a bug to see."""
+    for _ in range(CATALOG_READS - 1):
+        try:
+            return await _read(pool, dataset_id)
+        except asyncpg.PostgresError as error:
+            if job_queue.is_transient(error):
+                raise
+            logger.warning('Index review: reading the catalog again after %s: %s', type(error).__name__, error)
+    return await _read(pool, dataset_id)
+
+
+async def _read(pool, dataset_id: Optional[int]) -> Dict[str, Any]:
     """Everything a review needs, read in one repeatable-read snapshot. Catalog and statistics reads only:
     no table is scanned. A lock wait (an index being dropped) times out instead of hanging the review."""
     async with pool.acquire(timeout=5) as connection:
@@ -213,13 +268,15 @@ async def collect(pool, dataset_id: Optional[int]) -> Dict[str, Any]:
             snapshot['open_removals'] = [
                 dict(row)
                 for row in await connection.fetch(
+                    # In name order: the review lists the records it closes (`recreated`) in this order.
                     """SELECT r.id, r.index_name, r.kind, r.dataset_id, r.dropped_at, r.removed_at,
                               j.state AS drop_state,
                               r.kind = 'field' AND NOT EXISTS (
                                   SELECT 1 FROM dataset_fields f
                                   WHERE f.dataset_id = r.dataset_id AND f.field_name = r.field_name) AS field_gone
                        FROM removed_indexes r LEFT JOIN jobs j ON j.id = r.drop_job_id
-                       WHERE r.restored_at IS NULL AND r.closed_at IS NULL""",
+                       WHERE r.restored_at IS NULL AND r.closed_at IS NULL
+                       ORDER BY r.index_name, r.id""",
                 )
             ]
             snapshot['removed'] = {row['index_name'] for row in snapshot['open_removals']}
@@ -250,8 +307,9 @@ async def collect(pool, dataset_id: Optional[int]) -> Dict[str, Any]:
             snapshot['usage'] = [
                 dict(row)
                 for row in await connection.fetch(
+                    # In one order (the key's): the times are summed as floats, and their sums rounded.
                     """SELECT usage, field_name, day, uses, total_ms, latency_log2 FROM field_usage_daily
-                       WHERE dataset_id = $1 AND day >= $2""",
+                       WHERE dataset_id = $1 AND day >= $2 ORDER BY usage, field_name, day""",
                     dataset_id,
                     first_day,
                 )

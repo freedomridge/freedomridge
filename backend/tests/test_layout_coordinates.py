@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import asyncpg
 import numpy as np
 import pytest
+from fastapi.encoders import jsonable_encoder
 from fridge.core import client as sdk_client
 from fridge.core import dataset as sdk_dataset
 from pydantic import ValidationError
@@ -155,6 +156,90 @@ def test_unranked_patch_filtered_scatter_and_sampling(registry_database, monkeyp
         header_size = int.from_bytes(body[:4], 'little')
         header = json.loads(body[4 : 4 + header_size])
         assert header['count'] == header['total'] == 8
+
+    registry_database(scenario)
+
+
+def test_binary_scatter_carries_one_colour_field(registry_database, monkeypatch):
+    """`format=bin` with one include field answers in binary: each point's value is the one the JSON answer gives."""
+    monkeypatch.setattr(embeddings, 'require_free_space', AsyncMock())
+
+    def unpacked(response):
+        body = bytes(response.body)
+        size = int.from_bytes(body[:4], 'little')
+        header = json.loads(body[4 : 4 + size])
+        count = header['count']
+        ids = np.frombuffer(body, '<i4', count, 4 + size)
+        codes = np.frombuffer(body, '<u4', count, 4 + size + count * 12)
+        assert header['fields'] == ['sample_id', 'x', 'y', 'value']
+        return header['value']['key'], {int(i): header['value']['values'][c] for i, c in zip(ids, codes)}
+
+    async def scenario(db):
+        await seed(db)
+        await db.execute(
+            "UPDATE samples SET metadata = jsonb_build_object('crop', CASE WHEN id % 3 = 0 THEN 'corn' ELSE 'soy' END, "
+            "'lux', id * 1.5, 'detections', jsonb_build_array(jsonb_build_object('label', 'leaf-' || id))) "
+            'WHERE id <> 8',
+        )
+        await upload(range(1, 9))
+        for ranked in (False, True):
+            if ranked:
+                await db.execute("SELECT recompute_viz_rank(1,'clip',TRUE)")
+            for field, key in [
+                ('crop', 'crop'),
+                ('lux', 'lux'),
+                ('filepath', 'filepath'),
+                ('tags', 'tags'),
+                ('created_at', 'created_at'),
+                ('detections.label', 'detections_label'),
+            ]:
+                request = embeddings.EmbeddingsRequest(sample_pct=100, include_fields=[field])
+                told = await embeddings.get_embeddings_post(1, request)
+                packed = await embeddings.get_embeddings_post(1, request, format='bin')
+                assert not isinstance(packed, dict), f'{field}: still JSON'
+                expected = {p['sample_id']: jsonable_encoder(p.get(key)) for p in told['points']}
+                assert len(expected) == 8
+                assert unpacked(packed) == (key, expected), f'{field}, ranked={ranked}'
+            assert expected[8] is None and expected[1] == 'leaf-1'
+            # A filter goes through the other reading of the points: the same answer in both forms.
+            request = embeddings.EmbeddingsRequest(
+                sample_pct=100,
+                include_fields=['crop'],
+                filters={'field': 'id', 'operator': '>', 'value': 4},
+            )
+            told = await embeddings.get_embeddings_post(1, request)
+            assert unpacked(await embeddings.get_embeddings_post(1, request, format='bin')) == (
+                'crop',
+                {p['sample_id']: p.get('crop') for p in told['points']},
+            )
+            assert {p['sample_id'] for p in told['points']} == {5, 6, 7, 8}
+        # Asked for as numbers: a field whose every value is one comes as a column of numbers, the JSON answer's
+        # texts read as numbers and nothing where a sample has none; a field of words still comes as its values.
+        told = await embeddings.get_embeddings_post(
+            1,
+            embeddings.EmbeddingsRequest(sample_pct=100, include_fields=['lux']),
+        )
+        for field in ('lux', 'crop'):
+            request = embeddings.EmbeddingsRequest(sample_pct=100, include_fields=[field], value_numbers=True)
+            body = bytes((await embeddings.get_embeddings_post(1, request, format='bin')).body)
+            size = int.from_bytes(body[:4], 'little')
+            header = json.loads(body[4 : 4 + size])
+            if field == 'crop':
+                assert 'numbers' not in header['value'] and set(header['value']['values']) == {'corn', 'soy', None}
+                continue
+            assert header['value'] == {'key': 'lux', 'numbers': True}
+            ids = np.frombuffer(body, '<i4', 8, 4 + size)
+            numbers = np.frombuffer(body, '<f8', 8, 4 + size + 8 * 12)
+            got = {int(i): None if np.isnan(n) else float(n) for i, n in zip(ids, numbers)}
+            assert got == {p['sample_id']: None if p.get('lux') is None else float(p['lux']) for p in told['points']}
+            assert got[2] == 3.0 and got[8] is None
+        # More than one field is still the JSON answer, as is a patch map.
+        both = await embeddings.get_embeddings_post(
+            1,
+            embeddings.EmbeddingsRequest(sample_pct=100, include_fields=['crop', 'lux']),
+            format='bin',
+        )
+        assert isinstance(both, dict) and both['points'][0]['crop'] in ('corn', 'soy')
 
     registry_database(scenario)
 

@@ -12,6 +12,7 @@ import { SampleModal } from '@/components/sample-modal';
 import { DatasetJobs } from '@/components/dataset-jobs';
 import { versionMaker } from '@/lib/version-revert';
 import { useLiveAddress } from '@/lib/runtime-config';
+import { NAVIGATION_START, type NavigationStart } from '@/lib/history-keep';
 
 interface SnapshotInfo {
     id: number;
@@ -50,6 +51,8 @@ async function readSnapshot<ResponseType>(url: string): Promise<ResponseType> {
 // With the live address off (FRIDGE_LIVE_ADDRESS, `live` false below), each history entry holds them instead
 // (ENTRY_QUERY) and the address is the page's path alone: a link's move onto its entry as the page opens. Writing an
 // entry's then tells the page (ENTRY_WRITTEN), as the router does for the address.
+// An entry keeps these keys (and OPENED_SAMPLE below) when the router rewrites it in place with its own keys alone, as
+// after the first Back or Forward after a reload: lib/history-keep.ts carries them into that write.
 const ENTRY_QUERY = 'fridgeSnapshotQuery';
 const ENTRY_WRITTEN = 'fridge:snapshot-entry-written';
 
@@ -87,6 +90,8 @@ function onOpenedSampleEntry(): boolean {
  * Puts `changes` in the address (null removes a parameter; off, in the entry's), on a new history entry or on the
  * current one. The state is a new object each time: Next's history patch then takes the address as its own and adds
  * its own keys. Handed its own keys back, it would pass the call through and keep its old address.
+ * Every write but a step's own is followed by an arrival (`arrive()`, or the popstate of a Back or Forward): one that
+ * is not would leave the dialog closed until the next arrival.
  */
 function writeAddress(live: boolean, changes: Record<string, string | null>, entry: 'push' | 'replace', openedSample = false) {
     const url = new URL(window.location.href);
@@ -107,11 +112,6 @@ function writeAddress(live: boolean, changes: Record<string, string | null>, ent
     }
     if (entry === 'push') window.history.pushState(state, '', `${url.pathname}${url.search}`);
     else window.history.replaceState(state, '', `${url.pathname}${url.search}`);
-}
-
-/** A new search, saved view or page: a new history entry, on the first page unless it names one, with no sample open. */
-function show(live: boolean, changes: Record<string, string | null>) {
-    writeAddress(live, { page: null, ...changes, sample: null }, 'push');
 }
 
 function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
@@ -146,17 +146,44 @@ function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
     // not read from the rendered search: Back right after a search can arrive before that search was ever rendered.
     const entrySearch = useRef(query);
     const [mediaField, setMediaField] = useState<string | null>(null);
+    // Each arrival at a history entry, counted: Back or Forward, an entry the page adds, a sample closed in place. Not the
+    // page's own writing of a step into its entry, however late the router renders that. `query` is what the entry
+    // arrived at holds: the router renders it a moment later, and meanwhile the dialog shows no sample, rather than the
+    // one of the entry left. The ref is the count as of now, for a timer.
+    const arrivals = useRef(0);
+    const [arrival, setArrival] = useState({ count: 0, query: address });
+    const arrive = () => setArrival({ count: ++arrivals.current, query: shownQuery(liveAddress) });
     // The sample Previous or Next moved to, shown at once; the address follows on the same history entry once they
-    // pause. It holds only on the address it was made on, so Back or Forward meanwhile drops it.
-    const [step, setStep] = useState<{ id: number; address: string } | null>(null);
-    const selectedId = step?.address === address ? step.id : positiveInteger(searchParams.get('sample'));
+    // pause. It belongs to the arrival it was made on, so Back or Forward meanwhile drops it.
+    const [step, setStep] = useState<{ id: number; arrival: number } | null>(null);
+    const selectedId = step?.arrival === arrival.count ? step.id
+        : arrival.query === address ? positiveInteger(searchParams.get('sample')) : null;
     useEffect(() => {
-        if (!step || step.address !== address) return;
+        if (!step || step.arrival !== arrival.count) return;
         const timer = setTimeout(() => {
-            if (shownQuery(liveAddress) === step.address) writeAddress(liveAddress, { sample: String(step.id) }, 'replace', onOpenedSampleEntry());
+            // An arrival since, rendered or not, was for another entry: the step is dropped, not written there.
+            if (arrivals.current === step.arrival) writeAddress(liveAddress, { sample: String(step.id) }, 'replace', onOpenedSampleEntry());
         }, STEP_ADDRESS_DELAY_MS);
-        return () => clearTimeout(timer);
-    }, [step, address, liveAddress]);
+        // The page left by a Link or the router (lib/history-keep.ts NAVIGATION_START): the step is dropped too. Its write
+        // has an address, which the router would take as a navigation of its own and so undo the person's; Back to the
+        // entry then shows the sample before the step. (The view is a modal: the app's own redirect, as when a session
+        // ends, is the way out a step can be pending for.) Back or Forward is an arrival, which drops it already.
+        const started = (event: Event) => {
+            const { url, type } = (event as CustomEvent<NavigationStart>).detail;
+            let away = true;
+            try {
+                away = new URL(url, window.location.href).pathname !== path;
+            } catch {
+                // An address the browser can't read: the router leaves for it.
+            }
+            if (away && type !== 'traverse') clearTimeout(timer);
+        };
+        window.addEventListener(NAVIGATION_START, started);
+        return () => {
+            clearTimeout(timer);
+            window.removeEventListener(NAVIGATION_START, started);
+        };
+    }, [step, arrival.count, liveAddress, path]);
     // A close that goes back is under way until its popstate: a second Escape meanwhile would leave the page.
     const closing = useRef(false);
     useEffect(() => {
@@ -164,6 +191,7 @@ function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
         // (a sample closed, another page) leaves the text typed there.
         const arrived = () => {
             closing.current = false;
+            setArrival({ count: ++arrivals.current, query: shownQuery(liveAddress) });
             const search = new URLSearchParams(shownQuery(liveAddress)).get('search') ?? '';
             if (search !== entrySearch.current) setDraft(search);
             entrySearch.current = search;
@@ -172,18 +200,24 @@ function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
         return () => window.removeEventListener('popstate', arrived);
     }, [liveAddress]);
     // Closing goes back when the current entry is the one opening the sample added, so the history is as before the
-    // open, with the sample one Forward away. Otherwise (a page opened on a sample's link) the entry loses its sample.
+    // open, with the sample one Forward away; the step ends at that Back, and is shown until then. Otherwise (a page
+    // opened on a sample's link) the entry loses its sample.
     const closeSample = () => {
         if (closing.current) return;
         if (onOpenedSampleEntry()) {
             // The entry first takes the sample Previous or Next reached, so Forward reopens the one that was closed.
-            if (step?.address === address) writeAddress(liveAddress, { sample: String(step.id) }, 'replace', true);
+            if (step?.arrival === arrival.count) writeAddress(liveAddress, { sample: String(step.id) }, 'replace', true);
             closing.current = true;
             window.history.back();
         } else {
             writeAddress(liveAddress, { sample: null }, 'replace');
+            arrive();
         }
-        setStep(null);
+    };
+    /** A new search, saved view or page: a new history entry, on the first page unless it names one, with no sample open. */
+    const show = (changes: Record<string, string | null>) => {
+        writeAddress(liveAddress, { page: null, ...changes, sample: null }, 'push');
+        arrive();
     };
     const limit = 60;
     const offset = (pageNumber - 1) * limit;
@@ -232,7 +266,7 @@ function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
             {error && <p role="alert" className="text-red-400">{error.message}</p>}
             {version.data?.include_metadata === false && <p role="alert">Hash-only versions cannot be browsed. Create a full snapshot to preserve historical samples.</p>}
             {version.data?.include_metadata && <>
-                <form className="flex gap-3" onSubmit={event => { event.preventDefault(); entrySearch.current = draft; show(liveAddress, { search: draft || null }); }}>
+                <form className="flex gap-3" onSubmit={event => { event.preventDefault(); entrySearch.current = draft; show({ search: draft || null }); }}>
                     <input aria-label="Search snapshot" placeholder="Search saved paths, tags, or metadata" value={draft} maxLength={1000} onChange={event => setDraft(event.target.value)} className="flex-1 rounded border border-zinc-700 bg-zinc-900 px-3 py-2" />
                     <button className="rounded bg-cyan-800 px-4 py-2" type="submit">Search</button>
                 </form>
@@ -242,7 +276,7 @@ function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
                         <select
                             aria-label="Saved view of this version"
                             value={viewName}
-                            onChange={event => show(liveAddress, { view: event.target.value || null })}
+                            onChange={event => show({ view: event.target.value || null })}
                             className="rounded border border-zinc-700 bg-zinc-900 px-3 py-2"
                         >
                             <option value="">All saved samples</option>
@@ -256,7 +290,7 @@ function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
                 {samples.data && <p>{samples.data.total.toLocaleString()} matching samples</p>}
                 {samples.data && selectedId !== null && !selected && <p role="alert">Sample {selectedId} is not on this page of the snapshot, so it is not open.</p>}
                 <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-3">
-                    {items.map(sample => <button key={sample.id} onClick={() => writeAddress(liveAddress, { sample: String(sample.id) }, 'push', true)} className="rounded border border-zinc-800 overflow-hidden text-left hover:border-cyan-600" aria-label={`Open saved sample ${sample.id}`}>
+                    {items.map(sample => <button key={sample.id} onClick={() => { writeAddress(liveAddress, { sample: String(sample.id) }, 'push', true); arrive(); }} className="rounded border border-zinc-800 overflow-hidden text-left hover:border-cyan-600" aria-label={`Open saved sample ${sample.id}`}>
                         <AnnotationOverlay
                             imageSrc={getSampleMediaUrl(sample.id, settings?.grid_media_field || 'filepath', undefined, undefined, undefined, Number(versionId))}
                             sampleId={sample.id}
@@ -275,9 +309,9 @@ function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
                     </button>)}
                 </div>
                 <div className="flex items-center gap-4">
-                    <button disabled={pageNumber === 1 || samples.isFetching} onClick={() => show(liveAddress, { page: pageNumber > 2 ? String(pageNumber - 1) : null })} className="disabled:opacity-40">Previous page</button>
+                    <button disabled={pageNumber === 1 || samples.isFetching} onClick={() => show({ page: pageNumber > 2 ? String(pageNumber - 1) : null })} className="disabled:opacity-40">Previous page</button>
                     <span>Page {pageNumber}</span>
-                    <button disabled={!samples.data || offset + limit >= samples.data.total || samples.isFetching} onClick={() => show(liveAddress, { page: String(pageNumber + 1) })} className="disabled:opacity-40">Next page</button>
+                    <button disabled={!samples.data || offset + limit >= samples.data.total || samples.isFetching} onClick={() => show({ page: String(pageNumber + 1) })} className="disabled:opacity-40">Next page</button>
                 </div>
                 {settings && <details className="text-sm text-zinc-400">
                     <summary>Saved dataset schema and display settings</summary>
@@ -296,8 +330,8 @@ function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
                 activeOverlayFields={Array.from(new Set(parseAnnotations(selected.metadata).flatMap(annotation => [annotation.fieldName, annotation.type]).filter((field): field is string => field !== null)))}
                 hasPrevious={selectedIndex > 0}
                 hasNext={selectedIndex < items.length - 1}
-                onPrevious={() => setStep({ id: items[selectedIndex - 1].id, address })}
-                onNext={() => setStep({ id: items[selectedIndex + 1].id, address })}
+                onPrevious={() => setStep({ id: items[selectedIndex - 1].id, arrival: arrival.count })}
+                onNext={() => setStep({ id: items[selectedIndex + 1].id, arrival: arrival.count })}
             />}
         </main>
     );

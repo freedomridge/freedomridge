@@ -45,9 +45,12 @@ def restore_databases(tmp_path, monkeypatch):
     # Use a matching client even on hosts without psql, but in the host's network
     # namespace: the DSN may use a published port (e.g. localhost:55449), not the
     # database container's port. Preserve the complete URI and real TCP connection.
+    # Start it from the name the database's image was started by, not its id: a
+    # rebuild may move that tag to a new id, after which the old id may not resolve.
+    # The image is local, so never pull.
     client = f'{container}-psql-{uuid4().hex[:12]}'
     image = subprocess.run(
-        ['docker', 'inspect', '--type', 'container', '--format', '{{.Image}}', container],
+        ['docker', 'inspect', '--type', 'container', '--format', '{{.Config.Image}}', container],
         capture_output=True,
         text=True,
         check=True,
@@ -80,7 +83,21 @@ sys.exit(subprocess.run(cmd, input=data).returncode)
     monkeypatch.setenv('FRIDGE_DB_NAME', '_restore_wrong_target')
     try:
         subprocess.run(
-            ['docker', 'run', '-d', '--name', client, '--network', 'host', '--entrypoint', 'sleep', image, 'infinity'],
+            [
+                'docker',
+                'run',
+                '-d',
+                '--pull',
+                'never',
+                '--name',
+                client,
+                '--network',
+                'host',
+                '--entrypoint',
+                'sleep',
+                image,
+                'infinity',
+            ],
             capture_output=True,
             check=True,
         )

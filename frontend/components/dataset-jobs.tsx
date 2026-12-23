@@ -89,7 +89,10 @@ function CancelJob({ job, datasetId }: { job: ActiveDatasetJob; datasetId: numbe
     );
 }
 
-export function DatasetJobs({ datasetId, onShowHistory }: { datasetId: number; onShowHistory?: () => void }) {
+// `fieldsDigest`: the digest the page's sidebar fields came with (X-Fields-Digest), when the page has them;
+// `statsMarker`: the statistics marker they came with (X-Stats-Marker, null without one), when the page has them;
+// `showsPending`: whether they show a field as "Statistics pending".
+export function DatasetJobs({ datasetId, onShowHistory, fieldsDigest, statsMarker, showsPending = false }: { datasetId: number; onShowHistory?: () => void; fieldsDigest?: string | null; statsMarker?: string | null; showsPending?: boolean }) {
     const queryClient = useQueryClient();
     const [cursors, setCursors] = useState<string[]>([]);
     const cursor = cursors.at(-1);
@@ -128,6 +131,43 @@ export function DatasetJobs({ datasetId, onShowHistory }: { datasetId: number; o
         }
         hadBulk.current = watched;
     }, [watched, datasetId, queryClient]);
+    // A field's kind changed since the sidebar's fields were read (written from elsewhere, or decided by statistics):
+    // the poll's digest differs from theirs. Ask again for what a field's kind feeds, the sidebar's fields and opened
+    // sections and the settings' field list, and nothing else. The polled digests asked for are remembered, so an
+    // answer that keeps disagreeing costs one asking, not one a poll; all are forgotten once the newest poll and the
+    // fields agree, which this notices whichever of the two came last (a poll's answer or the fields' answer).
+    // Without both digests (an older server, a proxy that drops the header) nothing is compared.
+    // Likewise a statistics run finished since the fields were read (the poll's stats_marker differs from theirs) while
+    // they show a field as "Statistics pending": the same asking, each polled marker once, so a field the answer keeps
+    // pending costs one asking per finished run; while none shows as pending, runs cost nothing. A poll without the key
+    // (an older server) is not compared; fields without the header (no run had finished, or a proxy dropped it) are, as
+    // null. One poll asks once, whichever of the two moved.
+    const polledDigest = jobs.data?.fields_digest;
+    const polledMarker = jobs.data?.stats_marker;
+    const askedFor = useRef(new Set<string>());
+    const askedForMarker = useRef(new Set<string | null>());
+    useEffect(() => {
+        let ask = false;
+        if (polledDigest && fieldsDigest) {
+            if (polledDigest === fieldsDigest) {
+                askedFor.current.clear();
+            } else if (!askedFor.current.has(polledDigest)) {
+                askedFor.current.add(polledDigest);
+                ask = true;
+            }
+        }
+        if (polledMarker !== undefined && statsMarker !== undefined) {
+            if (polledMarker === statsMarker) {
+                askedForMarker.current.clear();
+            } else if (showsPending && !askedForMarker.current.has(polledMarker)) {
+                askedForMarker.current.add(polledMarker);
+                ask = true;
+            }
+        }
+        if (!ask) return;
+        queryClient.invalidateQueries({ queryKey: ['schema', datasetId] });
+        queryClient.invalidateQueries({ queryKey: ['dataset-schema', datasetId] });
+    }, [polledDigest, fieldsDigest, polledMarker, statsMarker, showsPending, datasetId, queryClient]);
     const recent = useQuery({
         queryKey: ['dataset-job-history', datasetId, undefined],
         queryFn: () => getDatasetJobHistory(datasetId),

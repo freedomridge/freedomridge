@@ -459,7 +459,10 @@ def test_the_sidebar_breadth_spares_the_facet_request_its_probe(registry_databas
             datasets.FieldStatsRequest(filters=SELECTIVE, fields=['brightness', 'color'], breadth='selective'),
             client(),
         )
-        assert {field['name']: field['provenance'] for field in facets} == {'brightness': 'exact', 'color': 'exact'}
+        assert {field['name']: field['provenance'] for field in json.loads(facets.body)} == {
+            'brightness': 'exact',
+            'color': 'exact',
+        }
         assert len(probes) == 1
         # Without the sidebar's answer the facet request decides for itself, once for all its fields.
         await datasets.get_dataset_field_stats_post(

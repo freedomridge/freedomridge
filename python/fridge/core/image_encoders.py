@@ -28,7 +28,8 @@ def _sentence_transformers_encoder(model_name):
             "Please install sentence-transformers: pip install sentence-transformers Pillow "
             "(or: pip install \"freedomridge[all]\")",
         )
-    model = SentenceTransformer(model_name)
+    # use_kernels=False: run no kernel code from the Hub (docs/DEPENDENCIES.md, "Hub kernels").
+    model = SentenceTransformer(model_name, model_kwargs={'use_kernels': False})
     return lambda images: model.encode(images, normalize_embeddings=True)
 
 
@@ -48,7 +49,8 @@ def _huggingface_encoder(model_name):
     download_only_loaded_weights()
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     processor = AutoProcessor.from_pretrained(model_name, backend='torchvision')  # the fast processor
-    model = AutoModel.from_pretrained(model_name).to(device).eval()
+    # use_kernels=False: run no kernel code from the Hub (docs/DEPENDENCIES.md, "Hub kernels").
+    model = AutoModel.from_pretrained(model_name, use_kernels=False).to(device).eval()
 
     def encode(images):
         # Not clip.pixel_inputs: its channels-last hint is for slow processors, which take PIL images as

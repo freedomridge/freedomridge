@@ -24,5 +24,6 @@ def encode_text(prompt: str, model_name: str = DEFAULT_TEXT_MODEL):
             'pip install sentence-transformers (or: pip install "freedomridge[embeddings]")',
         )
     if model_name not in _cache:
-        _cache[model_name] = SentenceTransformer(model_name)
+        # use_kernels=False: run no kernel code from the Hub (docs/DEPENDENCIES.md, "Hub kernels").
+        _cache[model_name] = SentenceTransformer(model_name, model_kwargs={"use_kernels": False})
     return _cache[model_name].encode([prompt])[0].tolist()
