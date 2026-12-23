@@ -21,6 +21,11 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   read "19 attempts", which looked like trouble. That count is no longer shown. A job that is trying again after a
   step failed says so instead, for example "2 failed tries, trying again (gives up after 6 in a row)", until the job
   gets further or ends.
+- **Previous and Next on a version's snapshot page move one sample at every press.** A press about a quarter of a
+  second after the one before could show the next sample for a moment and fall back to the one before, or do nothing.
+  And after Next and then Back, opening the same sample again showed the next one instead, and put it in the address.
+  Back within a quarter of a second of a step now drops that step, as the dataset page does: Forward reopens the
+  sample before it.
 
 ## 3.2.0 (2026-12-16)
 
