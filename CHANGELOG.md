@@ -18,6 +18,23 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   one screen refresh (16.7 ms) on a machine with a graphics card; with none, and WebGL drawn in software, 333 ms
   became 83 ms. A browser that gives the page no WebGL2 (Chrome on a machine without a usable graphics card) draws as
   before, and so does a page whose graphics context is lost.
+- **Colouring the embeddings map by a field is faster, and the map stays on screen while the colours load.** Choosing a
+  colour field used to put "Loading embeddings..." over the whole panel until every point had come again with its
+  value, which on a large map was the map gone for ten seconds or more. Now the map stays where it is, in its plain
+  colour, with "Loading colours for ..." where the legend will be, and the points take their colours when the values
+  arrive. If the values cannot be read, the map stays and the note says so, with a Retry.
+  The values come as one more column of the binary answer the points already used, in place of a JSON object for every
+  point. On a dataset of 3.7 million images, colouring a map of 1.1 million points by a field of 11 values took the
+  server 16 s and 121 MB and now takes 9 s and 18 MB; with every point, 32 s and 404 MB became 12 s and 60 MB. A number
+  field's values come as numbers. What remains of the wait is the server reading the value from each sample.
+  The page keeps the points as columns of numbers instead of an object for each. With 3.7 million points it held
+  389 MB before any colour and now holds 101 MB; coloured by a field of 12 values, a change of colour field left the
+  page unresponsive for 3 s or more and now for 0.14 s; coloured by a measurement that differs in every point, 5 s or
+  more and 1.5 GB became 0.4 s and 0.4 GB. The legend and every point's colour are as before.
+  `POST /datasets/{id}/embeddings/query?format=bin` now answers in binary when `include_fields` names one field (it
+  answered JSON as soon as a field was named): after the ids, x and y comes one more column, described in the answer's
+  header. More than one field, and a patch map, still answer JSON. A caller that reads the answer by its content type,
+  as the web app does, needs no change.
 - **The image resizer serves only the logo.** Next.js's image resizer (`/_next/image`) now answers only for
   `/logo.png` without a query string, the one image the web app draws through it, and answers 400 for every other
   source. It used to take any path of the app's own address as a source, the API's included, and a leftover

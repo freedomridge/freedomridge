@@ -13,7 +13,14 @@ require.extensions['.ts'] = (module, filename) => {
     module._compile(source, filename);
 };
 
-const { scatterLayers, cssColorBytes, LAYER_BACKGROUND, LAYER_HIGHLIGHT, LAYER_PATCH, LAYER_SELECTED } = require('../lib/scatter-gl.ts');
+const { scatterLayers: layersOfColumns, cssColorBytes, LAYER_BACKGROUND, LAYER_HIGHLIGHT, LAYER_PATCH, LAYER_SELECTED } = require('../lib/scatter-gl.ts');
+
+// The points are written here one object each, for reading; the function takes their columns.
+const scatterLayers = (points, given) => layersOfColumns(
+    Int32Array.from(points, (p) => p.sample_id),
+    points.some((p) => p.field_name) ? points.map((p) => p.field_name ?? '') : undefined,
+    given,
+);
 
 const marks = (given = {}) => ({ selectedIds: new Set(), selectedPatchKeys: new Set(), highlightedIds: new Set(), ...given });
 

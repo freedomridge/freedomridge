@@ -25,18 +25,20 @@ export interface ScatterMarks {
     patchHighlightKeys?: ReadonlySet<string>;
 }
 
-/** Which layers each point is drawn in: one byte of LAYER_ bits per point. Both drawings read these. */
-export function scatterLayers(points: ReadonlyArray<{ sample_id: number; field_name?: unknown }>, marks: ScatterMarks): Uint8Array {
+/** Which layers each point is drawn in: one byte of LAYER_ bits per point. Both drawings read these. `ids` are the
+ * points' sample ids, `fieldNames` a patch map's tile for each point (lib/scatter-points.ts). */
+export function scatterLayers(ids: ArrayLike<number>, fieldNames: ReadonlyArray<string> | undefined, marks: ScatterMarks): Uint8Array {
     const { selectedIds, selectedPatchKeys, highlightedIds, patchHighlightKeys } = marks;
     const hasSelection = selectedIds.size > 0;
     const byPatch = selectedPatchKeys.size > 0;
-    const layers = new Uint8Array(points.length);
-    for (let i = 0; i < points.length; i++) {
-        const point = points[i];
-        const key = point.field_name ? `${point.sample_id}_${point.field_name}` : null;
-        const sampleSelected = hasSelection && selectedIds.has(point.sample_id);
+    const layers = new Uint8Array(ids.length);
+    for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        const fieldName = fieldNames?.[i];
+        const key = fieldName ? `${id}_${fieldName}` : null;
+        const sampleSelected = hasSelection && selectedIds.has(id);
         const selected = byPatch && key !== null ? hasSelection && selectedPatchKeys.has(key) : sampleSelected;
-        const highlighted = highlightedIds.has(point.sample_id);
+        const highlighted = highlightedIds.has(id);
         let bits = 0;
         if (!selected && !highlighted) bits |= LAYER_BACKGROUND;
         if (highlighted && !sampleSelected) bits |= LAYER_HIGHLIGHT;

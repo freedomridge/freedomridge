@@ -109,6 +109,13 @@ A browser that gives no WebGL2 context (Chrome on a machine with no usable graph
 
 The WebGL points have hard edges. Canvas 2D blends a point's edge into the pixels next to it, so the fallback looks a little softer and, zoomed all the way out, a little more filled. The difference is kept on purpose: the crisp points were preferred to softening them in the shader.
 
+### Scatter Data
+The scatter's points travel and are held as columns, never as an object a point. `POST /embeddings/query?format=bin` answers with a small JSON header and one typed column after another: sample ids, x, y, and, when the map is coloured by a field, that field's values (`_embeddings_binary_response`). The values are an index for each point into the header's list of the different values, each exactly as the JSON answer gives it; or, for a field the panel asks as numbers (`value_numbers`) whose every value is a number for certain, one float64 a point. One text that JavaScript and Python might read differently sends the whole column as the list again, so the panel's own rule for what counts as a number decides, as it does for a JSON answer. More than one include field and a patch map answer JSON.
+
+The panel reads the columns as typed arrays over the answer's bytes (`parseEmbeddingsBinary`) and keeps them (`frontend/lib/scatter-points.ts`); a JSON answer's rows and the points looked up for a selection become the same columns. The legend and each point's colour come from the columns by one rule (`colourStats`, `valueColours`), and `frontend/tests/scatter-points.test.cjs` holds that rule to what the panel did while it kept an object a point. At a few million points the objects were the page's memory, and a JSON answer of several hundred MB is written out by the server in one stretch during which the worker answers nothing, its health check included: past five seconds the server replaces the worker and the request is lost.
+
+The map and its colours are two requests. Reading a value from every sample takes the server several times as long as reading the points, so the panel shows the map as soon as it has it and keeps it on screen, in its plain colour and with a note, while a colour field's values are on their way.
+
 ## Versioning
 
 ### What Versioning Tracks

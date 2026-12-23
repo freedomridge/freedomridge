@@ -16,6 +16,10 @@ const BACKDROP = [24, 24, 27];
 const POINT = [59, 130, 246];  // the panel's default colour, #3b82f6
 // A point outside a selection: its colour at 15% over the backdrop.
 const DIMMED = POINT.map((channel, i) => Math.round(0.15 * channel + 0.85 * BACKDROP[i]));
+// Coloured by a field, a point takes its value's place in the panel's palette, the values in order: 'alpha', 'beta'.
+const KIND = 'e2e_kind';
+const ALPHA = [230, 25, 75];   // #e6194b
+const BETA = [60, 180, 75];    // #3cb44b
 let cookie = '';
 let dsId = 0;
 
@@ -24,6 +28,7 @@ test.beforeAll(async () => {
     dsId = (await apiFetch(cookie, '/datasets', { method: 'POST', body: JSON.stringify({ name: `e2e-drawing-${Date.now()}` }) })).id;
     const samples = Array.from({ length: 5 }, (_, i) => ({
         filepath: `s3://e2e-drawing/s${i}.jpg`,
+        metadata: { [KIND]: i < 2 ? 'alpha' : 'beta' },
         embeddings: { [FIELD]: Array.from({ length: 4 }, (_, d) => Math.sin(i + d)) },
     }));
     const { ids } = await apiFetch(cookie, `/datasets/${dsId}/samples`, { method: 'POST', body: JSON.stringify({ samples }) });
@@ -139,6 +144,57 @@ for (const drawing of ['webgl', 'canvas2d'] as const) {
                 const [topLeft, bottomRight, middle, empty] = await scatterColours(page, canvas, [place.topLeft, place.bottomRight, place.middle, place.empty]);
                 return { topLeft: shows(topLeft, POINT), bottomRight: shows(bottomRight, POINT), middle: shows(middle, POINT), empty: only(empty, BACKDROP) };
             }).toEqual({ topLeft: true, bottomRight: true, middle: true, empty: true });
+        });
+
+        test('coloured by a field, each point takes its value\'s colour, and the values come in the binary answer', async ({ page }) => {
+            const answers: string[] = [];
+            page.on('response', response => {
+                const sent = response.request().postData() ?? '';
+                if (response.url().includes('/embeddings/query') && sent.includes(`"include_fields":["${KIND}"]`)) {
+                    answers.push(`${new URL(response.url()).search} ${response.headers()['content-type']}`);
+                }
+            });
+            const colourBy = page.getByTestId('panel-embeddings').locator('select').filter({ has: page.locator('option[value=""]') });
+            await expect(colourBy.locator(`option[value="${KIND}"]`)).toHaveCount(1, { timeout: 30_000 });
+            await colourBy.selectOption(KIND);
+            await expect.poll(async () => {
+                const place = await places();
+                const [topLeft, bottomRight, middle, empty] = await scatterColours(page, canvas, [place.topLeft, place.bottomRight, place.middle, place.empty]);
+                return { topLeft: shows(topLeft, ALPHA), bottomRight: shows(bottomRight, BETA), middle: shows(middle, BETA), empty: only(empty, BACKDROP) };
+            }).toEqual({ topLeft: true, bottomRight: true, middle: true, empty: true });
+            // Not the JSON answer, which names the field and its value in every point.
+            expect(answers.length).toBeGreaterThan(0);
+            expect(answers.filter(answer => answer !== '?format=bin application/octet-stream')).toEqual([]);
+        });
+
+        test('choosing a colour field leaves the map on screen while its values are on their way', async ({ page }) => {
+            // The answer that brings the field's values is held back. Until it comes the map must stay as it is: its
+            // points in the plain colour, a note that colours are loading, and nothing laid over the whole panel.
+            let release: () => void = () => {};
+            const held = new Promise<void>(resolve => { release = resolve; });
+            await page.route(`**/api/datasets/${dsId}/embeddings/query**`, async route => {
+                if ((route.request().postData() ?? '').includes(`"include_fields":["${KIND}"]`)) await held;
+                await route.continue();
+            });
+            const panel = page.getByTestId('panel-embeddings');
+            const colourBy = panel.locator('select').filter({ has: page.locator('option[value=""]') });
+            await expect(colourBy.locator(`option[value="${KIND}"]`)).toHaveCount(1, { timeout: 30_000 });
+            await colourBy.selectOption(KIND);
+            await expect(panel.getByTestId('embeddings-colours-loading')).toBeVisible();
+            await expect(panel.getByText('Loading embeddings...')).toHaveCount(0);
+            await expect.poll(async () => {
+                const place = await places();
+                const [topLeft, bottomRight, middle, empty] = await scatterColours(page, canvas, [place.topLeft, place.bottomRight, place.middle, place.empty]);
+                return { topLeft: shows(topLeft, POINT), bottomRight: shows(bottomRight, POINT), middle: shows(middle, POINT), empty: only(empty, BACKDROP) };
+            }).toEqual({ topLeft: true, bottomRight: true, middle: true, empty: true });
+            // The values come: the note goes and each point takes its value's colour.
+            release();
+            await expect(panel.getByTestId('embeddings-colours-loading')).toHaveCount(0);
+            await expect.poll(async () => {
+                const place = await places();
+                const [topLeft, bottomRight, middle] = await scatterColours(page, canvas, [place.topLeft, place.bottomRight, place.middle]);
+                return { topLeft: shows(topLeft, ALPHA), bottomRight: shows(bottomRight, BETA), middle: shows(middle, BETA) };
+            }).toEqual({ topLeft: true, bottomRight: true, middle: true });
         });
 
         test('a sample ticked in the grid is a cyan disc with a white ring', async ({ page }) => {
