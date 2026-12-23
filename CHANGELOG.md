@@ -18,6 +18,12 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   one screen refresh (16.7 ms) on a machine with a graphics card; with none, and WebGL drawn in software, 333 ms
   became 83 ms. A browser that gives the page no WebGL2 (Chrome on a machine without a usable graphics card) draws as
   before, and so does a page whose graphics context is lost.
+- **The image resizer serves only the logo.** Next.js's image resizer (`/_next/image`) now answers only for
+  `/logo.png` without a query string, the one image the web app draws through it, and answers 400 for every other
+  source. It used to take any path of the app's own address as a source, the API's included, and a leftover
+  setting still listed `http://localhost:3000/media/` as a source, which nothing serves any more. The web app never
+  resizes or alters the images people are shown: sample media reaches the page as the server sends it (the grid's
+  small previews are made by the server, as before).
 
 ### Fixed
 

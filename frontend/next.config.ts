@@ -20,15 +20,12 @@ const nextConfig = {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
+  // The image resizer (`/_next/image`, used by `next/image`) serves the logo and nothing else: the front end never
+  // resizes or alters the images people are shown (sample media is shown as it is, through /api/samples/{id}/media).
+  // Exactly /logo.png with no query string; no remotePatterns, domains, loader or loaderFile. Every other source is
+  // answered 400. (Next itself adds /_next/static/media/** for statically imported images; the app imports none.)
   images: {
-    remotePatterns: [
-      {
-        protocol: 'http',
-        hostname: 'localhost',
-        port: '3000',
-        pathname: '/media/**',
-      },
-    ],
+    localPatterns: [{ pathname: '/logo.png', search: '' }],
   },
   transpilePackages: ['react-map-gl', 'mapbox-gl'],
   async headers() {
