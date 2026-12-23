@@ -7,6 +7,7 @@ import { crashedBefore, currentPageLoad, loadMarker } from '@/lib/load-marker';
 import { useUser } from '@/contexts/UserContext';
 import { refusal, type AccessLevel } from '@/lib/access-level';
 import { withGrain } from '@/contexts/FilterContext';
+import { createScatterGl, cssColorBytes, scatterLayers, LAYER_BACKGROUND, LAYER_HIGHLIGHT, LAYER_PATCH, LAYER_SELECTED, type ScatterGl } from '@/lib/scatter-gl';
 
 interface Props {
     datasetId: number;
@@ -35,6 +36,11 @@ interface Point {
 // same identity across renders when there are no points (a fresh `[]` would change the
 // identity of basePoints every render and re-fire the effects/memos that depend on it).
 const EMPTY_POINTS: Point[] = [];
+const NO_PATCH_KEYS: ReadonlySet<string> = new Set();
+const NO_BYTES = new Uint8Array(0);
+// The colour of a point with no value to colour it by, #52525b. Also drawn for a colour the WebGL drawing cannot read.
+const GREY_BYTES: [number, number, number] = [82, 82, 91];
+const unreadableColors = new Set<string>();
 
 const PALETTE = [
     '#e6194b', '#3cb44b', '#ffe119', '#4363d8', '#f58231', '#911eb4', '#46f0f0', '#f032e6', '#bcf60c', '#fabebe',
@@ -52,6 +58,10 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     // The lasso outline lives on its own canvas above the points, so drawing it never repaints them.
     const overlayRef = useRef<HTMLCanvasElement>(null);
     const containerRef = useRef<HTMLDivElement>(null);
+    // The points are drawn with WebGL2 (lib/scatter-gl.ts), or with Canvas 2D where the browser gives no WebGL2
+    // context or loses it. A canvas keeps the kind of context it first gave, so each drawing has its own canvas.
+    const [drawing, setDrawing] = useState<'webgl' | 'canvas2d'>('webgl');
+    const scatterGl = useRef<ScatterGl | null>(null);
     const { user } = useUser();
 
     const [colorField, setColorField] = useState<string>('');
@@ -470,6 +480,44 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         return () => { cancelAnimationFrame(raf); ro.disconnect(); };
     }, []);
 
+    // Which layers each point is drawn in (lib/scatter-gl.ts). Both drawings read these, so they cannot disagree.
+    const pointLayers = useMemo(() => scatterLayers(points, {
+        selectedIds: selectedIdSet,
+        selectedPatchKeys: isPatchField ? selectedPatchKeys : NO_PATCH_KEYS,
+        highlightedIds: highlightedIdSet,
+        patchHighlightKeys,
+    }), [points, selectedIdSet, highlightedIdSet, patchHighlightKeys, selectedPatchKeys, isPatchField]);
+
+    // WebGL: each point's colour as three bytes. Built when the points or their colouring change, not on a selection.
+    const pointColors = useMemo(() => {
+        if (drawing !== 'webgl') return NO_BYTES;
+        const colors = new Uint8Array(points.length * 3);
+        const bytes = new Map<string, [number, number, number]>();
+        for (let i = 0; i < points.length; i++) {
+            const css = getColor(points[i]);
+            let rgb = bytes.get(css);
+            if (!rgb) {
+                try {
+                    rgb = cssColorBytes(css);
+                } catch (error) {
+                    // A colour format this drawing does not know (none is made today): its points are grey, and the
+                    // console says which colour, once.
+                    if (!unreadableColors.has(css)) {
+                        unreadableColors.add(css);
+                        console.error('The embeddings scatter draws this colour grey:', error);
+                    }
+                    rgb = GREY_BYTES;
+                }
+                bytes.set(css, rgb);
+            }
+            colors[i * 3] = rgb[0];
+            colors[i * 3 + 1] = rgb[1];
+            colors[i * 3 + 2] = rgb[2];
+        }
+        return colors;
+    }, [points, getColor, drawing]);
+
+    // Canvas 2D only (WebGL keeps the points on the GPU and needs none of this).
     // Precompute draw layers in PIXEL space (offset by +20, scaled by the canvas size),
     // keyed off everything EXCEPT the transform. Pan/zoom only change `transform`, which
     // is applied with ctx.translate/scale at draw time — so the per-point work (color
@@ -484,16 +532,9 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             patch: new Float32Array(0),
             selected: [] as Array<{ color: string; coords: Float32Array }>,
         };
-        if (drawW <= 0 || drawH <= 0 || points.length === 0 || norm.nx.length !== points.length) return empty;
+        if (drawing !== 'canvas2d' || drawW <= 0 || drawH <= 0 || points.length === 0 || norm.nx.length !== points.length) return empty;
 
         const { nx, ny } = norm;
-        const hasSelection = selectedIdSet.size > 0;
-        const usePatchSelection = isPatchField && selectedPatchKeys.size > 0;
-        const isPointSelected = (p: Point) =>
-            usePatchSelection && p.field_name
-                ? selectedPatchKeys.has(`${p.sample_id}_${p.field_name}`)
-                : selectedIdSet.has(p.sample_id);
-
         const bgMap = new Map<string, number[]>();
         const selMap = new Map<string, number[]>();
         const highlight: number[] = [];
@@ -503,26 +544,21 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             const p = points[i];
             const px = nx[i] * drawW + 20;
             const py = ny[i] * drawH + 20;
-            const selected = hasSelection && isPointSelected(p);
-            const isHi = highlightedIdSet.has(p.sample_id);
+            const layers = pointLayers[i];
 
             // 1. Background — everything not selected and not (checkbox-)highlighted
-            if (!selected && !isHi) {
+            if (layers & LAYER_BACKGROUND) {
                 const color = getColor(p);
                 let b = bgMap.get(color);
                 if (!b) { b = []; bgMap.set(color, b); }
                 b.push(px, py);
             }
             // 2. Highlighted checkboxes — highlighted and not sample-selected
-            if (isHi && !(hasSelection && selectedIdSet.has(p.sample_id))) {
-                highlight.push(px, py);
-            }
+            if (layers & LAYER_HIGHLIGHT) highlight.push(px, py);
             // 2b. Patch search results
-            if (p.field_name && patchHighlightKeys && patchHighlightKeys.has(`${p.sample_id}_${p.field_name}`)) {
-                patch.push(px, py);
-            }
+            if (layers & LAYER_PATCH) patch.push(px, py);
             // 3. Selected (brushed)
-            if (selected) {
+            if (layers & LAYER_SELECTED) {
                 const color = getColor(p);
                 let b = selMap.get(color);
                 if (!b) { b = []; selMap.set(color, b); }
@@ -538,16 +574,42 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             patch: Float32Array.from(patch),
             selected: toLayers(selMap),
         };
-    }, [norm, points, getColor, selectedIdSet, highlightedIdSet, patchHighlightKeys, selectedPatchKeys, isPatchField, canvasSize]);
+    }, [norm, points, getColor, pointLayers, canvasSize, drawing]);
+
+    // WebGL: the drawer of this canvas, for as long as the canvas is the WebGL one. A browser that gives no WebGL2
+    // context, or loses it later, gets the Canvas 2D drawing below instead.
+    useEffect(() => {
+        const canvas = canvasRef.current;
+        if (drawing !== 'webgl' || !canvas) return;
+        const gl = createScatterGl(canvas, () => setDrawing('canvas2d'));
+        if (!gl) {
+            setDrawing('canvas2d');
+            return;
+        }
+        scatterGl.current = gl;
+        return () => { gl.destroy(); scatterGl.current = null; };
+    }, [drawing]);
+    // WebGL: the points go to the GPU when they change, each part by itself: a selection uploads one byte a point.
+    // These run before the draw below, and again after the drawer is made anew.
+    useEffect(() => { scatterGl.current?.setPositions(norm.nx, norm.ny); }, [norm, drawing]);
+    useEffect(() => { scatterGl.current?.setColors(pointColors); }, [pointColors, drawing]);
+    useEffect(() => { scatterGl.current?.setLayers(pointLayers); }, [pointLayers, drawing]);
 
     // Draw loop — replays the precomputed layers under the current transform. rAF-coalesced
     // so a burst of pan/zoom events (wheel, mousemove) collapses to one redraw per frame.
     useEffect(() => {
+        const { w, h } = canvasSize;
+        if (w <= 0 || h <= 0) return;
+        if (drawing === 'webgl') {
+            // The points are on the GPU already: a frame is the view and one draw per layer in use.
+            const raf = requestAnimationFrame(() => scatterGl.current?.draw({
+                width: w, height: h, zoom: transform.k, panX: transform.x, panY: transform.y, dimmed: selectedIdSet.size > 0,
+            }));
+            return () => cancelAnimationFrame(raf);
+        }
         const canvas = canvasRef.current;
         const ctx = canvas?.getContext('2d');
         if (!canvas || !ctx) return;
-        const { w, h } = canvasSize;
-        if (w <= 0 || h <= 0) return;
 
         const raf = requestAnimationFrame(() => {
             // Reassigning canvas.width/height resets all context state each frame (incl.
@@ -649,7 +711,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             ctx.restore();
         });
         return () => cancelAnimationFrame(raf);
-    }, [renderLayers, transform, selectedIdSet, canvasSize]);
+    }, [renderLayers, transform, selectedIdSet, canvasSize, drawing, norm, pointColors, pointLayers]);
 
     // Lasso outline (screen space) on the overlay canvas. Each mouse move during a shift-drag adds a
     // vertex; drawing it on the points canvas would repaint every point per move.
@@ -868,7 +930,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
 
         canvas.addEventListener('wheel', onWheel, { passive: false });
         return () => canvas.removeEventListener('wheel', onWheel);
-    }, []); // Empty dependency array - listener doesn't need to be recreated
+    }, [drawing]); // Each drawing has its own canvas element: the listener moves with it
 
     const handleResetZoom = () => {
         setTransform({ k: 1, x: 0, y: 0 });
@@ -1005,8 +1067,10 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                 className="flex-1 relative overflow-hidden cursor-crosshair"
             >
                 <canvas
+                    key={drawing}
                     ref={canvasRef}
                     data-testid="embeddings-canvas"
+                    data-drawing={drawing}
                     onMouseDown={handleMouseDown}
                     onMouseMove={handleMouseMove}
                     onMouseUp={handleMouseUp}

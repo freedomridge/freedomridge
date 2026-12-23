@@ -102,8 +102,12 @@ Without tuning: 27s for hash stats. With tuning: 2-3s.
 - `refetchOnWindowFocus: false` everywhere
 - Exponential retry delay: 1s, 2s, 4s (capped 10s), max 3 retries
 
-### Canvas Rendering
-Embeddings panel uses batched `ctx.rect()` with color-bucketed coordinate arrays instead of per-point `ctx.arc()`. Single pass fills typed arrays, one `ctx.fill()` per color bucket. Handles 500K+ points.
+### Scatter Rendering
+The embeddings panel draws its points with WebGL2 (`frontend/lib/scatter-gl.ts`, no library): positions, colours and one byte of layer bits per point are uploaded when they change, and a pan or zoom frame is one `gl.POINTS` draw call per layer in use (points, grid ticks, patch results, selection). A selection uploads the layer bytes only.
+
+A browser that gives no WebGL2 context (Chrome on a machine with no usable graphics card), or loses it, gets the earlier Canvas 2D drawing: color-bucketed coordinate arrays and one `fillRect` per point. Both drawings read the same layer bytes (`scatterLayers`), and `frontend/e2e/embeddings-drawing.spec.ts` reads the picture of each.
+
+The WebGL points have hard edges. Canvas 2D blends a point's edge into the pixels next to it, so the fallback looks a little softer and, zoomed all the way out, a little more filled. The difference is kept on purpose: the crisp points were preferred to softening them in the shader.
 
 ## Versioning
 

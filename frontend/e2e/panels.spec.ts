@@ -111,6 +111,7 @@ test('embeddings: drawing a lasso never repaints the points', async ({ page }) =
     const x = (fx: number) => box.x + box.width * fx;
     const y = (fy: number) => box.y + box.height * fy;
 
+    // The points are painted by a WebGL draw call, or by fillRect where the panel fell back to Canvas 2D.
     await page.evaluate(() => {
         const counter = window as unknown as { pointPaints: number };
         counter.pointPaints = 0;
@@ -118,6 +119,11 @@ test('embeddings: drawing a lasso never repaints the points', async ({ page }) =
         CanvasRenderingContext2D.prototype.fillRect = function (this: CanvasRenderingContext2D, ...rect: [number, number, number, number]) {
             if (this.canvas.dataset.testid === 'embeddings-canvas') counter.pointPaints += 1;
             return fillRect.apply(this, rect);
+        };
+        const drawArrays = WebGL2RenderingContext.prototype.drawArrays;
+        WebGL2RenderingContext.prototype.drawArrays = function (this: WebGL2RenderingContext, ...call: [number, number, number]) {
+            if ((this.canvas as HTMLCanvasElement).dataset.testid === 'embeddings-canvas') counter.pointPaints += 1;
+            return drawArrays.apply(this, call);
         };
     });
     await page.mouse.move(x(0.1), y(0.1));

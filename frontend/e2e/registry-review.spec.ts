@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { adminLogin, apiFetch, promoteField } from './api';
 import { AUTH_STATE, expectTotal, expandField, fulfillFieldStats } from './helpers';
+import { scatterColours } from './scatter-picture';
 import { plantMetadata } from './stored-values';
 
 test.use({ storageState: AUTH_STATE, viewport: { width: 1600, height: 1100 } });
@@ -269,13 +270,13 @@ test('embedding colors keep digit-only string identifiers categorical while numb
                 await expect(panel.getByText('No compatible numeric values', { exact: true })).toHaveCount(0);
             }
             await expect(panel.getByText(/^(Infinity|-Infinity|NaN)$/)).toHaveCount(0);
-            await expect.poll(() => panel.getByTestId('embeddings-canvas').evaluate(canvasElement => {
-                const canvas = canvasElement as HTMLCanvasElement;
-                const pixel = canvas.getContext('2d')!.getImageData(
-                    Math.round(20 + (canvas.width - 40) / 4), canvas.height - 20, 1, 1,
-                ).data;
-                return pixel[0] === pixel[1] && pixel[0] > 30 && pixel[2] > pixel[0];
-            })).toBe(true);
+            // The second point (a quarter along the bottom row) is grey: it has no number to be coloured by.
+            await expect.poll(async () => {
+                const canvas = panel.getByTestId('embeddings-canvas');
+                const box = (await canvas.boundingBox())!;
+                const [around] = await scatterColours(page, canvas, [[20 + (box.width - 40) / 4, box.height - 20]]);
+                return around.some(pixel => pixel[0] === pixel[1] && pixel[0] > 30 && pixel[2] > pixel[0]);
+            }).toBe(true);
         }
     });
 });

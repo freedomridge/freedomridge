@@ -6,6 +6,19 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ## Unreleased
 
+### Changed
+
+- **The embeddings scatter draws its points on the graphics card.** Panning and zooming a large map no longer redraws
+  every point on the processor: the points are sent to the graphics card once, and a frame is one draw call per layer
+  (points, grid ticks, patch results, selection). What is drawn, where and in which colours is as before, with two
+  differences you can see. Points have sharp edges: the earlier drawing blended a point's edge into the pixels next
+  to it, so a map now looks crisper and, zoomed all the way out, a little less filled. And where points of different
+  colours overlap, the one on top follows the order of the points instead of the order of the colours, so a group
+  that another colour used to cover can show. Dragging a map of a million points, a redraw took 650 ms and now takes
+  one screen refresh (16.7 ms) on a machine with a graphics card; with none, and WebGL drawn in software, 333 ms
+  became 83 ms. A browser that gives the page no WebGL2 (Chrome on a machine without a usable graphics card) draws as
+  before, and so does a page whose graphics context is lost.
+
 ### Fixed
 
 - **An open dataset page follows a field's kind without a reload**
