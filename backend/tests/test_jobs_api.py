@@ -78,11 +78,12 @@ def api(monkeypatch):
         pool=object(),
         fetchrow=AsyncMock(return_value=job_row()),
         fetch=AsyncMock(return_value=[]),
-        fetchval=AsyncMock(return_value='0' * 32),  # the fields digest the active list carries
     )
     allowed = AsyncMock(return_value={'id': 1})
     cancellation = AsyncMock(return_value=job_row(cancel_requested=True, state='cancelled'))
     monkeypatch.setattr(jobs, 'db', database)
+    # The fields digest and the statistics marker the active list carries (the route reads both in one statement).
+    monkeypatch.setattr(jobs, 'digest_and_marker', AsyncMock(return_value=('0' * 32, None)))
     monkeypatch.setattr(jobs, 'check_dataset_access', allowed)
     monkeypatch.setattr(jobs, 'cancel_job', cancellation)
     app.dependency_overrides[get_current_user] = current_user

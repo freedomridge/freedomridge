@@ -26,7 +26,7 @@ from ..access import (
 )
 from ..assistant.identity import assistant_door
 from ..database import db
-from ..fields_digest import fields_digest
+from ..fields_digest import digest_and_marker
 from ..index_actions import public_message
 from ..job_heartbeat import COMPUTE_LEFT_TO_WORKERS
 from ..job_queue import (
@@ -191,6 +191,9 @@ class ActiveJobPage(BaseModel):
     # What the dataset's fields' kinds are made of now (backend/fields_digest.py): a page compares it with the
     # X-Fields-Digest of the fields it shows, and asks for them again when the two differ.
     fields_digest: str
+    # The dataset's last finished statistics run, as an opaque text (backend/fields_digest.py), None while none ever
+    # finished: a page that shows a field as "Statistics pending" compares it with the X-Stats-Marker of its fields.
+    stats_marker: str | None
 
 
 def _kind_level(job) -> Optional[str]:
@@ -794,12 +797,14 @@ async def list_active_dataset_jobs(
             waiting_for_kind=waiting_for_kind(row, user),
         )
 
+    digest, marker = await digest_and_marker(db, dataset_id)
     return ActiveJobPage(
         running=[public(row) for row in running],
         resuming=[public(row) for row in resuming],
         waiting=[public(row) for row in waiting[:limit]],
         next_cursor=_active_cursor(waiting[limit - 1]) if len(waiting) > limit else None,
-        fields_digest=await fields_digest(db, dataset_id),
+        fields_digest=digest,
+        stats_marker=marker,
     )
 
 

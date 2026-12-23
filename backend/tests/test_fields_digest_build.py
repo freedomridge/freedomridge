@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from backend import access, field_types, job_queue, statistics
-from backend.fields_digest import _DIGEST, fields_digest
+from backend.fields_digest import _DIGEST, digest_and_marker, fields_digest
 from backend.label_fields import DISCOVERY_SQL, DISCOVERY_TYPES, discover_fields
 from backend.routers import datasets, jobs
 from backend.tests.statistics_helpers import run_refresh
@@ -208,7 +208,14 @@ def test_the_poll_and_every_fields_answer_carry_one_digest_for_every_reader(worl
             active = await w.call(user, 'GET', '/api/datasets/1/jobs/active')
             assert active.status_code == 200, active.text
             # Every key it had, and the digest.
-            assert set(active.json()) == {'running', 'resuming', 'waiting', 'next_cursor', 'fields_digest'}
+            assert set(active.json()) == {
+                'running',
+                'resuming',
+                'waiting',
+                'next_cursor',
+                'fields_digest',
+                'stats_marker',
+            }
             assert active.json()['fields_digest'] == digest
             for body in (
                 {},  # the sidebar
@@ -472,11 +479,11 @@ def test_measure_the_digest_on_the_active_jobs_answer(registry_database, monkeyp
                 )
         await database.execute('ANALYZE dataset_fields; ANALYZE dataset_field_stats')
         user = {'id': 1, 'role': 'admin', 'username': 'admin'}
-        built = fields_digest  # the route's, which `call` swaps for main's constant and back
-        main = AsyncMock(return_value='0' * 32)
+        built = digest_and_marker  # the route's, which `call` swaps for main's constant and back
+        main = AsyncMock(return_value=('0' * 32, None))
 
         async def call(dataset_id: int, digest) -> float:
-            monkeypatch.setattr(jobs, 'fields_digest', digest)
+            monkeypatch.setattr(jobs, 'digest_and_marker', digest)
             started = time.perf_counter()
             await jobs.list_active_dataset_jobs(dataset_id, limit=25, cursor=None, user=user)
             return (time.perf_counter() - started) * 1000

@@ -439,6 +439,7 @@ async def register_fields(
     inserted_fields: set[str] | None = None,
     judged: Mapping[str, str] | None = None,
     named: Mapping[str, str] | None = None,
+    taken_over: set[str] | None = None,
 ) -> dict[str, str]:
     """One set-based registration per write transaction. Only unknown may become concrete.
 
@@ -453,6 +454,10 @@ async def register_fields(
     `named`: the types the request names for its fields (field_types); a field with no type yet that the
     write carries takes the named one in place of the kind its values share, all null too. Still
     `judged` holds what was read before the request (no type), so the 409 above fires for it as well.
+    `inserted_fields` gets the definitions this write inserted; `taken_over` the placeholders it took over (as read
+    before its insert). No sample holds a key whose row is a placeholder: every write of a metadata key registers it in
+    its own transaction, and a definition goes only once no sample holds its key. So the write holds every value of
+    such a field, as of one it inserted.
     """
     fields = infer_fields(metadata)
     if named:
@@ -460,11 +465,13 @@ async def register_fields(
     if not fields:
         return {}
     existing = await connection.fetch(
-        'SELECT field_name, field_type FROM dataset_fields WHERE dataset_id = $1 AND field_name = ANY($2::text[])',
+        'SELECT field_name, field_type, origin FROM dataset_fields '
+        'WHERE dataset_id = $1 AND field_name = ANY($2::text[])',
         dataset_id,
         list(fields),
     )
     declared = {row['field_name']: row['field_type'] for row in existing}
+    placeholders = {row['field_name'] for row in existing if row['origin'] == 'system'}
     candidates = sorted(name for name in fields if declared.get(name, 'unknown') == 'unknown')
     if candidates:
         registered = await connection.fetch(
@@ -482,6 +489,8 @@ async def register_fields(
         )
         if inserted_fields is not None:
             inserted_fields.update(row['field_name'] for row in registered if row['inserted'])
+        if taken_over is not None:
+            taken_over.update(row['field_name'] for row in registered if row['field_name'] in placeholders)
         existing = await connection.fetch(
             'SELECT field_name, field_type FROM dataset_fields WHERE dataset_id = $1 AND field_name = ANY($2::text[])',
             dataset_id,

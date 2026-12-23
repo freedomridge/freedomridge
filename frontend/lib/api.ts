@@ -98,6 +98,10 @@ export interface ActiveDatasetJobs {
     // What the dataset's fields' kinds are made of now; differs from the digest of the fields a page shows once a
     // field's kind changed (DatasetJobs asks for them again).
     fields_digest?: string;
+    // The dataset's last finished statistics run, as an opaque text (null while none ever finished); differs from the
+    // marker of the fields a page shows once a run finished since (DatasetJobs asks again while one shows as pending).
+    // Absent from an older server.
+    stats_marker?: string | null;
 }
 
 export async function getActiveDatasetJobs(datasetId: number, cursor?: string): Promise<ActiveDatasetJobs> {
@@ -1936,11 +1940,13 @@ export async function getSampleStats(datasetId: number, sampleIds?: number[]): P
     return res.json();
 }
 
-// A fields answer, with the fields digest it came with (X-Fields-Digest; null from a server without it), which the
-// page compares with its jobs poll's.
+// A fields answer, with the fields digest it came with (X-Fields-Digest; null from a server without it) and the
+// statistics marker (X-Stats-Marker; null while no statistics run had finished, or from a server without it), which
+// the page compares with its jobs poll's.
 export interface DatasetSchemaAnswer {
     fields: SchemaField[];
     digest: string | null;
+    statsMarker: string | null;
 }
 
 export async function getDatasetSchema(
@@ -1964,7 +1970,7 @@ export async function getDatasetSchema(
     const breadth = res.headers.get('X-Filter-Breadth');
     if (breadth === 'broad' || breadth === 'selective') rememberBreadth(facetKey(id, filters), breadth);
     else if (lightningMode) knownBreadth.delete(facetKey(id, filters));  // undecided now: forget a stale answer
-    return { fields: await res.json(), digest: res.headers.get('X-Fields-Digest') };
+    return { fields: await res.json(), digest: res.headers.get('X-Fields-Digest'), statsMarker: res.headers.get('X-Stats-Marker') };
 }
 
 const facetKey = (id: number, filters: ComplexFilter | undefined) => JSON.stringify([id, filters ?? null]);

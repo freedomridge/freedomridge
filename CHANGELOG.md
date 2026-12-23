@@ -35,6 +35,15 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   the Overlays row appears or goes, the type shown changes, a new field is listed, and the filters and opened sections
   stay. The grid still shows the samples it opened with (an open page does not follow samples written elsewhere), and
   writes of values and statistics runs cost an open page no request.
+- **"Statistics pending" no longer stays on an open dataset page after the statistics have counted the field**
+  ([JOBS.md](docs/architecture/JOBS.md#dataset-indicator)). A number or datetime field made by a sample's edit, a bulk
+  set, an update-mode write or a type change in Dataset Settings showed "Statistics pending" in the sidebar until a
+  reload or a filter change, often long after its range was known. Now the page notices within about five seconds of
+  the statistics run that counted it and shows its range, with the opened sections, filters and selection kept. A
+  page with no pending field asks nothing more than before. Two states that could stay wrong the same way are gone
+  too: a field written while a statistics run was under way no longer reads "No compatible range available" until
+  the next run, and an append right after a type change no longer shows that one batch's values as the field's
+  range: the field stays pending until a run has counted all of it.
 - **A dataset's Job history and the Background jobs on System status no longer count a job's steps as attempts.** A
   job that runs in steps, such as image metrics or updating statistics, is picked up once a step, so a healthy run
   read "19 attempts", which looked like trouble. That count is no longer shown. A job that is trying again after a

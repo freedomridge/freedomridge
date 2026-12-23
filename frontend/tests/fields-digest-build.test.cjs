@@ -131,9 +131,9 @@ test('getDatasetSchema hands over the digest its answer came with, and null from
     const original = global.fetch;
     try {
         global.fetch = async () => new Response('[{"name":"score","type":"number"}]', { headers: { 'X-Fields-Digest': 'abc' } });
-        assert.deepEqual(await api.getDatasetSchema(3), { fields: [{ name: 'score', type: 'number' }], digest: 'abc' });
+        assert.deepEqual(await api.getDatasetSchema(3), { fields: [{ name: 'score', type: 'number' }], digest: 'abc', statsMarker: null });
         global.fetch = async () => new Response('[]');
-        assert.deepEqual(await api.getDatasetSchema(3), { fields: [], digest: null });
+        assert.deepEqual(await api.getDatasetSchema(3), { fields: [], digest: null, statsMarker: null });
     } finally {
         global.fetch = original;
     }

@@ -365,10 +365,23 @@ disagreeing costs one request, not one a poll, and forgets them all once its new
 kind that changes back and forth is asked for each time. A poll or a fields answer without a digest (an older server, a
 proxy that drops the header) is not compared. Writes of values, update-mode writes of the same fields and statistics
 runs leave the digest as it was, so continuous ingest into a fixed set of fields costs an open page no field request.
-A field's first statistics are not in the digest either. A number written with new samples comes with its range,
-but one a sample's edit or a bulk set brings is "Statistics pending" until the statistics count it: a page that
-lists it before then shows it so until it next asks for its fields (a filter change, its own edits, a refreshing
-job's end, a kind change).
+A field's first statistics are not in the digest either. A number written with new samples (append mode) comes with
+its range, but one a sample's edit, a bulk set, an update-mode write or a type change brings is "Statistics pending"
+until a statistics run counts it. For that the same poll carries `stats_marker` and every field-stats answer the
+`X-Stats-Marker` header (the end of the dataset's last finished statistics run as an opaque text, null and no header
+while none ever finished; read in the digest's statement, so before the answer's statistics). When a poll's marker
+differs from the one the sidebar's fields came with and they show a field as "Statistics pending", the page asks
+again for what a kind change asks for, once per polled marker: within one poll of the run that counted the field, it
+shows its range, with the opened sections, filters and selection kept. A page that shows no pending field asks
+nothing whatever the runs do, so continuous ingest still costs it no field request. A poll without the key (an older
+server) is not compared; fields without the header are compared as null, so a field pending before the dataset's
+first run is followed too, and a proxy that drops only the header costs a page showing a pending field one asking per
+finished run. "Pending" is truthful on the server: a run under way when the write that made a field pending landed
+counts it only if its measurement took in all of the field's writes (`backend/statistics.py`, `_publish_field`, by
+the fields the run's barrier found never counted); otherwise the field stays pending, never counted without its
+range, and the next run counts it. The append's range merge counts a new statistics row only for a field the write
+created (its range is then exact); a field that existed without one, after a type change, a rename or clone onto one
+with values or a restore, stays pending until a run counts it.
 
 Expired leases read as stalled, not running, even if no worker is alive to reap them.
 The database supplies stalled and retry-delayed flags, so browser clock skew cannot

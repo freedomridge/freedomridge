@@ -1,7 +1,13 @@
 """A dataset's fields digest: a short text that is equal at two moments exactly when what its fields' kinds are made of
 is equal, so an open page learns from its jobs poll that a field's kind changed, whatever changed it, and asks for its
-fields again (docs/architecture/JOBS.md, "Dataset indicator"). One function makes it, for the active-jobs answer's
-`fields_digest` and for the field-stats answer's `X-Fields-Digest` header."""
+fields again (docs/architecture/JOBS.md, "Dataset indicator"). One statement makes it (_DIGEST).
+
+Beside it, the dataset's statistics marker: an opaque text that is equal at two moments exactly when no statistics run
+of the dataset finished between them (None while none ever finished), so a page that shows a field as "Statistics
+pending" learns that a run finished and asks again. It is the end of the dataset's last finished run
+(datasets.stats_last_updated, written only there: backend/statistics.py), as text. One function, digest_and_marker,
+reads both in one statement and formats the marker, for the active-jobs answer's `fields_digest` and `stats_marker` and
+for the field-stats answer's `X-Fields-Digest` and `X-Stats-Marker` headers."""
 
 from typing import Any
 
@@ -24,6 +30,20 @@ _DIGEST = f"""SELECT md5(jsonb_build_array(
 )::text)"""
 
 
+# The digest and the marker in one statement: the poll makes no statement more, and a fields answer's marker is read
+# with its digest, before anything the answer reads (one more row, the dataset's own, by its key).
+_DIGEST_AND_MARKER = (
+    f'SELECT ({_DIGEST}) AS digest, (SELECT stats_last_updated::text FROM datasets WHERE id = $1) AS marker'
+)
+
+
 async def fields_digest(connection: Any, dataset_id: int) -> str:
     """The dataset's fields digest, read in one statement, so in one snapshot."""
     return await connection.fetchval(_DIGEST, dataset_id, sorted(DISCOVERY_TYPES))
+
+
+async def digest_and_marker(connection: Any, dataset_id: int) -> tuple[str, str | None]:
+    """The dataset's fields digest and its statistics marker (None while no run ever finished), read in one statement,
+    so in one snapshot."""
+    row = await connection.fetchrow(_DIGEST_AND_MARKER, dataset_id, sorted(DISCOVERY_TYPES))
+    return row['digest'], row['marker']

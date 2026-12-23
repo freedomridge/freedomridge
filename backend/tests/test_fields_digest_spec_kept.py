@@ -57,7 +57,7 @@ def test_the_active_jobs_answer_keeps_every_key_it_had_and_adds_only_the_digest(
         response = await w.call(ADMIN, 'GET', f'/api/datasets/{D}/jobs/active')
         assert response.status_code == 200, response.text
         body = response.json()
-        assert set(body) - {'fields_digest'} == ANSWER_KEYS, sorted(body)
+        assert set(body) - {'fields_digest', 'stats_marker'} == ANSWER_KEYS, sorted(body)
         assert [job['kind'] for job in body['running']] == ['umap_fit'], body
         assert 'bulk_tag' in [job['kind'] for job in body['waiting']], body
         for job in [*body['running'], *body['resuming'], *body['waiting']]:

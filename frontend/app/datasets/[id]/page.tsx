@@ -18,7 +18,7 @@ import { usePatchState } from '@/hooks/usePatchState';
 import { useSampleCount } from '@/hooks/useSampleCount';
 import Link from 'next/link';
 import { useParams, useSearchParams } from 'next/navigation';
-import { FilterSidebar } from '@/components/filter-sidebar';
+import { FilterSidebar, isStatsPending } from '@/components/filter-sidebar';
 import { SampleModal } from '@/components/sample-modal';
 import { DatasetSettingsModal } from '@/components/dataset-settings-modal';
 import { DatasetDescription } from '@/components/dataset-description';
@@ -579,6 +579,8 @@ function DatasetPageContent() {
         placeholderData: (prev: DatasetSchemaAnswer | undefined) => prev,
     });
     const schema = schemaAnswer?.fields;
+    // Whether the sidebar shows a field as "Statistics pending": the jobs poll then follows the statistics runs.
+    const showsPendingField = useMemo(() => !!schema?.some(isStatsPending), [schema]);
 
     // Per-field overlay display config (heatmap colormap/range/opacity), keyed by field
     // name, derived from the schema and passed to the renderers (grid composite URL +
@@ -1710,10 +1712,10 @@ function DatasetPageContent() {
     return (
         <div className="h-screen flex flex-col bg-zinc-950">
             <Header />
-            {/* The digest the sidebar's fields came with, for the key in use (not the previous key's, shown meanwhile),
-                once no newer answer for it is on its way (the page's own edits ask for one): the jobs poll's differs
-                from it once a field's kind changed. */}
-            {dataset && datasetId != null && <DatasetJobs key={datasetId} datasetId={datasetId} onShowHistory={() => setIsJobHistoryOpen(true)} fieldsDigest={schemaIsPrevious || schemaFetching ? undefined : schemaAnswer?.digest} />}
+            {/* The digest and the statistics marker the sidebar's fields came with, for the key in use (not the previous
+                key's, shown meanwhile), once no newer answer for it is on its way (the page's own edits ask for one): the
+                jobs poll's digest differs once a field's kind changed, its marker once a statistics run finished. */}
+            {dataset && datasetId != null && <DatasetJobs key={datasetId} datasetId={datasetId} onShowHistory={() => setIsJobHistoryOpen(true)} fieldsDigest={schemaIsPrevious || schemaFetching ? undefined : schemaAnswer?.digest} statsMarker={schemaIsPrevious || schemaFetching ? undefined : schemaAnswer?.statsMarker} showsPending={showsPendingField} />}
             {dataset?.deleting && <DatasetDeletion dataset={dataset} />}
 
             {/* Sub-header: the dataset, its draft (not yet applied) filters, and its tools */}

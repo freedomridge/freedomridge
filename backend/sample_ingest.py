@@ -248,6 +248,7 @@ async def insert_samples(
 
     written_metadata = [grouped[filepath]['metadata'] for filepath in written]
     inserted_fields: set[str] = set()
+    taken_over: set[str] = set()
     declared = await register_fields(
         connection,
         dataset_id,
@@ -255,6 +256,7 @@ async def insert_samples(
         inserted_fields,
         judged=declared,
         named=field_types,
+        taken_over=taken_over,
     )
     await append_discovery(connection, dataset_id, written_metadata)
     await lock_value_rows(
@@ -329,4 +331,7 @@ async def insert_samples(
         if on_duplicate == 'update'
         else [written[filepath] for filepath in grouped if filepath in written]
     )
-    return sample_ids, existing, len(samples) - len(sample_ids), written_metadata, declared, inserted_fields
+    # The fields this write created: the definitions it inserted, and the placeholders it took over, no sample holding
+    # their keys before (register_fields). The route counts a new statistics row only for these.
+    created = inserted_fields | taken_over
+    return sample_ids, existing, len(samples) - len(sample_ids), written_metadata, declared, created

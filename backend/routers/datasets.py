@@ -120,7 +120,7 @@ from ..assistant.rule import NEW_DATASET_CLOSED_SQL
 from ..database import db
 from ..dataset_creation import blockers_message, creation_blockers, refusal_message
 from ..diskspace import INGEST_ROW_BYTES, require_free_space
-from ..fields_digest import fields_digest
+from ..fields_digest import digest_and_marker
 from ..models import Dataset, Sample
 from ..request_limits import guest_heavy
 from ..security import private_guest, production
@@ -948,12 +948,14 @@ async def get_dataset_field_stats_post(id: int, request: FieldStatsRequest, http
     newer, which would hide that write's change from the page for good. Only the sidebar answer's own publication of
     the overlay records a dataset never had comes before it (_publish_first_records), so that a first open's header
     holds them and its next poll asks nothing more; that scan is part of the answer's work, stopped when the reader
-    leaves.
+    leaves. The statistics marker (X-Stats-Marker, none while no statistics run ever finished) is read in the digest's
+    statement, so before the answer's field statistics too: a run that finishes meanwhile costs one more asking, and is
+    never missed (_read_fields_headers).
     """
     headers: Dict[str, str] = {}
     known_broad = None if request.breadth is None else request.breadth == 'broad'
     if request.fields is not None:
-        headers['X-Fields-Digest'] = await fields_digest(db, id)
+        await _read_fields_headers(id, headers)
         # A missing dataset is a 404 and a malformed filter a 400 for the whole facet request, as on
         # main, not an error on each field; a stream must know before it starts.
         await _check_facet_request(id, request.filters)
@@ -973,7 +975,7 @@ async def get_dataset_field_stats_post(id: int, request: FieldStatsRequest, http
         scanned: Dict[str, List[str]] = {}
         if request.fields is None:
             scanned = await _publish_first_records(id)
-            headers['X-Fields-Digest'] = await fields_digest(db, id)
+            await _read_fields_headers(id, headers)
         return await _get_dataset_field_stats_impl(
             id,
             request.filters,
@@ -991,6 +993,15 @@ async def get_dataset_field_stats_post(id: int, request: FieldStatsRequest, http
         # The lightning sidebar request's breadth decision, for the same filter's facet request (above).
         headers['X-Filter-Breadth'] = {True: 'broad', False: 'selective', None: 'undecided'}[report['breadth']]
     return JSONResponse(jsonable_encoder(result), headers=headers)
+
+
+async def _read_fields_headers(id: int, headers: Dict[str, str]) -> None:
+    """A fields answer's X-Fields-Digest and X-Stats-Marker (left out while no statistics run ever finished), read in
+    one statement before anything the answer reads (get_dataset_field_stats_post)."""
+    digest, marker = await digest_and_marker(db, id)
+    headers['X-Fields-Digest'] = digest
+    if marker is not None:
+        headers['X-Stats-Marker'] = marker
 
 
 async def _publish_first_records(id: int) -> Dict[str, List[str]]:
@@ -9021,7 +9032,7 @@ async def add_samples(id: int, payload: Any = Body(...), user: dict = Depends(re
         await require_free_space(conn, rows * INGEST_ROW_BYTES, f"adding {len(samples)} samples")
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=on_duplicate == 'update', wait=on_duplicate != 'update')
-            sample_ids, existing_ids, skipped, written_metadata, declared, inserted_fields = await insert_samples(
+            sample_ids, existing_ids, skipped, written_metadata, declared, created_fields = await insert_samples(
                 conn,
                 id,
                 samples,
@@ -9097,17 +9108,23 @@ async def add_samples(id: int, payload: Any = Body(...), user: dict = Depends(re
                     upsert_type, new_min, new_max, new_uniques = _merge_batch_field_stats(stats, current)
 
                     # Perform Upsert. A number field's own values ($9, written by json.dumps) are cast to be listed
-                    # as the refresh lists them; a kept item never is (_merge_batch_field_stats).
+                    # as the refresh lists them; a kept item never is (_merge_batch_field_stats). A new row is counted
+                    # ($10, last_updated now) only for a field this write created (insert_samples' created_fields): all
+                    # its values are in the batch, so its range is exact. A field that existed without a counted row
+                    # (after a type change, a rename or clone onto one with values, a restore) gets a row never
+                    # counted, so it stays "Statistics pending" until a statistics run counts it, never showing one
+                    # batch's range as its own. A row that exists keeps its last_updated.
                     await conn.execute(
                         """
                         INSERT INTO dataset_field_stats (dataset_id, field_name, field_type, sample_count,
-                                                         min_value, max_value, unique_values, values_complete)
+                                                         min_value, max_value, unique_values, values_complete,
+                                                         last_updated)
                         VALUES ($1, $2, $3::varchar, $4, $5, $6,
                                 CASE WHEN $3::varchar = 'number' AND $7::text[] IS NOT NULL THEN
                                     ARRAY(SELECT DISTINCT CASE WHEN value = ANY($9::text[])
                                                                THEN value::jsonb #>> '{}' ELSE value END
                                           FROM unnest($7::text[]) value ORDER BY 1)
-                                    ELSE $7::text[] END, $8)
+                                    ELSE $7::text[] END, $8, CASE WHEN $10::boolean THEN NOW() END)
                         ON CONFLICT (dataset_id, field_name)
                         DO UPDATE SET
                             sample_count = dataset_field_stats.sample_count + $4,
@@ -9125,12 +9142,13 @@ async def add_samples(id: int, payload: Any = Body(...), user: dict = Depends(re
                         new_max,
                         new_uniques,
                         bool(
-                            (key in inserted_fields or (current and current['values_complete']))
+                            (key in created_fields or (current and current['values_complete']))
                             and stats['type'] in ('number', 'string')
                             and stats['compatible']
                             and new_uniques is not None,
                         ),
                         sorted(stats['unique_values']),
+                        key in created_fields,
                     )
 
     if on_duplicate == 'error' and existing_ids:
