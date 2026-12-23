@@ -312,6 +312,11 @@ migrations the database records but the code doesn't have: the database is newer
   language that breaks one either keeps reading the old shape (the fixtures stay), or gives `f=` a new version
   (`LINK_VERSION` in `frontend/lib/links.ts`) on purpose: it removes the old version's fixtures and says in the
   CHANGELOG's upgrade notes that links copied before the release no longer open.
+- The dataset page and a version's snapshot page keep each step's state in its browser history entry. Next.js
+  rewrites an entry in place with its own keys alone; `frontend/lib/history-keep.ts`, installed by
+  `frontend/instrumentation-client.ts` before React hydrates (its header says why there), carries the page's keys
+  into that write, and tells the dataset page when a navigation starts. `frontend/tests/history-keep.test.cjs` pins
+  the lines of Next.js's router these lean on: at a Next.js upgrade, a failure there names them and what to check.
 - Commit messages are one short sentence, optionally prefixed with the area (`Sidebar: ...`).
 
 ## Pull requests

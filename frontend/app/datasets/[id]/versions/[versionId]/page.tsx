@@ -12,6 +12,7 @@ import { SampleModal } from '@/components/sample-modal';
 import { DatasetJobs } from '@/components/dataset-jobs';
 import { versionMaker } from '@/lib/version-revert';
 import { useLiveAddress } from '@/lib/runtime-config';
+import { NAVIGATION_START, type NavigationStart } from '@/lib/history-keep';
 
 interface SnapshotInfo {
     id: number;
@@ -50,6 +51,8 @@ async function readSnapshot<ResponseType>(url: string): Promise<ResponseType> {
 // With the live address off (FRIDGE_LIVE_ADDRESS, `live` false below), each history entry holds them instead
 // (ENTRY_QUERY) and the address is the page's path alone: a link's move onto its entry as the page opens. Writing an
 // entry's then tells the page (ENTRY_WRITTEN), as the router does for the address.
+// An entry keeps these keys (and OPENED_SAMPLE below) when the router rewrites it in place with its own keys alone, as
+// after the first Back or Forward after a reload: lib/history-keep.ts carries them into that write.
 const ENTRY_QUERY = 'fridgeSnapshotQuery';
 const ENTRY_WRITTEN = 'fridge:snapshot-entry-written';
 
@@ -161,8 +164,26 @@ function SnapshotBrowser({ liveAddress }: { liveAddress: boolean }) {
             // An arrival since, rendered or not, was for another entry: the step is dropped, not written there.
             if (arrivals.current === step.arrival) writeAddress(liveAddress, { sample: String(step.id) }, 'replace', onOpenedSampleEntry());
         }, STEP_ADDRESS_DELAY_MS);
-        return () => clearTimeout(timer);
-    }, [step, arrival.count, liveAddress]);
+        // The page left by a Link or the router (lib/history-keep.ts NAVIGATION_START): the step is dropped too. Its write
+        // has an address, which the router would take as a navigation of its own and so undo the person's; Back to the
+        // entry then shows the sample before the step. (The view is a modal: the app's own redirect, as when a session
+        // ends, is the way out a step can be pending for.) Back or Forward is an arrival, which drops it already.
+        const started = (event: Event) => {
+            const { url, type } = (event as CustomEvent<NavigationStart>).detail;
+            let away = true;
+            try {
+                away = new URL(url, window.location.href).pathname !== path;
+            } catch {
+                // An address the browser can't read: the router leaves for it.
+            }
+            if (away && type !== 'traverse') clearTimeout(timer);
+        };
+        window.addEventListener(NAVIGATION_START, started);
+        return () => {
+            clearTimeout(timer);
+            window.removeEventListener(NAVIGATION_START, started);
+        };
+    }, [step, arrival.count, liveAddress, path]);
     // A close that goes back is under way until its popstate: a second Escape meanwhile would leave the page.
     const closing = useRef(false);
     useEffect(() => {

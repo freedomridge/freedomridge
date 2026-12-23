@@ -11,6 +11,7 @@ import {
 import { type ExpiredSelection, expiredSelection, filterHasInSelection, soleRule } from '@/lib/filter-query';
 import { lassoFilter } from '@/lib/stale-lasso';
 import { type SourceView, sourceOf } from '@/lib/source-view';
+import { NAVIGATION_START, type NavigationStart } from '@/lib/history-keep';
 
 // The map lasso selection — a GeoJSON polygon feature (or none).
 type MapPolygon = Feature<Polygon> | null;
@@ -138,6 +139,8 @@ function historyStateSig(s: {
 // (Next's history patch, which would copy the keys, is installed in a later effect), and every
 // push copied from that bare entry. So every Back was a full reload landing on the latest,
 // persisted filters.
+// The other way round, the router rewrites an entry in place with its own keys alone (the retry after the first Back or
+// Forward after a reload, a refresh): lib/history-keep.ts carries our keys into that write, so the entry keeps its step.
 const withRouterState = (snap: object) => ({ ...(window.history.state ?? {}), ...snap });
 
 // A default view is public (the server takes no other as one), which the dataset's answer doesn't say: applied as it
@@ -669,9 +672,18 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
     // filters' push takes its place instead, so Back from the search's results goes straight to the state before the
     // view, not to a copy of it. Any other entry write, or Back or Forward, ends it.
     const collapseNextPushRef = useRef(false);
+    // A navigation away from the page has started (a Link, the router's push or replace, Back or Forward to another
+    // page or dataset; below). The page then writes no address: one written before the router commits would be taken as
+    // a navigation of its own (Next's patch restores the address written) and undo the person's.
+    // A known limit: a navigation away that silently never happens (Stop pressed while the router's fallback document
+    // load waits, an answer without content) is one the page can't learn of. Until the next navigation starts, or Back
+    // or Forward, it then writes its entries as state without their addresses: each step keeps its state, only the
+    // address shown lags behind.
+    const leavingRef = useRef(false);
 
     // Writes `snap` as the current entry (replace) or a new one (push), with its id, the sample open, and the address it
-    // holds as written (a push holds the previous entry's until its own arrives), then asks for its own address.
+    // holds as written (a push holds the previous entry's until its own arrives), then asks for its own address (not
+    // while the page is being left: Back to the entry makes it then).
     // The tab keeps the entry written (removed while it records no address), after the history call: one the browser
     // refuses leaves the current entry kept.
     const writeEntry = useCallback((snap: object, push: boolean, state: AddressState, samplePushed = false) => {
@@ -681,7 +693,7 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
         if (push) window.history.pushState(withRouterState(entry), '');
         else window.history.replaceState(withRouterState(entry), '');
         keepEntry(tabStorage(), datasetId, entry, null, entryKey());
-        if (ownedRef.current) setAddressEntry({ id: entry.entryId, ...state, sample: sample?.id ?? null });
+        if (ownedRef.current && !leavingRef.current) setAddressEntry({ id: entry.entryId, ...state, sample: sample?.id ?? null });
     }, [datasetId]);
 
     // Puts `address` on the entry `id`, if it is still the current one. The state goes in without the router's own mark
@@ -689,9 +701,11 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
     // With the mark it would pass the call through unseen, keep the old address, and write that back at its next state
     // change. The entry records the address it then holds, as the browser shows it: a reload tells its own entry by it.
     // The tab's kept entry records it too, with the one before: a reload begun before this write reloads that one.
+    // Not once the page is being left: the path is still the dataset's until the router commits the navigation, which
+    // this write would undo.
     const writeAddress = useCallback((id: string, address: string) => {
         const state = window.history.state;
-        if (!state?._fridge || state.entryId !== id || window.location.pathname !== `/datasets/${datasetId}`) return;
+        if (leavingRef.current || !state?._fridge || state.entryId !== id || window.location.pathname !== `/datasets/${datasetId}`) return;
         const shown = shownAddress();
         // Off: the dataset's alone, whatever the entry holds, so a link's parameters go too.
         const url = new URL(liveAddress ? address : `/datasets/${datasetId}`, window.location.href);
@@ -781,6 +795,8 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
         const write = () => {
             if (armedAt !== replacesSetRef.current) return;  // armed before the opening's replace (replacesSetRef)
             writeHistoryNowRef.current = null;
+            // Left for another page (Back, a link) before this one unmounts: the entry shown is that page's.
+            if (window.location.pathname !== `/datasets/${datasetId}`) return;
             const snap = buildHistorySnapshot();
             const state = { stages: viewStages, expired: expiredSelections, source: sourceView };
             const cur = window.history.state;
@@ -819,7 +835,7 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
             if (historyTimerRef.current) clearTimeout(historyTimerRef.current);
             writeHistoryNowRef.current = null;
         };
-    }, [viewStages, expiredSelections, brushedIds, currentEmbeddingRegion, selectedIds, currentPolygon, selectionSource, sourceView, buildHistorySnapshot, writeEntry]);
+    }, [datasetId, viewStages, expiredSelections, brushedIds, currentEmbeddingRegion, selectedIds, currentPolygon, selectionSource, sourceView, buildHistorySnapshot, writeEntry]);
 
     // --- The sample whose view is open (issue #391) ---
     // A reload of an entry with a sample open reopens it.
@@ -911,12 +927,18 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
             const closing = closingRef.current;
             closingRef.current = false;
             const state = event.state;
-            // The tab keeps the entry arrived at, or none when it isn't the page's.
-            if (!state || !state._fridge) {  // Not our entry
+            // The tab keeps the entry arrived at, or none when it isn't the page's: one without the page's keys, or
+            // another page's or dataset's. This page is being left then (it unmounts once the router commits, which
+            // can wait on the server): it takes none of that entry's state as its own.
+            if (!state || !state._fridge || window.location.pathname !== `/datasets/${datasetId}`) {  // Not our entry
                 dropKeptEntry(tabStorage());
+                // Nor is the filters' write due ours here: it holds the entry left's state (a restore's arms one too).
+                if (historyTimerRef.current) clearTimeout(historyTimerRef.current);
+                writeHistoryNowRef.current = null;
                 return;
             }
             keepEntry(tabStorage(), datasetId, state, null, entryKey());
+            leavingRef.current = false;  // on one of its own entries: the page isn't being left (its address is made below)
             const sample = sampleOf(state);
             const opened = sampleRef.current;
             sampleRef.current = sample;
@@ -954,6 +976,61 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
         };
         window.addEventListener('popstate', handler);
         return () => window.removeEventListener('popstate', handler);
+    }, [writeSample, datasetId]);
+
+    // Each of the router's navigations, as it starts (lib/history-keep.ts NAVIGATION_START): one to another page or
+    // dataset leaves the page (leavingRef); one to this dataset's path, or Back or Forward to one of its entries,
+    // doesn't, and drops nothing.
+    // Left by a Link or the router's push, the step's write due goes onto its entry at once, as state only: no address,
+    // nothing the router is told of, so it can't undo the navigation, and Back to the step shows the change made just
+    // before leaving (its address is made then). Left by the router's replace, which takes this entry over, the write
+    // due is dropped and nothing is written: a push of it would put an entry before the one replaced, and the step
+    // before would survive the replace. Left by Back or Forward, it is dropped too (the popstate drops it as well).
+    // A navigation away that then doesn't happen leaves the page where it was, its state on its entry: the address
+    // dropped meanwhile is made again as soon as the page learns it stays (a navigation to it supersedes the one away,
+    // Back or Forward to one of its entries, or the browser showing the page again from its cache).
+    useEffect(() => {
+        if (typeof window === 'undefined') return;
+        const stays = () => {
+            if (!leavingRef.current) return;
+            leavingRef.current = false;
+            // Not inside the router's transition (Next calls the hook in one), which may wait on the server: now.
+            queueMicrotask(() => {
+                const state = window.history.state;
+                if (!leavingRef.current && ownedRef.current && state?._fridge && state.entryId) setAddressEntry(addressEntryOf(state));
+            });
+        };
+        const started = (event: Event) => {
+            const { url, type } = (event as CustomEvent<NavigationStart>).detail;
+            let away = true;
+            try {
+                away = new URL(url, window.location.href).pathname !== `/datasets/${datasetId}`;
+            } catch {
+                // An address the browser can't read: the router leaves for it.
+            }
+            if (!away) {
+                stays();
+                return;
+            }
+            leavingRef.current = true;
+            if (type === 'push') {
+                if (sampleStepRef.current) writeSample(sampleRef.current, false);
+                else writeHistoryNowRef.current?.();
+                return;
+            }
+            // Until the router commits, the path is still the dataset's: an armed timer would still write here.
+            if (sampleStepRef.current) clearTimeout(sampleStepRef.current);
+            sampleStepRef.current = null;
+            if (historyTimerRef.current) clearTimeout(historyTimerRef.current);
+            writeHistoryNowRef.current = null;
+        };
+        const shown = (event: PageTransitionEvent) => { if (event.persisted) stays(); };
+        window.addEventListener(NAVIGATION_START, started);
+        window.addEventListener('pageshow', shown);
+        return () => {
+            window.removeEventListener(NAVIGATION_START, started);
+            window.removeEventListener('pageshow', shown);
+        };
     }, [writeSample, datasetId]);
 
     // Keep track of the last meaningful source to handle race conditions where

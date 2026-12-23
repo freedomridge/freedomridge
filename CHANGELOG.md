@@ -27,6 +27,25 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ### Fixed
 
+- **Back and Forward after a reload show each step as it was.** After a reload, or Back into the app from another
+  site, the first Back or Forward to an earlier step could show the step before it: on a dataset's page its filters,
+  ticked samples, lasso or polygon, and on a version's snapshot page an empty search, the first page and no Compare
+  filter. Next.js rewrites the history entry of the step it moves to, and that rewrite dropped what the page keeps in
+  it; the page's state now goes into the same write. With the live address on, the dataset page could also write the
+  step before's filters, and their address, onto that step, leaving two copies of one step in the history: it no
+  longer writes on an entry that isn't one of its own. And Escape on a sample that Forward opened again goes Back, as
+  it does before a reload.
+- **Leaving a dataset's page just after a change goes where you meant, and keeps the change.** The page writes a
+  step's address a moment after the step, asking the server for its query text. A link to another page clicked in that
+  moment (or Users or Access tokens in the user menu) could be undone by that late write, leaving you on the dataset,
+  and the change could be lost from its step. Back to another page could put the dataset's state on that page's entry
+  and drop the pages Forward would have gone to; Back or Forward to another dataset, while it was still loading, could
+  save that dataset's filters as this one's. Now the move completes, the step keeps the change (Back to it shows it,
+  and its address is written then), and nothing is written onto another page's entry or kept as another dataset's
+  filters. One exception: on a version's snapshot page, a sample that Previous or Next moved to just before the app
+  itself left the page (when a session ends, say) may be missing when you come back; the sample before it shows. After
+  a move away that never finishes (for instance Stop pressed during it), the address bar may lag the filters until the
+  next move or a reload, so don't share a link from it then; every step still keeps what it shows.
 - **An open dataset page follows a field's kind without a reload**
   ([JOBS.md](docs/architecture/JOBS.md#dataset-indicator)). A field written from elsewhere (the SDK, another tab) while
   the page was open never showed in its sidebar; class probabilities, boxes or masks written just as a statistics run
