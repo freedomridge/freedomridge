@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { PRODUCTION_BUILD, traverse } from './history-helpers';
 
 const savedSample = {
     id: 7,
@@ -256,22 +257,20 @@ test('a sample that is not on its page says so', async ({ page }) => {
     await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
-/** Whether the app is served by its production build (`next start`), as the local CI's browser job serves it. */
-const PRODUCTION_BUILD = process.env.FRIDGE_E2E_PRODUCTION_BUILD === '1';
-
+/** The keys of the tab's history entries (the Navigation API's), from the one shown back to the first. */
+const keysBack = (page: Page) => page.evaluate(() => {
+    const { navigation } = window as unknown as { navigation: { entries: () => { key: string }[]; currentEntry: { index: number } } };
+    return navigation.entries().slice(0, navigation.currentEntry.index + 1).map(entry => entry.key).reverse();
+});
 /**
- * A Back or Forward. Under the development server the app router may start, and at once cancel, a navigation of its
- * own right after a traversal with the live address off; the traversal still completes, but Playwright reports the step
- * as net::ERR_ABORTED. There that abort is accepted, and the checks after the step decide whether the traversal
- * happened. Under the production build an abort fails the test, as does any other error anywhere.
+ * The key of the history entry shown, for a poll. Under the development server its router may load the page anew after
+ * a traversal (history-helpers.ts); a read that the new document cuts off gives null, and the poll reads again.
  */
-async function traverse(step: Promise<unknown>) {
-    try {
-        await step;
-    } catch (error) {
-        if (PRODUCTION_BUILD || !(error instanceof Error) || !error.message.includes('net::ERR_ABORTED')) throw error;
-    }
-}
+const entryKey = (page: Page) => page.evaluate(() => (window as unknown as { navigation: { currentEntry: { key: string } } }).navigation.currentEntry.key)
+    .catch((error: unknown) => {
+        if (PRODUCTION_BUILD || !(error instanceof Error) || !error.message.includes('Execution context was destroyed')) throw error;
+        return null;
+    });
 
 test('with the live address off, the address stays the page\'s path; Back, Forward and a reload still restore each entry', async ({ page }) => {
     // FRIDGE_LIVE_ADDRESS=off: the frontend server's real answer, with liveAddress false.
@@ -302,18 +301,25 @@ test('with the live address off, the address stays the page\'s path; Back, Forwa
     await expect(dialog.getByText('Sample 62', { exact: true })).toBeVisible();
     const last = new URLSearchParams(requests[requests.length - 1]);
     expect([last.get('change_type'), last.get('q'), last.get('offset')]).toEqual(['removed', 'train', '60']);
+    // The entries behind the sample's: each Back or Forward below arrives at its own one, never one further on.
+    const [, secondPage, searched, compared] = await keysBack(page);
 
     // Back closes the sample, then steps through the page and the search; Forward returns.
-    await traverse(page.goBack());
+    await traverse(page, 'back');
     await expect(dialog).toHaveCount(0);
     await expect(page.getByText('Page 2')).toBeVisible();
-    await traverse(page.goBack());
+    await expect.poll(() => entryKey(page)).toBe(secondPage);
+    await traverse(page, 'back');
     await expect(page.getByText('Page 1')).toBeVisible();
     await expect(search).toHaveValue('train');
-    await traverse(page.goBack());
+    await expect.poll(() => entryKey(page)).toBe(searched);
+    await traverse(page, 'back');
     await expect(search).toHaveValue('');
     await expect(page.getByText('Showing removed samples as they were in this saved version.')).toBeVisible();
-    await traverse(page.goForward());
+    await expect.poll(() => entryKey(page)).toBe(compared);
+    await traverse(page, 'forward');
     await expect(search).toHaveValue('train');
+    await expect(page.getByText('Page 1')).toBeVisible();
+    await expect.poll(() => entryKey(page)).toBe(searched);
     expect(new URL(page.url()).search).toBe('');
 });
