@@ -180,8 +180,9 @@ def test_t14_the_result_counts_every_refused_answer_and_names_the_last_reason(re
         refused_detail(await worker.answer(job, raw=wrong_answer('a_ninth_key', ids, right, f.ids['held.png'])))
         async with spec.upkeep(r):
             assert await step(slot)
-            await pause_passes(r, job_id)
-            second = await offer_made(r, slot, job_id, unit=2)
+            # The pause shortened for the second offer only: after the second refusal the server ends the run alone.
+            async with pause_passes(r, job_id):
+                second = await offer_made(r, slot, job_id, unit=2)
             job = await worker.claimed(job_id)
             right = await worker.right(job, second['ids'])
             raw = wrong_answer('a_missing_key', second['ids'], right, f.ids['held.png'])

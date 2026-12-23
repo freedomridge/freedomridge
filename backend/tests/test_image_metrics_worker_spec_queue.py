@@ -393,8 +393,8 @@ def test_t35_an_answered_unit_whose_files_are_gone_is_computed_by_the_server(reg
             assert stored != dict.fromkeys(METRICS, 1.25), stored
             await server_unit(r, slot, job_id)
             assert await worker.claim() is None
-            await pause_passes(r, job_id)
-            await offer_made(r, slot, job_id, unit=2)
+            async with pause_passes(r, job_id):
+                await offer_made(r, slot, job_id, unit=2)
 
     regions_world(scenario)
 

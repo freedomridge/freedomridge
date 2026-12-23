@@ -21,8 +21,8 @@ in the test's process, users signed in with API tokens, files under a data root 
   after one step, so each `run_once` is one step of the run.
 - Time: the 60 seconds of an offer pass by moving the job's `updated_at` and `available_at` back (`hold_passes`, rule
   16.7); the 10 minutes after an offer that ended without an accepted answer pass by setting
-  `image_metrics.OFFER_PAUSE_SECONDS` and waiting on the database's clock (`pause_passes`). No test sleeps through
-  either.
+  `image_metrics.OFFER_PAUSE_SECONDS` and waiting on the database's clock (`pause_passes`), for the wait of the one
+  offer that needs them passed and no longer. No test sleeps through either.
 - Storage that signs (`signing_store`): a storage configuration of the database (`s3`, `minio`, `gcs`, or a public
   bucket) with made-up keys, whose server-side S3 client is the real boto3 client with `get_object` answered by a
   stand-in (so the server's own reads, and its reads for a worker, read the test's bytes and nothing leaves the
@@ -64,6 +64,7 @@ from uuid import UUID
 
 import fridge
 import httpx
+import pytest
 import requests
 from botocore.exceptions import ClientError
 from PIL import Image, UnidentifiedImageError
@@ -257,21 +258,26 @@ async def ready_now(r: Regions, job_id: str) -> None:
     )
 
 
-async def pause_passes(r: Regions, job_id: str, seconds: float = 0.3) -> None:
-    """The pause after an offer that ended without an accepted answer (rule 4.9) set to `seconds` (16.7:
-    image_metrics.OFFER_PAUSE_SECONDS), then waited out on the database's clock, counted from the job's last
-    publication (which is after the server's unit that started the pause)."""
-    r.monkeypatch.setattr(image_metrics, 'OFFER_PAUSE_SECONDS', seconds)
-    since = (await job_row(r, job_id))['updated_at']
-    await until(
-        lambda: r.database.fetchval(
-            "SELECT clock_timestamp() > $1::timestamptz + $2::float8 * interval '1 second'",
-            since,
-            seconds + 0.05,
-        ),
-        'the pause after an offer to pass on the database clock',
-        seconds=seconds + 30,
-    )
+@asynccontextmanager
+async def pause_passes(r: Regions, job_id: str, seconds: float = 0.3) -> AsyncIterator[None]:
+    """For the block only, the pause after an offer that ended without an accepted answer (rule 4.9) is `seconds`
+    (16.7: image_metrics.OFFER_PAUSE_SECONDS), waited out first on the database's clock, counted from the job's last
+    publication (which is after the server's unit that started the pause). The block is the wait for the one offer
+    the pause was shortened for; when it ends, the real pause is back, so an offer that ends later without an accepted
+    answer forbids the next one for the whole of the test, however long the server's steps take."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(image_metrics, 'OFFER_PAUSE_SECONDS', seconds)
+        since = (await job_row(r, job_id))['updated_at']
+        await until(
+            lambda: r.database.fetchval(
+                "SELECT clock_timestamp() > $1::timestamptz + $2::float8 * interval '1 second'",
+                since,
+                seconds + 0.05,
+            ),
+            'the pause after an offer to pass on the database clock',
+            seconds=seconds + 30,
+        )
+        yield
 
 
 # --- The result ---
