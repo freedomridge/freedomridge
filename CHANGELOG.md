@@ -43,6 +43,16 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   filters, could now and then add a second step to the browser's history, at a slow or busy moment: the page looked
   right, but Back stayed on the dataset, showing every sample or the filters the link had replaced, and only a second
   Back left.
+- **Next.js 16.5.3**, for the eight advisories Next.js published on 2026-12-15: GHSA-4f2j-f7g9-g3gf,
+  GHSA-rq6j-fh97-5944, GHSA-88fg-wmqf-r2vf, GHSA-8887-pcm3-cj28 and GHSA-7v27-pfr2-q832 (high),
+  GHSA-v7pf-f7p7-pj9g, GHSA-v3w4-h9c5-whmh and GHSA-ccxq-p9j9-rxm5 (medium). Five need something Freedom Ridge
+  doesn't use: Server Actions, middleware, a streaming route handler, a build folder inside `public/`, or a link
+  whose target outside input can change. One is in fetching Google Fonts while the frontend is built. The two in the
+  image resizer (`/_next/image`, which the app uses only for the logo) need crafted image bytes from a source it
+  accepts: 16.5.3 returns TIFF images unchanged instead of resizing them, and a PNG unchanged when a side is over
+  65,535 pixels. `sharp`, which does the resizing, moves to 0.35.6 with it. Next.js also installs its new
+  `@next/safe-image-optimization`, which stays off unless `experimental.imgOptSafeMode` is set; Freedom Ridge doesn't
+  set it.
 
 ## 3.2.0 (2026-12-16)
 
