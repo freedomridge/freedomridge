@@ -4,6 +4,16 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## Unreleased
+
+### Fixed
+
+- **A dataset's Job history and the Background jobs on System status no longer count a job's steps as attempts.** A
+  job that runs in steps, such as image metrics or updating statistics, is picked up once a step, so a healthy run
+  read "19 attempts", which looked like trouble. That count is no longer shown. A job that is trying again after a
+  step failed says so instead, for example "2 failed tries, trying again (gives up after 6 in a row)", until the job
+  gets further or ends.
+
 ## 3.2.0 (2026-12-16)
 
 A compute worker can compute image metrics, so a long run's computing moves off a small server. Creating a dataset

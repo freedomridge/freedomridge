@@ -119,6 +119,8 @@ export interface JobRecord {
     started_at: string | null;
     finished_at: string | null;
     attempt: number;
+    failures: number; // failed tries in a row: only a step that publishes a new checkpoint sets it back to 0
+    max_failures: number; // the failures in a row after which the job fails, by kind
     field?: string | null; // an index build's field
     cancel_requested: boolean;
     waiting_for?: string | null; // a queued job not started yet: what it waits for

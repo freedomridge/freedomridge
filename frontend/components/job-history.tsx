@@ -36,6 +36,19 @@ function errorText(error: unknown) {
     return typeof error === 'string' ? error : JSON.stringify(error);
 }
 
+// What the row says of a job that is trying again. Not from attempt: every claim adds 1 to it, and a job of resumable
+// steps is claimed once a step. A step that fails queues the job again and adds 1 to failures; only a step that
+// publishes a new checkpoint sets it back to 0, so a job can end with failures above 0, and the state is checked.
+// While the row shows a waiting note, that note is what is true of the job; once its cancellation is asked for (in
+// any state), it will not try again.
+function retryingText(job: JobRecord, waiting: string | null): string | null {
+    const failures = job.failures ?? 0;
+    if (waiting || job.cancel_requested || failures < 1) return null;
+    if (job.state !== 'queued' && job.state !== 'running') return null;
+    const failed = failures === 1 ? '1 failed try' : `${failures} failed tries`;
+    return `${failed}, trying again (gives up after ${job.max_failures} in a row)`;
+}
+
 export function BulkJobOutcome({ job, canResume, resume, discard, pending }: {
     job: JobRecord; canResume: boolean; resume: () => void; discard: () => void; pending: boolean;
 }) {
@@ -92,6 +105,7 @@ function JobHistoryItem({ job, listed, level }: { job: JobRecord; listed: JobRec
         : unbuilt ? { label: 'Not rebuilt yet', tone: STATE.queued.tone } : STATE[job.state];
     const waiting = waitingNote(job);
     const error = waiting ? null : errorText(job.error);
+    const retrying = retryingText(job, waiting);
     return (
         <li data-testid="job-history-item" data-job-id={job.id} className="py-2 border-b border-zinc-800 last:border-0">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
@@ -104,7 +118,7 @@ function JobHistoryItem({ job, listed, level }: { job: JobRecord; listed: JobRec
                 {job.state === 'running' && job.progress.total != null && (
                     <span>{job.progress.done.toLocaleString()} / {job.progress.total.toLocaleString()}</span>
                 )}
-                {job.attempt > 1 && !waiting && <span>{job.attempt} attempts</span>}
+                {retrying && <span data-testid="job-retrying">{retrying}</span>}
             </div>
             <BulkJobOutcome
                 job={job}

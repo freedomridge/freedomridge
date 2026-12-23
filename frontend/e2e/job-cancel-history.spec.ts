@@ -131,7 +131,7 @@ test.describe('job cancel and history', () => {
         await expect(items.nth(0)).toContainText('by Alex');
         await expect(items.nth(0)).toContainText('took 2 min 5 s');
         await expect(items.nth(1)).toContainText('Failed');
-        await expect(items.nth(1)).toContainText('3 attempts');
+        await expect(items.nth(1)).not.toContainText(/attempt/i);
         await expect(items.nth(1)).toContainText('LockNotAvailableError: could not obtain lock');
         await dialog.getByRole('button', { name: 'Older jobs' }).click();
         await expect(items).toHaveCount(1);
