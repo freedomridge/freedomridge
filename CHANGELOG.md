@@ -53,6 +53,14 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   65,535 pixels. `sharp`, which does the resizing, moves to 0.35.6 with it. Next.js also installs its new
   `@next/safe-image-optimization`, which stays off unless `experimental.imgOptSafeMode` is set; Freedom Ridge doesn't
   set it.
+- **An index review no longer fails when a table or an index is dropped while it runs**
+  ([JOBS.md](docs/architecture/JOBS.md#index-advisor-the-review)). Deleting a dataset leaves a table behind that the
+  server drops within a minute. A review that ran just then, or just as an index was removed, could fail with "could
+  not open relation with OID …" or a message such as "sequence item 0: expected str instance, NoneType found", and a
+  weekly review that failed this way was not tried again until the next week. A review could also succeed and list an
+  index that was already gone, or say an index was needed for a foreign key of a table that was gone. Now the review
+  finishes, and leaves out whatever it finds already dropped when it reads it. Removing an index in the Indexes panel
+  just as its table is dropped answers that there is no such index, not with an internal error.
 
 ## 3.2.0 (2026-12-16)
 

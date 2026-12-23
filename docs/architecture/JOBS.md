@@ -1374,6 +1374,23 @@ hand-made ones). Both are administrator-only (`/api/datasets/{id}/index-advisor`
   snapshot (catalogs, `pg_stat_*`, `pg_relation_size`; no table scan; 5 s lock timeout); its fenced
   publication only records `index_observations`. The result is the job's `result`; the views read the
   newest one per scope.
+- **A drop while the review reads.** The snapshot holds the catalog's rows, but an index's definition, column
+  texts, predicate and size are read as the catalog is now, so a table or index dropped meanwhile (a deleted
+  dataset's embeddings partition, which the partition sweep drops within a minute; a removal) would come back
+  empty or fail the read. The listing (`_index_query`) deparses an index only once `pg_relation_size` has taken
+  its table's lock (the lock the deparse takes, released at once) and found the table still there, and leaves out
+  every index that did not read whole: it was dropped while read. Nothing is computed from it, it gets no
+  observation, and it closes no removal record. A foreign key whose table or referenced table is already gone when
+  the review reads its foreign keys is not used either (a swept partition keeps its own copy of each foreign key
+  into `embeddings`): it makes no index "needed".
+  That is asked by OID with `pg_table_is_visible` (NULL for a table that is gone; no lock, and no name lookup, so no
+  schema permission check: a role without rights on other schemas reads the same keys), after the listing, whose
+  locks have already shown the session every drop it waited out. The keys are read in `pg_constraint.oid` order, so
+  two reviews of one catalog give an index's reasons in one order. For the instant between the listing's check and
+  its deparse, a read that
+  fails with a database error the queue would not retry is read again in a new transaction, three reads at most
+  (the third error is the review's); a lock timeout goes to the queue's retries as before. Remove and Restore read
+  an index the same way: one whose table is dropped as they read it does not exist.
 - **Telemetry** (`backend/field_usage.py`, `field_usage_daily`). The grid (filter fields compared with
   `=`, `in`, `<`, `<=`, `>`, `>=`, and the sort field; `''` when none, the dataset's baseline), each
   field's filtered sidebar facet and autocomplete, and histograms record (dataset, usage, field, UTC day):

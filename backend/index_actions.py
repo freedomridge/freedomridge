@@ -67,10 +67,16 @@ _METHOD = re.compile(r' USING (\w+) ')
 SESSION_SECONDS = 12 * 3600
 POLICY = JobPolicy(max_unit_seconds=SESSION_SECONDS + 600, max_failures=3, retry_seconds=5, max_retry_seconds=300)
 _DEFINITION = re.compile(r'^CREATE (UNIQUE )?INDEX (\S+) ON ')
-_LOOKUP = """
-    SELECT pg_get_indexdef(c.oid) AS definition, i.indisvalid AS valid, pg_relation_size(c.oid) AS size_bytes
+# As index_advisor._index_query reads them: an index dropped, or whose table is dropped, while it is read is no row.
+_LOOKUP = f"""
+    SELECT live.definition, i.indisvalid AS valid, live.size_bytes
     FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
-    WHERE c.relname = $1 AND c.relnamespace = current_schema()::regnamespace"""
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN {index_advisor._TABLE_PRESENT} THEN pg_get_indexdef(c.oid) END AS definition,
+               pg_relation_size(c.oid) AS size_bytes
+        OFFSET 0) live
+    WHERE c.relname = $1 AND c.relnamespace = current_schema()::regnamespace
+      AND live.definition IS NOT NULL AND live.size_bytes IS NOT NULL"""
 
 
 class IndexRefused(HTTPException):
