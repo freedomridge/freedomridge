@@ -10,6 +10,7 @@ import {
 } from '@/lib/links';
 import { type ExpiredSelection, expiredSelection, filterHasInSelection, soleRule } from '@/lib/filter-query';
 import { lassoFilter } from '@/lib/stale-lasso';
+import type { RegionCut } from '@/lib/scatter-camera';
 import { type SourceView, sourceOf } from '@/lib/source-view';
 import { NAVIGATION_START, type NavigationStart } from '@/lib/history-keep';
 
@@ -28,7 +29,12 @@ const STORAGE_PREFIX = 'fridge-filters-';
 // A lasso on a sampled scatter: the polygon is the selection, and brushedIds holds only its visible points.
 // layoutId: the layout of the map the lasso was drawn on (the scatter's layout_id), recorded on the filter it makes, with
 // modelId until 2.12 (lib/stale-lasso.ts lassoFilter).
-type EmbeddingRegion = { field: string; polygon: number[][]; token: string; total: number; layoutId?: string | null; modelId?: string | null };
+// cuts, layout3Id: lassos drawn on the map's 3D view, each with its view, and the 3D layout they were drawn on. With
+// them the region is one of the 3D layout (`embedding_region_3d`), and `polygon` is unused.
+type EmbeddingRegion = {
+    field: string; polygon: number[][]; token: string; total: number; layoutId?: string | null; modelId?: string | null;
+    cuts?: RegionCut[]; layout3Id?: string | null;
+};
 
 // The spelling of simpleFilters' keys a saved state uses: 2 marks exclusions and bounds with ':' (filter-utils); a
 // state saved without it used `exclude_` and `_min` / `_max`, and is read through upgradeDraftKeys.
@@ -398,8 +404,9 @@ export function withGrain(
     // it returns empty. Pull each off-grain region out and couple it on its own; the remaining
     // same-grain / ambiguous leaves flow through the OR.
     const fieldGrain = (f: string | undefined): Grain => (f === 'clip_obj' ? 'object' : 'image');
+    // A lasso, or a region of the 3D layout (lassos drawn on the 3D view), on the other kind's map.
     const isOffGrainEmb = (f: ComplexFilter): boolean =>
-        f.operator === 'embedding_polygon' && fieldGrain(f.field) !== grain;
+        (f.operator === 'embedding_polygon' || f.operator === 'embedding_region_3d') && fieldGrain(f.field) !== grain;
     // An excluded region (a map region, a named region or a lasso, excluded) is coupled as NOT (the row or its partner
     // is inside the region), which the server reads for the row as a whole: it or its partner has a location (or a
     // point on the region's map) and neither is inside (backend/grain_reading.py).
@@ -1179,7 +1186,7 @@ export function FilterProvider({ children, datasetId, search, liveAddress }: { c
         if (currentEmbeddingRegion) {
             addStage({
                 type: 'filter',
-                description: 'Embeddings Region',
+                description: currentEmbeddingRegion.cuts?.length ? 'Embeddings 3D Region' : 'Embeddings Region',
                 filter: lassoFilter(currentEmbeddingRegion),
             });
         }

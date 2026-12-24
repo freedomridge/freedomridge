@@ -9,11 +9,20 @@ export type ScatterValue =
     | { key: string; numbers: Float64Array }
     | { key: string; codes: Uint32Array; values: unknown[] };
 
+/** The points' places in the map's 3D layout: NaN in all three where a point has none. */
+export interface ScatterPlaces3 {
+    xs: Float32Array;
+    ys: Float32Array;
+    zs: Float32Array;
+}
+
 export interface ScatterPoints {
     count: number;
     ids: Int32Array;
     xs: Float32Array;
     ys: Float32Array;
+    /** Present when the points were asked with their 3D places (the panel's 3D view). */
+    places3?: ScatterPlaces3;
     /** Patch maps only: the tile each point is (`clip_patch_4x4_r0c1`), else absent. */
     fieldNames?: string[];
     /** The values of the field the points were asked with (the colour-by), and under which key the server gave them:
@@ -26,6 +35,10 @@ export interface ScatterRow {
     sample_id: number;
     x: number;
     y: number;
+    /** Asked with 3D places: the point's, or null where it has none. */
+    x3?: number | null;
+    y3?: number | null;
+    z3?: number | null;
     field_name?: string;
     [key: string]: unknown;
 }
@@ -58,6 +71,10 @@ export function pointsFromRows(rows: readonly ScatterRow[], valueKeys?: readonly
     const ids = new Int32Array(count), xs = new Float32Array(count), ys = new Float32Array(count);
     const patch = count > 0 && typeof rows[0].field_name === 'string';
     const fieldNames = patch ? new Array<string>(count) : undefined;
+    // Rows asked with 3D places all name x3, a number or null.
+    const places3 = count > 0 && 'x3' in rows[0]
+        ? { xs: new Float32Array(count), ys: new Float32Array(count), zs: new Float32Array(count) }
+        : undefined;
     const codes = valueKeys ? new Uint32Array(count) : undefined;
     const values: unknown[] = [];
     const seen = new Map<string, number>();
@@ -67,6 +84,11 @@ export function pointsFromRows(rows: readonly ScatterRow[], valueKeys?: readonly
         xs[i] = row.x;
         ys[i] = row.y;
         if (fieldNames) fieldNames[i] = row.field_name ?? '';
+        if (places3) {
+            places3.xs[i] = row.x3 ?? NaN;
+            places3.ys[i] = row.y3 ?? NaN;
+            places3.zs[i] = row.z3 ?? NaN;
+        }
         if (codes && valueKeys) {
             const value = rowValue(row, valueKeys);
             const key = mark(value);
@@ -79,7 +101,12 @@ export function pointsFromRows(rows: readonly ScatterRow[], valueKeys?: readonly
             codes[i] = code;
         }
     }
-    return { count, ids, xs, ys, ...(fieldNames ? { fieldNames } : {}), ...(codes && valueKeys ? { value: { key: valueKeys[0], codes, values } } : {}) };
+    return {
+        count, ids, xs, ys,
+        ...(places3 ? { places3 } : {}),
+        ...(fieldNames ? { fieldNames } : {}),
+        ...(codes && valueKeys ? { value: { key: valueKeys[0], codes, values } } : {}),
+    };
 }
 
 /** `points` if their values are those of the field now coloured by (`keys`: its name and alias), else the same points
@@ -110,6 +137,16 @@ export function appendPoints(base: ScatterPoints, extra: ScatterPoints): Scatter
     xs.set(base.xs); xs.set(extra.xs, base.count);
     ys.set(base.ys); ys.set(extra.ys, base.count);
     const merged: ScatterPoints = { count, ids, xs, ys };
+    if (base.places3 || extra.places3) {
+        // A side that came without 3D places has none for its points.
+        const column = (pick: (places: ScatterPlaces3) => Float32Array) => {
+            const values = new Float32Array(count).fill(NaN);
+            if (base.places3) values.set(pick(base.places3));
+            if (extra.places3) values.set(pick(extra.places3), base.count);
+            return values;
+        };
+        merged.places3 = { xs: column(p => p.xs), ys: column(p => p.ys), zs: column(p => p.zs) };
+    }
     if (base.fieldNames || extra.fieldNames) {
         merged.fieldNames = [...(base.fieldNames ?? new Array<string>(base.count).fill('')), ...(extra.fieldNames ?? new Array<string>(extra.count).fill(''))];
     }
@@ -161,6 +198,52 @@ export function appendPoints(base: ScatterPoints, extra: ScatterPoints): Scatter
         merged.value = { key, codes, values };
     }
     return merged;
+}
+
+/** The points' 3D places set into one frame for drawing: each axis about the middle of its extent, all three to the
+ * scale that makes the longest one run from -0.5 to 0.5 (a 3D layout keeps its proportions; the 2D drawing stretches
+ * each axis to the panel). The extent is that of `base`, the loaded points, so points looked up later do not move the
+ * others; NaN stays where a point has no place, and `missing` counts those. `reach` is how far the farthest loaded
+ * point is from the frame's middle, for a first look that fits the layout. `middle` and `scale` are the frame itself:
+ * framed = (stored - middle) * scale, for what must go from a stored place to the drawing (a lasso's cut for the
+ * server, lib/scatter-camera.ts regionCut). Null when the points came without. */
+export function framedPlaces3(
+    points: ScatterPoints, base: ScatterPoints,
+): (ScatterPlaces3 & { missing: number; reach: number; middle: [number, number, number]; scale: number }) | null {
+    const places = points.places3;
+    if (!places) return null;
+    const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+    const from = base.places3 ? [base.places3.xs, base.places3.ys, base.places3.zs] : [];
+    for (let axis = 0; axis < from.length; axis++) {
+        const column = from[axis];
+        for (let i = 0; i < column.length; i++) {
+            const value = column[i];
+            if (value < low[axis]) low[axis] = value;  // NaN is neither less nor more
+            if (value > high[axis]) high[axis] = value;
+        }
+    }
+    const longest = Math.max(high[0] - low[0], high[1] - low[1], high[2] - low[2]);
+    const scale = longest > 0 ? 1 / longest : 0;  // no place at all, or one place for all: every point in the middle
+    const middle = [0, 1, 2].map(axis => (low[axis] <= high[axis] ? (low[axis] + high[axis]) / 2 : 0));
+    const framed = (column: Float32Array, axis: number) => {
+        const out = new Float32Array(column.length);
+        for (let i = 0; i < column.length; i++) out[i] = (column[i] - middle[axis]) * scale;
+        return out;
+    };
+    let missing = 0;
+    for (let i = 0; i < places.xs.length; i++) if (Number.isNaN(places.xs[i])) missing++;
+    let farthest = 0;
+    if (from.length === 3) {
+        for (let i = 0; i < from[0].length; i++) {
+            const dx = from[0][i] - middle[0], dy = from[1][i] - middle[1], dz = from[2][i] - middle[2];
+            const squared = dx * dx + dy * dy + dz * dz;
+            if (squared > farthest) farthest = squared;  // NaN is not more
+        }
+    }
+    return {
+        xs: framed(places.xs, 0), ys: framed(places.ys, 1), zs: framed(places.zs, 2), missing, reach: Math.sqrt(farthest) * scale,
+        middle: [middle[0], middle[1], middle[2]], scale,
+    };
 }
 
 export interface ColourStats {

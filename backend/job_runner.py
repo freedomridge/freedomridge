@@ -48,6 +48,9 @@ class StepResult:
     # back to the queue for one that does; one that does carries on, but for a step placed for compute of a kind
     # that offers it (JobPolicy.compute_offer_seconds), which it gives back too.
     placement: Optional[str] = None
+    # Asked when this unit's publication ran out of time and that failure ends the job: the message to record, or None
+    # for the queue's own. It answers from memory. The error's type, the counting and the retries stay as they are.
+    out_of_time: Optional[Callable[[], Optional[str]]] = None
 
 
 class UnitCancelled(Exception):
@@ -198,10 +201,12 @@ class ServerWorker:
             self.heartbeat_seconds,
         )
         started = time.monotonic()
+        outcome: Optional[StepResult] = None
         lease = current_lease.set(monitor)  # the unit task inherits it: handler fences pause renewals too
         try:
             await monitor.start()
             while True:
+                outcome = None  # a failed measurement has no unit to ask (out_of_time)
                 outcome = await self._measure(job, monitor)
                 if outcome.committed:
                     return
@@ -258,6 +263,14 @@ class ServerWorker:
                 detail = {**getattr(error, 'job_error', {}), 'type': type(error).__name__, 'message': str(error)}
                 if job_queue.is_transient(error):
                     count_failure = not isinstance(error, job_queue.QueueContended)
+                    if (
+                        count_failure
+                        and isinstance(error, job_queue.QueueBusy)
+                        and job['failures'] + 1 >= job['max_failures']
+                        and outcome is not None
+                        and outcome.out_of_time is not None
+                    ):
+                        detail['message'] = outcome.out_of_time() or detail['message']
                     await self._record_end(
                         monitor,
                         lambda: job_queue.defer_job(

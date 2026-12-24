@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from backend.routers import embeddings, sampling
 from backend.tests import test_field_registry_postgres
+from backend.tests.map_answers import json_answer
 
 registry_database = test_field_registry_postgres.registry_database
 
@@ -130,13 +131,15 @@ def test_unranked_patch_filtered_scatter_and_sampling(registry_database, monkeyp
         await upload(range(1, 9), field='clip_patch_2x2_r0c0')
         # Unranked fields use the coordinate-based fallback.
         for field in ['clip', 'clip_patch_2x2']:
-            result = await embeddings.get_embeddings_post(
-                1,
-                embeddings.EmbeddingsRequest(
-                    field=field,
-                    sample_pct=100,
-                    filters={'field': 'id', 'operator': '>', 'value': 4},
-                    include_fields=['filepath'],
+            result = json_answer(
+                await embeddings.get_embeddings_post(
+                    1,
+                    embeddings.EmbeddingsRequest(
+                        field=field,
+                        sample_pct=100,
+                        filters={'field': 'id', 'operator': '>', 'value': 4},
+                        include_fields=['filepath'],
+                    ),
                 ),
             )
             assert {p['sample_id'] for p in result['points']} == {5, 6, 7, 8}
@@ -194,7 +197,7 @@ def test_binary_scatter_carries_one_colour_field(registry_database, monkeypatch)
                 ('detections.label', 'detections_label'),
             ]:
                 request = embeddings.EmbeddingsRequest(sample_pct=100, include_fields=[field])
-                told = await embeddings.get_embeddings_post(1, request)
+                told = json_answer(await embeddings.get_embeddings_post(1, request))
                 packed = await embeddings.get_embeddings_post(1, request, format='bin')
                 assert not isinstance(packed, dict), f'{field}: still JSON'
                 expected = {p['sample_id']: jsonable_encoder(p.get(key)) for p in told['points']}
@@ -207,7 +210,7 @@ def test_binary_scatter_carries_one_colour_field(registry_database, monkeypatch)
                 include_fields=['crop'],
                 filters={'field': 'id', 'operator': '>', 'value': 4},
             )
-            told = await embeddings.get_embeddings_post(1, request)
+            told = json_answer(await embeddings.get_embeddings_post(1, request))
             assert unpacked(await embeddings.get_embeddings_post(1, request, format='bin')) == (
                 'crop',
                 {p['sample_id']: p.get('crop') for p in told['points']},
@@ -215,9 +218,11 @@ def test_binary_scatter_carries_one_colour_field(registry_database, monkeypatch)
             assert {p['sample_id'] for p in told['points']} == {5, 6, 7, 8}
         # Asked for as numbers: a field whose every value is one comes as a column of numbers, the JSON answer's
         # texts read as numbers and nothing where a sample has none; a field of words still comes as its values.
-        told = await embeddings.get_embeddings_post(
-            1,
-            embeddings.EmbeddingsRequest(sample_pct=100, include_fields=['lux']),
+        told = json_answer(
+            await embeddings.get_embeddings_post(
+                1,
+                embeddings.EmbeddingsRequest(sample_pct=100, include_fields=['lux']),
+            ),
         )
         for field in ('lux', 'crop'):
             request = embeddings.EmbeddingsRequest(sample_pct=100, include_fields=[field], value_numbers=True)
@@ -234,12 +239,14 @@ def test_binary_scatter_carries_one_colour_field(registry_database, monkeypatch)
             assert got == {p['sample_id']: None if p.get('lux') is None else float(p['lux']) for p in told['points']}
             assert got[2] == 3.0 and got[8] is None
         # More than one field is still the JSON answer, as is a patch map.
-        both = await embeddings.get_embeddings_post(
-            1,
-            embeddings.EmbeddingsRequest(sample_pct=100, include_fields=['crop', 'lux']),
-            format='bin',
+        both = json_answer(
+            await embeddings.get_embeddings_post(
+                1,
+                embeddings.EmbeddingsRequest(sample_pct=100, include_fields=['crop', 'lux']),
+                format='bin',
+            ),
         )
-        assert isinstance(both, dict) and both['points'][0]['crop'] in ('corn', 'soy')
+        assert both['points'][0]['crop'] in ('corn', 'soy')
 
     registry_database(scenario)
 

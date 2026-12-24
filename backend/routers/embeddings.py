@@ -4,9 +4,10 @@ import logging
 import math
 import re
 import struct
+import threading
 import traceback
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set
 
 import asyncpg
 import numpy as np
@@ -18,7 +19,9 @@ from .. import map_placement, patch_import, patch_search
 from ..access import require_dataset_access, require_level
 from ..api_errors import CodedHTTPException
 from ..coordinates import (
+    CLEAR_OTHER_PLACES_3D,
     SAVE_COORDINATES,
+    SAVE_COORDINATES_3D,
     SAVE_PROJECTED_COORDINATES,
     MapManaged,
     MapModelChanged,
@@ -72,6 +75,8 @@ async def _valid_sample_ids(dataset_id: int, sample_ids: list) -> set:
 
 _PATCH_SCALE_RE = re.compile(r'_patch_\d+x\d+$')
 _PATCH_RC_RE = re.compile(r'_r(\d+)c(\d+)$')
+# A patch scale or one of its tiles ('clip_patch_4x4', 'clip_patch_4x4_r0c0'): many points a sample.
+_PATCH_MAP_RE = re.compile(r'_patch_\d+x\d+(?:_r\d+c\d+)?$')
 
 
 def _is_patch_scale_field(field: str) -> bool:
@@ -165,6 +170,9 @@ class EmbeddingsRequest(BaseModel):
     # With format=bin and one include field: give its values as numbers where every one of them is a number
     # (_value_numbers). The panel asks this for a field its schema calls a number.
     value_numbers: bool = False
+    # Also give each point's place in the map's 3D layout (x3, y3, z3): none for a point that has no place in it.
+    # The points are the same ones, chosen the same way, so one answer draws the map in 2D and in 3D.
+    include_3d: bool = False
 
 
 class ReduceRequest(BaseModel):
@@ -175,6 +183,8 @@ class ReduceRequest(BaseModel):
     # (float32 streaming + RAM-scaled fit) is the preferred path for very large
     # datasets; this server-side reduce fits on all selected rows in RAM.
     max_embeddings: int = -1
+    # 2: the map. 3: its 3D layout, a second layout of the points that are on the map (a whole-image map only).
+    dims: Literal[2, 3] = 2
 
 
 class RegionSelectRequest(BaseModel):
@@ -188,6 +198,15 @@ class CoordinateUpdate(BaseModel):
     x: FiniteFloat
     y: FiniteFloat
     vector_version: Optional[str] = None
+
+
+class Coordinate3Update(BaseModel):
+    """A sample's place in its map's 3D layout."""
+
+    sample_id: int
+    x3: FiniteFloat
+    y3: FiniteFloat
+    z3: FiniteFloat
 
 
 # --- Helper ---
@@ -519,12 +538,18 @@ async def register_field_model(
 _MAX_IN_PROCESS_REDUCE = 200_000
 
 
-def _fit_umap(vectors: np.ndarray, n_neighbors: int, min_dist: float) -> np.ndarray:
-    """The vectors' 2-D UMAP layout. Runs in a thread: importing umap (numba, pynndescent) takes seconds the first time
-    in a process, and on the event loop it held up every other request until it finished."""
+def _fit_umap(vectors: np.ndarray, n_neighbors: int, min_dist: float, n_components: int = 2) -> np.ndarray:
+    """The vectors' UMAP layout in 2 dimensions, or 3. Runs in a thread: importing umap (numba, pynndescent) takes
+    seconds the first time in a process, and on the event loop it held up every other request until it finished."""
     import umap
 
-    reducer = umap.UMAP(n_components=2, n_neighbors=n_neighbors, min_dist=min_dist, metric='cosine', verbose=True)
+    reducer = umap.UMAP(
+        n_components=n_components,
+        n_neighbors=n_neighbors,
+        min_dist=min_dist,
+        metric='cosine',
+        verbose=True,
+    )
     return reducer.fit_transform(vectors)
 
 
@@ -595,7 +620,11 @@ async def map_write_refusal(id, conn, error, fields):
 async def reduce_embeddings(id: int, req: ReduceRequest, user: dict = Depends(require_level("edit"))):
     """Server-side UMAP reduction for SMALL fields. Fitting hundreds of thousands of vectors in the
     API worker OOMs/drops the connection, so this refuses oversized fits with a 413 pointing to the
-    SDK's Dataset.compute_visualization (client-side, RAM-scaled) — the scalable path."""
+    SDK's Dataset.compute_visualization (client-side, RAM-scaled) — the scalable path.
+
+    `dims: 3` fits the map's 3D layout instead (_reduce_3d): the 2D map is not touched."""
+    if req.dims == 3:
+        return await _reduce_3d(id, req)
     # Patch scale virtual fields use LIKE matching
     is_patch_scale = _is_patch_scale_field(req.field_name)
     if is_patch_scale:
@@ -642,9 +671,11 @@ async def reduce_embeddings(id: int, req: ReduceRequest, user: dict = Depends(re
 
     limit_clause = "" if req.max_embeddings <= 0 else f"LIMIT {req.max_embeddings}"
     if not is_patch_scale:
-        # From the vectors read until the new layout is ranked, no new sample is placed from the old layout. An
-        # error on the way leaves the hold to lapse (map_placement.PLACEMENT_HOLD_SECONDS).
+        # From the vectors read until the new layout is ranked, no new sample is placed from the old layout: the
+        # hold is renewed for as long as this request runs. An error on the way leaves it to lapse
+        # (map_placement.PLACEMENT_HOLD_SECONDS).
         await map_placement.hold(db, id, req.field_name)
+        renewing = map_placement.renew_while_running(db, id, req.field_name)
     rows = await db.fetch(
         f"""
         SELECT e.id, e.vector, e.field_name
@@ -722,11 +753,97 @@ async def reduce_embeddings(id: int, req: ReduceRequest, user: dict = Depends(re
                 ),
             )
 
+        renewing.cancel()  # no renewal after the release
         await map_placement.release(db, id, req.field_name)
 
     # total_embeddings counts every vector of the field, so a max_embeddings cap that left some
     # without coordinates shows as reduced < total_embeddings instead of looking complete.
     return {"total_embeddings": matched, "reduced": len(emb_ids)}
+
+
+async def _reduce_3d(id: int, req: ReduceRequest):
+    """reduce_embeddings for a map's 3D layout: fit the vectors of the points that are on the map in three dimensions,
+    a fit of its own with the same settings, and store their places as an upload does (_save_places_3d). The 2D map,
+    its ranks and its layout id are as they were. The server's placement of new samples on the map is held from the
+    vectors' reading until the layout is stored, as for a 2D fit: a sample is placed in both layouts at once, and one
+    placed meanwhile would keep a 3D place from the layout being replaced.
+
+    Every point on the map is fitted or none: with some of them fitted, the others would keep their places of the
+    layout before, two layouts under one id. So `max_embeddings` is refused here."""
+    field = req.field_name
+    if _PATCH_MAP_RE.search(field):
+        raise HTTPException(status_code=400, detail="A 3D layout is for a whole-image map, not a patch scale")
+    if req.max_embeddings > 0:
+        raise HTTPException(
+            status_code=400,
+            detail="A 3D layout is fitted for every point on the map: max_embeddings does not apply to dims 3",
+        )
+    async with coordinate_write(id, [field]):
+        pass  # Refuse before loading vectors or fitting; check again when storing below.
+
+    on_map = (
+        "FROM embeddings e JOIN embedding_coordinates c "
+        "ON c.dataset_id = e.dataset_id AND c.sample_id = e.sample_id AND c.field_name = e.field_name "
+        "WHERE e.dataset_id = $1 AND e.field_name = $2"
+    )
+    vectors_total = await db.fetchval(
+        "SELECT COUNT(*) FROM embeddings e JOIN samples s ON s.dataset_id = e.dataset_id AND s.id = e.sample_id "
+        "WHERE e.field_name = $2 AND s.dataset_id = $1",
+        id,
+        field,
+    )
+    points = await db.fetchval(f"SELECT COUNT(*) {on_map}", id, field)
+    if not points:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{field}' has no map yet. A 3D layout is a second layout of a map's points: lay the map out first",
+        )
+    if points > _MAX_IN_PROCESS_REDUCE:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"{points} vectors exceeds the in-process reduce limit ({_MAX_IN_PROCESS_REDUCE}); "
+                f"this would OOM the worker. Use the SDK "
+                f"Dataset(name).compute_visualization(field_name='{field}', dims=3) (client-side, RAM-scaled)."
+            ),
+        )
+    if points < 5:
+        raise HTTPException(status_code=400, detail="Not enough embeddings (need at least 5)")
+    # Held, and renewed for as long as the fit runs. Released however it ends: a fit that failed wrote nothing.
+    await map_placement.hold(db, id, field)
+    renewing = map_placement.renew_while_running(db, id, field)
+    try:
+        rows = await db.fetch(f"SELECT e.sample_id, e.vector {on_map}", id, field)
+        if len(rows) < 5:
+            raise HTTPException(status_code=400, detail="Not enough embeddings (need at least 5)")
+
+        vectors = np.array([_parse_vector(r['vector']) for r in rows])
+        places = await asyncio.to_thread(_fit_umap, vectors, min(req.n_neighbors, len(rows) - 1), req.min_dist, 3)
+
+        async with coordinate_write(id, [field]) as conn:
+            await require_free_space(conn, len(rows) * COORDINATE_ROW_BYTES, f"saving {len(rows)} 3D coordinates")
+            fitted = [r['sample_id'] for r in rows]
+            saved = await _save_places_3d(
+                conn,
+                id,
+                field,
+                fitted,
+                *([float(place[axis]) for place in places] for axis in range(3)),
+            )
+            # The layout is of the points it was fitted on and of no other: a point that came onto the map
+            # meanwhile, with a place from the layout this one replaces, has none in it.
+            await conn.execute(CLEAR_OTHER_PLACES_3D, id, field, fitted, timeout=120.0)
+    finally:
+        renewing.cancel()  # no renewal after the release
+        await map_placement.release(db, id, field)
+    # reduced: the fitted points that were still on the map when their places were stored. not_on_map: the samples
+    # with a vector that had no place on the 2D map, so none in this layout either.
+    return {
+        "dims": 3,
+        "total_embeddings": vectors_total,
+        "reduced": saved['on_map'],
+        "not_on_map": vectors_total - points,
+    }
 
 
 # --- Query (visualization) ---
@@ -818,6 +935,10 @@ async def _run_grid_sampled_query(
     return rows, total
 
 
+# A point's place in its map's 3D layout, as the rank rows name it.
+_PLACE_3D_RANK = ["r.x3", "r.y3", "r.z3"]
+
+
 async def _fast_rank_rows(
     runner,
     dataset_id: int,
@@ -826,15 +947,17 @@ async def _fast_rank_rows(
     sample_pct: int,
     meta,
     fids_join: bool,
+    include_3d: bool = False,
 ):
     """Fast scatter sampler: read precomputed even-coverage ranks from
     embedding_viz_rank (WHERE dataset_id=? AND field_name=? AND rank < per_cell) — an
     index range scan, no window-sort. `fids_join` adds the per-request _fids temp table
     (filtered path, which already encodes the user filter); include_fields add a
     `samples s` join for the extra metadata. Returns (rows, total) with the same column
-    shape (sample_id, x, y [, extras]) as the grid path.
+    shape (sample_id, x, y [, extras]) as the grid path. `include_3d` adds the points' 3D places (x3, y3, z3), which
+    the rank rows carry so that this stays a read of one table (coordinates_sync_viz_rank keeps them in step).
     """
-    select = ", ".join(["r.sample_id", "r.x", "r.y"] + extra_qualified)
+    select = ", ".join(["r.sample_id", "r.x", "r.y"] + (_PLACE_3D_RANK if include_3d else []) + extra_qualified)
     from_sql = "embedding_viz_rank r"
     if fids_join:
         from_sql += " JOIN _fids f ON r.sample_id = f.id"
@@ -901,7 +1024,16 @@ async def _query_embeddings_no_filter(
     if not _is_patch_scale_field(field):
         meta = await _viz_meta(db, id, field)
         if meta and meta['occupied_cells']:
-            return await _fast_rank_rows(db, id, field, extra_qualified, request.sample_pct, meta, fids_join=False)
+            return await _fast_rank_rows(
+                db,
+                id,
+                field,
+                extra_qualified,
+                request.sample_pct,
+                meta,
+                fids_join=False,
+                include_3d=request.include_3d,
+            )
     where_clause, args, arg_idx = _build_where(id, field, None)
     from_clause = "embedding_coordinates e JOIN samples s ON e.sample_id = s.id"
     return await _run_grid_sampled_query(
@@ -1102,6 +1234,10 @@ async def _query_broad_exclusions(dataset_id, request):
         f"{' WHERE NOT j.ranked' if 'ranked' in shape else ''}{'' if large else ' ' + limit}"
     )
     excluded = f"SELECT id FROM rejected WHERE ranked UNION ({membership})" if 'ranked' in shape else membership
+    # With the 3D places the rank-range scan below is no longer answered from the index alone: it reads the rank rows.
+    place3 = ", r.x3, r.y3, r.z3" if request.include_3d else ""
+    none3 = ", NULL::real AS x3, NULL::real AS y3, NULL::real AS z3" if request.include_3d else ""
+    names3 = ", x3, y3, z3" if request.include_3d else ""
     rows = await db.fetch(
         f"""WITH {admission}rejected AS MATERIALIZED ({rejected}),
         excluded AS MATERIALIZED ({excluded}), meta AS MATERIALIZED (
@@ -1114,8 +1250,8 @@ async def _query_broad_exclusions(dataset_id, request):
         ), points AS (
             -- OFFSET 0 keeps the covering rank-range scan; the anti-join (not NOT IN, which
             -- degrades to a per-row rescan when the ids exceed work_mem) is applied on top.
-            SELECT r.sample_id, r.x, r.y FROM (
-                SELECT r.sample_id, r.x, r.y FROM embedding_viz_rank r
+            SELECT r.sample_id, r.x, r.y{place3} FROM (
+                SELECT r.sample_id, r.x, r.y{place3} FROM embedding_viz_rank r
                 WHERE r.dataset_id = $1 AND r.field_name = $2
                   AND (SELECT total * 2 >= total_points FROM budget)
                   AND r.rank <= (
@@ -1129,9 +1265,9 @@ async def _query_broad_exclusions(dataset_id, request):
             WHERE NOT EXISTS (SELECT 1 FROM excluded x WHERE x.id = r.sample_id)
             LIMIT (SELECT max_points + 1 FROM budget)
         )
-        SELECT NULL::integer AS sample_id, NULL::real AS x, NULL::real AS y,
+        SELECT NULL::integer AS sample_id, NULL::real AS x, NULL::real AS y{none3},
                total, max_points, total * 2 >= total_points AS broad FROM budget
-        UNION ALL SELECT sample_id, x, y, NULL::bigint, NULL::bigint, NULL::boolean FROM points""",
+        UNION ALL SELECT sample_id, x, y{names3}, NULL::bigint, NULL::bigint, NULL::boolean FROM points""",
         *args,
     )
     if not rows or rows[0]['sample_id'] is not None or not rows[0]['broad']:
@@ -1193,6 +1329,7 @@ async def _query_embeddings_with_filter(
                         request.sample_pct,
                         meta,
                         fids_join=True,
+                        include_3d=request.include_3d,
                     )
 
             from_clause = "embedding_coordinates e JOIN _fids f ON e.sample_id = f.id"
@@ -1274,6 +1411,8 @@ def _embeddings_binary_response(
     layout_id=None,
     value_key: Optional[str] = None,
     value_numbers: bool = False,
+    layout3_id=None,
+    include_3d: bool = False,
 ) -> Response:
     """Pack the scatter's points as a columnar binary payload: a 4-byte LE header length, a JSON header (space-padded
     to a 4-byte boundary), then int32[count] sample_id, float32[count] x, float32[count] y. ~½ the bytes of JSON and
@@ -1288,6 +1427,10 @@ def _embeddings_binary_response(
     `value_numbers`, and when every value is a number for certain (_value_numbers), the fourth column is instead
     float64[count], NaN where a point has no number, and the header's `value` is `{"key", "numbers": true}`. It starts
     4 bytes off an 8-byte boundary when the count is odd: a reader copies it out before reading it as float64.
+
+    With `include_3d` three more float32[count] columns follow y, before any value column: x3, y3, z3, each point's
+    place in the map's 3D layout, NaN in all three where it has none. The header's `layout3_id` names that layout
+    in every answer, asked for or not (null: the map has no 3D layout).
     """
     n = len(rows)
     ids = np.fromiter((r['sample_id'] for r in rows), dtype='<i4', count=n)
@@ -1300,11 +1443,17 @@ def _embeddings_binary_response(
         "rank_stale": rank_stale,
         "map_state": map_state,
         "layout_id": layout_id,
+        "layout3_id": layout3_id,
         "fields": ["sample_id", "x", "y"],
     }
     columns = ids.tobytes() + xs.tobytes() + ys.tobytes()
+    if include_3d:
+        described["fields"] += ["x3", "y3", "z3"]
+        for name in ("x3", "y3", "z3"):
+            places = (np.nan if r[name] is None else r[name] for r in rows)
+            columns += np.fromiter(places, dtype='<f4', count=n).tobytes()
     if value_key is not None:
-        described["fields"] = ["sample_id", "x", "y", "value"]
+        described["fields"] = [*described["fields"], "value"]
         numbers = _value_numbers(rows, value_key) if value_numbers else None
         if numbers is not None:
             described["value"] = {"key": value_key, "numbers": True}
@@ -1323,14 +1472,125 @@ async def _map_status(dataset_id: int, field: str):
     # layout_id: the map's current layout (embedding_layouts). Null, with no row, until the map is first laid out
     # again after the upgrade that added it: a lasso saved without a layout id was drawn on that layout, so it is
     # stale only once this is set or changes.
+    # layout3_id: the map's 3D layout, of its own (a 2D layout laid out again does not change it). Null: it has none.
     return await db.fetchrow(
         """SELECT (SELECT rank_stale FROM embedding_viz_meta WHERE dataset_id = $1 AND field_name = $2) AS rank_stale,
-                  m.model_id, m.refitted_at,
-                  (SELECT layout_id::text FROM embedding_layouts WHERE dataset_id = $1 AND field_name = $2) AS layout_id
-           FROM (SELECT 1) one LEFT JOIN embedding_map_state m ON m.dataset_id = $1 AND m.field_name = $2""",
+                  m.model_id, m.refitted_at, l.layout_id::text AS layout_id, l.layout3_id::text AS layout3_id
+           FROM (SELECT 1) one LEFT JOIN embedding_map_state m ON m.dataset_id = $1 AND m.field_name = $2
+           LEFT JOIN embedding_layouts l ON l.dataset_id = $1 AND l.field_name = $2""",
         dataset_id,
         field,
     )
+
+
+# How many points one json.dumps call encodes in the map query's JSON answer. The call holds the interpreter lock
+# from start to end, and nothing else in the worker runs meanwhile: a slice of this size takes a few milliseconds,
+# where the whole answer of a map of 3.7M points took 4 seconds, and 9 with 3D places. Measured on that map with 3D
+# places (2026-12-23), a trivial request to the same worker during the encoding took 119 ms at the median with slices
+# of 50,000 points, 54 ms with 10,000 and 37 ms with 2,000, and the encoding was no slower for the smaller slices.
+POINTS_PER_ENCODE = 2_000
+
+
+class RequestGone(Exception):
+    """Raised in the thread that encodes an answer when its request was cancelled meanwhile: a thread cannot be
+    cancelled, so it looks before every slice and ends there."""
+
+
+class PointsJSON(Response):
+    """The map query's JSON answer, sent as the pieces it was built in. They are never joined, so a body of a
+    gigabyte is held once; its length is known, so the client gets the Content-Length it always got."""
+
+    media_type = "application/json"
+
+    def __init__(self, pieces: List[bytes]):
+        super().__init__()
+        self.pieces = pieces
+        self.headers["content-length"] = str(sum(len(piece) for piece in pieces))
+
+    async def __call__(self, scope, receive, send) -> None:
+        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+        last = len(self.pieces) - 1
+        for at, piece in enumerate(self.pieces):
+            await send({"type": "http.response.body", "body": piece, "more_body": at < last})
+
+
+def points_json(
+    rows,
+    request: "EmbeddingsRequest",
+    is_patch: bool,
+    tail: Dict[str, Any],
+    gone: threading.Event,
+) -> List[bytes]:
+    """The map query's JSON answer, `{"points": [...], **tail}`, as pieces of bytes: the bytes FastAPI's own encoding
+    of that dict gives (JSONResponse after jsonable_encoder), made without either.
+
+    It runs in a thread (get_embeddings_post), so the event loop serves other requests meanwhile, and it builds and
+    encodes the points a slice at a time straight from the rows, so no encoding call holds the interpreter lock for
+    long and no list of every point's dict is ever held. jsonable_encoder is json.dumps' `default` here: it is called
+    for a value that is not JSON's own (an include field's date, decimal or id), not run over the whole answer, which
+    was three quarters of the time. A value JSON cannot hold (NaN) raises, before any byte is sent.
+
+    It takes the rows from the caller: each slice's rows are let go once they are encoded (the list keeps its length,
+    with None in their places). Released in one go when the handler returns, the rows of a map of 3.7M points held
+    the event loop for a quarter of a second; a slice's go in a few milliseconds, in this thread, and the memory
+    they held is free while the answer grows.
+
+    `gone` is set when the request was cancelled: the encoding ends before its next slice (RequestGone). The server
+    cancels a handler whose client left only for a guest on a public server (RequestLimitsMiddleware); for any other
+    caller the encoding runs to its end."""
+
+    def encode(value: Any) -> bytes:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            default=jsonable_encoder,
+        ).encode("utf-8")
+
+    pieces = [b'{"points":[']
+    for start in range(0, len(rows), POINTS_PER_ENCODE):
+        if gone.is_set():
+            raise RequestGone
+        points = []
+        for row in rows[start : start + POINTS_PER_ENCODE]:
+            r = {"sample_id": row['sample_id'], "x": row['x'], "y": row['y']}
+            if request.include_3d:
+                r.update(x3=row['x3'], y3=row['y3'], z3=row['z3'])
+            if is_patch and 'field_name' in row:
+                r['field_name'] = row['field_name']
+                # Extract position label for color-by (e.g. "r2c3" from "clip_patch_4x4_r2c3")
+                m = _PATCH_RC_RE.search(row['field_name'])
+                if m:
+                    r['patch_position'] = f"r{m.group(1)}c{m.group(2)}"
+            if request.include_fields:
+                for fn in request.include_fields:
+                    # Dotted fields are aliased: "detections.label" → "detections_label"
+                    alias = fn.replace('.', '_') if '.' in fn else fn
+                    if alias in row:
+                        r[alias] = row[alias]
+                    elif fn in row:
+                        r[fn] = row[fn]
+            points.append(r)
+        # Without its brackets, and after the first with the comma that joins it to the slice before.
+        pieces.append(b"," + encode(points)[1:-1] if start else encode(points)[1:-1])
+        _let_go(rows, start)
+    pieces.append(b"]," + encode(tail)[1:])
+    return pieces
+
+
+def _let_go(rows, start: int) -> None:
+    """Release one slice of an answer's rows, in the thread that built from them (points_json)."""
+    rows[start : start + POINTS_PER_ENCODE] = [None] * len(rows[start : start + POINTS_PER_ENCODE])
+
+
+def _binary_answer(rows, *described) -> Response:
+    """The binary answer (_embeddings_binary_response), built in a thread, which then lets the rows go a slice at a
+    time as points_json does, instead of leaving them to be released in one go on the event loop."""
+    response = _embeddings_binary_response(rows, *described)
+    for start in range(0, len(rows), POINTS_PER_ENCODE):
+        _let_go(rows, start)
+    return response
 
 
 @router.post("/query")
@@ -1346,13 +1606,22 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
     `format=bin` returns a columnar binary payload — see _embeddings_binary_response: the points, and with one
     include field (the map's colour-by) its values as one more column. Falls back to JSON for a patch map and for
     more than one include field.
+
+    Every answer names the map's 3D layout (`layout3_id`, null when it has none). With `include_3d` each point also
+    carries its place in it (x3, y3, z3), or none where it has no place: the points are the ones the answer would
+    hold without it, so a map drawn in 3D leaves those out and can say how many. Not for a patch scale (400).
     """
+    if request.include_3d and _PATCH_MAP_RE.search(request.field):
+        raise HTTPException(status_code=400, detail="A 3D layout is for a whole-image map, not a patch scale")
     # Build SELECT — qualified for direct JOIN, unqualified for subquery wrapper
     array_fields = await _array_field_names(id) if request.include_fields else None
     extra_qualified, extra_unqualified = _build_include_fields(request.include_fields, array_fields=array_fields)
     is_patch = _is_patch_scale_field(request.field)
     base_fields_q = ["e.sample_id", "e.x", "e.y"] + (["e.field_name"] if is_patch else [])
     base_fields_u = ["sample_id", "x", "y"] + (["field_name"] if is_patch else [])
+    if request.include_3d:
+        base_fields_q += ["e.x3", "e.y3", "e.z3"]
+        base_fields_u += ["x3", "y3", "z3"]
     outer_clause = ", ".join(base_fields_u + extra_unqualified)
     needs_samples_join = bool(extra_qualified)
 
@@ -1388,7 +1657,7 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
 
     # A map re-fit publishes all of a map's points in one transaction, and each query below reads one
     # snapshot. Reading the map's identity before and after makes the points and the map_state (and
-    # layout_id) they are reported with agree: if a new layout was written in between, read the points again.
+    # layout ids) they are reported with agree: if a new layout was written in between, read the points again.
     before = await _map_status(id, request.field)
     for _ in range(2):
         if not use_temp:
@@ -1413,7 +1682,7 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
                 filter_args,
             )
         status = await _map_status(id, request.field)
-        if (status['model_id'], status['layout_id']) == (before['model_id'], before['layout_id']):
+        if all(status[key] == before[key] for key in ('model_id', 'layout_id', 'layout3_id')):
             break
         before = status
 
@@ -1435,7 +1704,11 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
             fn = request.include_fields[0]
             alias = fn.replace('.', '_')
             value_key = alias if not rows or alias in rows[0] else fn
-        return _embeddings_binary_response(
+        # Built in a thread, as the JSON answer below is: 0.6 s for a map of 3.7M points, 1.5 s with their 3D places
+        # (measured 2026-12-23), in which the loop serves other requests. It is one pass with no place to stop, so a
+        # request that was cancelled meanwhile costs that pass and no more.
+        return await asyncio.to_thread(
+            _binary_answer,
             rows,
             total,
             rank_stale,
@@ -1443,35 +1716,27 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
             status['layout_id'],
             value_key,
             request.value_numbers,
+            status['layout3_id'],
+            request.include_3d,
         )
 
-    results = []
-    for row in rows:
-        r = {"sample_id": row['sample_id'], "x": row['x'], "y": row['y']}
-        if is_patch and 'field_name' in row:
-            r['field_name'] = row['field_name']
-            # Extract position label for color-by (e.g. "r2c3" from "clip_patch_4x4_r2c3")
-            m = _PATCH_RC_RE.search(row['field_name'])
-            if m:
-                r['patch_position'] = f"r{m.group(1)}c{m.group(2)}"
-        if request.include_fields:
-            for fn in request.include_fields:
-                # Dotted fields are aliased: "detections.label" → "detections_label"
-                alias = fn.replace('.', '_') if '.' in fn else fn
-                if alias in row:
-                    r[alias] = row[alias]
-                elif fn in row:
-                    r[fn] = row[fn]
-        results.append(r)
-
-    return {
-        "points": results,
+    tail = {
         "total": total,
-        "sampled": len(results) < total,
+        "sampled": len(rows) < total,
         "rank_stale": rank_stale,
         "map_state": map_state,
         "layout_id": status['layout_id'],
+        "layout3_id": status['layout3_id'],
     }
+    # The rows are in memory and every statement above gave its connection back: the answer is built in a thread
+    # (points_json), with the event loop and the database's connections free for other requests meanwhile.
+    gone = threading.Event()
+    try:
+        pieces = await asyncio.to_thread(points_json, rows, request, is_patch, tail, gone)
+    except asyncio.CancelledError:
+        gone.set()  # this request was cancelled: the thread, which cannot be, ends before its next slice
+        raise
+    return PointsJSON(pieces)
 
 
 # --- Region selection (full dataset, not sampled) ---
@@ -1520,18 +1785,19 @@ async def select_region(id: int, request: RegionSelectRequest):
         *args,
     )
 
-    # Point-in-polygon test (ray casting)
+    # Inside is what the outline goes around, however often (the winding number is not 0): how the database's
+    # ST_Contains reads a ring that crosses itself, so this count and the `embedding_polygon` filter agree on the
+    # middle of a star drawn in one stroke. (Counting crossings, odd meaning inside, left it out.)
     def point_in_polygon(px: float, py: float) -> bool:
-        n = len(poly)
-        inside = False
-        j = n - 1
-        for i in range(n):
-            xi, yi = poly[i]
-            xj, yj = poly[j]
-            if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi) + xi):
-                inside = not inside
-            j = i
-        return inside
+        winding = 0
+        for i in range(len(poly)):
+            (xj, yj), (xi, yi) = poly[i - 1][:2], poly[i][:2]  # the edge from j to i
+            side = (xi - xj) * (py - yj) - (px - xj) * (yi - yj)
+            if yj <= py < yi and side > 0:
+                winding += 1
+            elif yi <= py < yj and side < 0:
+                winding -= 1
+        return winding != 0
 
     selected = [r for r in rows if point_in_polygon(r['x'], r['y'])]
     sample_ids = list(set(r['sample_id'] for r in selected))
@@ -1554,6 +1820,8 @@ class CoordinateLookupRequest(BaseModel):
     field: str = "clip"
     sample_ids: List[int]
     include_fields: Optional[List[str]] = None
+    # Also each sample's place in the map's 3D layout (x3, y3, z3: null where it has none), as /query gives it.
+    include_3d: bool = False
 
 
 @router.post("/lookup")
@@ -1569,7 +1837,8 @@ async def lookup_coordinates(id: int, request: CoordinateLookupRequest):
 
     array_fields = await _array_field_names(id) if request.include_fields else None
     extra_qualified, extra_unqualified = _build_include_fields(request.include_fields, array_fields=array_fields)
-    select_clause = ", ".join(["e.sample_id", "e.x", "e.y"] + extra_qualified)
+    places = ["e.sample_id", "e.x", "e.y"] + (["e.x3", "e.y3", "e.z3"] if request.include_3d else [])
+    select_clause = ", ".join(places + extra_qualified)
 
     # Scope to THIS dataset so a foreign sample_id can't leak coordinates/metadata
     # from a dataset the caller has no access to (the path dataset access was
@@ -1589,8 +1858,8 @@ async def lookup_coordinates(id: int, request: CoordinateLookupRequest):
         )
     else:
         rows = await db.fetch(
-            """
-            SELECT e.sample_id, e.x, e.y
+            f"""
+            SELECT {select_clause}
             FROM embedding_coordinates e
             JOIN samples s ON e.sample_id = s.id
             WHERE e.field_name = $1 AND e.sample_id = ANY($2) AND e.x IS NOT NULL
@@ -1604,6 +1873,8 @@ async def lookup_coordinates(id: int, request: CoordinateLookupRequest):
     results = []
     for r in rows:
         point = {"sample_id": r['sample_id'], "x": r['x'], "y": r['y']}
+        if request.include_3d:
+            point.update(x3=r['x3'], y3=r['y3'], z3=r['z3'])
         for fn in extra_unqualified:
             if fn in r:
                 point[fn] = r[fn]
@@ -2014,7 +2285,20 @@ async def upload_coordinates(
             f"updating {len(coordinates)} coordinates",
         )
         if any(versions):
-            await conn.execute(SAVE_PROJECTED_COORDINATES, sample_ids, xs, ys, id, field_name, versions, timeout=120.0)
+            # Projected by the caller's own model, in 2D: no 3D places come with them.
+            await conn.execute(
+                SAVE_PROJECTED_COORDINATES,
+                sample_ids,
+                xs,
+                ys,
+                id,
+                field_name,
+                versions,
+                None,
+                None,
+                None,
+                timeout=120.0,
+            )
         # A point already on the map moved, or points were added to a whole-image map with none: a new layout
         # (bump_map_layout). New points on a map that has some are not one. A layout uploaded in several requests may
         # count several times.
@@ -2022,6 +2306,64 @@ async def upload_coordinates(
             await conn.execute('SELECT bump_map_layout($1, $2)', id, field_name)
 
     return {"message": f"Updated {len(coordinates)} coordinates"}
+
+
+async def _save_places_3d(conn, dataset_id: int, field: str, sample_ids, x3, y3, z3):
+    """Store 3D places for the given samples that are on the map of `field` (SAVE_COORDINATES_3D), inside the
+    caller's coordinate_write, and name a new 3D layout when it is one: a point that had a 3D place moved, or no point
+    of the map had one before this write (whatever id the map still carries from a layout whose places are all
+    gone). Places for points that had none, on a map where others have theirs, are not a new layout. Returns the
+    statement's counts (given, on_map, written)."""
+    saved = await conn.fetchrow(SAVE_COORDINATES_3D, sample_ids, x3, y3, z3, dataset_id, field, timeout=120.0)
+    if saved['moved'] or (saved['added'] and not saved['had_layout']):
+        await conn.execute('SELECT bump_map_layout3($1, $2)', dataset_id, field)
+    return saved
+
+
+@router.post("/coordinates3")
+async def upload_coordinates3(
+    id: int,
+    field_name: str,
+    coordinates: List[Coordinate3Update],
+    user: dict = Depends(require_level("edit")),
+):
+    """Store the 3D layout's places of points that are on the map of `field_name`: a second layout of the same points,
+    of its own (docs/architecture/DESIGN_DECISIONS.md, "A Map's 3D Layout"). A point is on a map by its 2D place, so a
+    sample that has none is left out and counted in `not_on_map`; the 2D places and the map's 2D layout id are never
+    touched. A whole-image map only. A map with scheduled re-fits is laid out by them and refuses this, as it refuses
+    a manual 2D layout; so does any map while a re-fit of it is queued or running.
+
+    It is a new 3D layout (a new `layout3_id`) when a point that had a 3D place moved, or when no point of the map
+    had one: places for points that had none, on a map where others have theirs, are not. A layout uploaded in
+    several requests may count several times, as a 2D one."""
+    if _PATCH_MAP_RE.search(field_name):
+        raise HTTPException(status_code=400, detail="A 3D layout is for a whole-image map, not a patch scale")
+    if not coordinates:
+        return {"message": "No coordinates provided", "updated": 0, "not_on_map": 0}
+
+    async with coordinate_write(id, [field_name]) as conn:
+        await require_free_space(
+            conn,
+            len(coordinates) * COORDINATE_ROW_BYTES,
+            f"updating {len(coordinates)} 3D coordinates",
+        )
+        saved = await _save_places_3d(
+            conn,
+            id,
+            field_name,
+            [c.sample_id for c in coordinates],
+            [c.x3 for c in coordinates],
+            [c.y3 for c in coordinates],
+            [c.z3 for c in coordinates],
+        )
+
+    not_on_map = saved['given'] - saved['on_map']
+    return {
+        "message": f"Updated {saved['written']} 3D coordinates"
+        + (f"; {not_on_map} samples are not on the map" if not_on_map else ""),
+        "updated": saved['written'],
+        "not_on_map": not_on_map,
+    }
 
 
 # How long an upload waits for a lock (the rank fence, a row) before a retryable 409.
@@ -2161,6 +2503,8 @@ async def hold_placement(id: int, field_name: str, user: dict = Depends(require_
 
 @router.delete("/placement-hold")
 async def release_placement(id: int, field_name: str, user: dict = Depends(require_level("edit"))):
-    """Release a hold on this map's placement: its waiting samples are placed within seconds."""
+    """Release a hold on this map's placement: its waiting samples are placed after
+    `map_placement.RELEASE_GRACE_SECONDS` at the latest, unless another fit of the map renews the hold meanwhile (one
+    fit's end never ends another's hold). `held_until` is null here as it always was: the caller's hold is over."""
     await map_placement.release(db, id, field_name)
     return {"field_name": field_name, "held_until": None}

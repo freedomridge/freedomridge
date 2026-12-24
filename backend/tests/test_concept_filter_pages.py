@@ -16,6 +16,7 @@ import pytest
 
 from backend.routers import datasets, embeddings
 from backend.tests import test_access_rule_spec, test_field_registry_postgres
+from backend.tests.map_answers import json_answer
 from backend.tests.test_access_rule_spec import ADMIN
 
 registry_database = test_field_registry_postgres.registry_database
@@ -183,7 +184,7 @@ def test_the_scatter_checks_ownership_before_readiness_on_both_its_paths(registr
             await embeddings._query_broad_exclusions(1, request)
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', AsyncMock(return_value=None))
         with pytest.raises(asyncpg.InvalidParameterValueError) as general:
-            await embeddings.get_embeddings_post(1, request)
+            json_answer(await embeddings.get_embeddings_post(1, request))
         for refused in (fast.value, general.value):
             assert "Concept 2 doesn't exist in this dataset" in str(refused) and 'unrelated' not in str(refused)
 

@@ -55,6 +55,8 @@ class Dataset(BaseModel):
     # GET /datasets/{id} only: each embeddings map's current layout id, by map (a whole-image field or a patch
     # scale). A map not listed has layout id null: not laid out again since the upgrade that added them.
     map_layouts: Optional[Dict[str, str]] = None
+    # GET /datasets/{id} only: the 3D layout's id of each map that has one (a region drawn on the 3D view records it).
+    map_layouts3: Optional[Dict[str, str]] = None
     # Set when this dataset is a read-only mirror of one on a primary (docs/FOLLOWERS.md): its state
     # (copying, following or stopped), the primary's URL, the dataset there, and the tags and views options.
     mirror: Optional[Dict[str, Any]] = None

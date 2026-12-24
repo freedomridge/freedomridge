@@ -243,6 +243,85 @@ def test_failed_handler_exposes_error_and_next_job_still_runs(registry_database)
     registry_database(scenario)
 
 
+TODAY = {'type': 'QueueBusy', 'message': 'Operation exceeded its database time budget; retry this operation'}
+
+
+async def after_one_try(database, monkeypatch, publish, max_failures=1, **fields):
+    """The job's row after one try whose publication is `publish`, within a limit of 0.05 s."""
+    monkeypatch.setattr(job_queue, 'PUBLISH_TIMEOUT_SECONDS', 0.05)
+
+    async def handler(job):
+        return StepResult(checkpoint={'unit': 1}, publish=publish, **fields)
+
+    queued = await job_queue.enqueue_job(database.pool, 'example', dataset_id=1)
+    policy = job_queue.JobPolicy(max_failures=max_failures, retry_seconds=60)
+    worker = await make_worker(database, {'example': handler}, policies={'example': policy})
+    async with asyncio.timeout(60):  # a ceiling: a publication that isn't stopped never ends
+        await worker.run_once()
+    return await job_state(database, queued)
+
+
+def test_a_publication_out_of_time_records_the_queue_s_error_unless_its_step_words_the_last_one(
+    registry_database,
+    monkeypatch,
+):
+    async def never_ends(connection):
+        await asyncio.Event().wait()
+
+    asked = []
+
+    def words():
+        asked.append(True)
+        return 'the last try held one image'
+
+    async def scenario(database):
+        # A kind that doesn't set the field, on the failure that ends its job.
+        job = await after_one_try(database, monkeypatch, never_ends)
+        assert (job['state'], job['failures'], job['error']) == ('failed', 1, TODAY)
+        # One that sets it and has nothing to say.
+        job = await after_one_try(database, monkeypatch, never_ends, out_of_time=lambda: None)
+        assert (job['state'], job['failures'], job['error']) == ('failed', 1, TODAY)
+        # One that has, on a failure that doesn't end the job: not asked.
+        job = await after_one_try(database, monkeypatch, never_ends, max_failures=2, out_of_time=words)
+        assert (job['state'], job['failures'], job['error'], asked) == ('queued', 1, TODAY, [])
+        await database.execute("UPDATE jobs SET state = 'cancelled', finished_at = NOW() WHERE id = $1", job['id'])
+        # ... and on the one that does: the message is its own, the rest as ever.
+        job = await after_one_try(database, monkeypatch, never_ends, out_of_time=words)
+        assert (job['state'], job['failures'], asked) == ('failed', 1, [True])
+        assert job['error'] == {'type': 'QueueBusy', 'message': 'the last try held one image'}
+
+    registry_database(scenario)
+
+
+@pytest.mark.parametrize(
+    ('error', 'state', 'failures'),
+    [
+        (job_queue.QueueContended('Waiting for field definitions'), 'queued', 0),
+        (ConnectionError('the database went away'), 'failed', 1),
+        (ValueError('a value that does not fit'), 'failed', 1),
+    ],
+)
+def test_a_publication_that_failed_for_another_cause_than_time_never_asks_its_step_for_words(
+    registry_database,
+    monkeypatch,
+    error,
+    state,
+    failures,
+):
+    async def fails(connection):
+        raise error
+
+    def words():
+        raise AssertionError('asked for words about a failure that was not one of time')
+
+    async def scenario(database):
+        job = await after_one_try(database, monkeypatch, fails, out_of_time=words)
+        assert (job['state'], job['failures']) == (state, failures)
+        assert job['error'] == {'type': type(error).__name__, 'message': str(error)}
+
+    registry_database(scenario)
+
+
 @pytest.mark.parametrize('action', ['cancel', 'stop', 'expire'])
 def test_inflight_unit_obeys_cancellation_shutdown_and_lease_loss(registry_database, action):
     async def scenario(database):

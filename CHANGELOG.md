@@ -4,6 +4,174 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## 3.4.0 (2026-12-24)
+
+The embeddings map can be seen in three dimensions. A map's 3D layout is made in the panel or with the SDK beside its
+2D one, new images are placed in it, and a lasso works there too, each further one narrowing the selection. A bulk
+delete whose filter has an empty condition is refused, where it deleted every sample; one of images that hold many
+objects finishes; and one by a filter that looks at an image's objects no longer deletes images it had not matched. A
+lasso selects the same points on the page and on the server, and asking for a very large map as JSON no longer stops a
+server process from serving anyone else. One migration, `0049`, and nginx to recreate (Upgrade notes).
+
+### Upgrade notes
+
+- **Columns for a map's 3D layout** by migration `0049_map_layout_3d.sql`; apply it with
+  `scripts/apply_migrations.sh` as usual. It adds empty columns, which rewrites no table, and checks them with one
+  read of the map points (`embedding_coordinates`): half a second for 4 million points, measured, during which the
+  table is locked. It gives up after 2 seconds if a long read holds the table; run it again.
+- **Recreate nginx after step 4** where the bundled one runs (`docker-compose.prod.yml`), since it reads `nginx.conf`
+  only when its container starts: `docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate nginx`.
+  It lets larger uploads of a 3D layout through (`POST /embeddings/coordinates3`). Until then one of over 1 MB, about
+  9,000 points, is refused with 413; the SDK sends 5,000 points at a time, which passes either way.
+
+### Added
+
+- **The embeddings panel has a 3D view.** A 2D | 3D switch above the map shows the map's 3D layout: the same
+  points, laid out in three dimensions. Choosing 3D flies the points from the map to their 3D places, and
+  choosing 2D flies them back to the map as you left it. In 3D, scroll to zoom in on what is under the pointer, drag
+  to turn the view around it, and right-drag to move; nearer points cover farther ones and far ones are dimmed, so
+  you can go into a part of the cloud. Colours, ticked samples and the selection show as on the map.
+  Shift+Drag draws a lasso in 3D as on the map. A lasso takes everything inside its outline, whatever its depth, so
+  in 3D each further lasso narrows the selection to what is inside all of them: turn the view and draw again to cut
+  the depth the first one went through. The panel says how many lassos are in play, and Shift+Click clears them. On
+  a sampled map the selection is the region itself, applied to every point of the map: a filter chip "Embeddings 3D
+  region", kept in links and saved views, which warns once the 3D layout was made again, as a lasso's chip does
+  for its map. On a map that has no 3D layout (its field was deleted, or this is a mirror, which doesn't carry its
+  primary's 3D layouts) a region takes no samples, and its chip says that instead; a bulk delete by it is refused,
+  and the SDK warns (`fridge.StaleLassoWarning`). It has no excluded form.
+  A map gets its 3D layout from "Make 3D layout" in the 3D view (the server fits it, up to 200,000 points, edit
+  level) or from the SDK for a larger one, as below. New samples are placed in it as they are placed on the map. A
+  point with no place in it (it reached the map before this release, or none of its neighbours had one) is not drawn
+  in 3D: the count beside the map is of the points drawn, and "N not in the 3D layout" says how many are left out. The
+  3D view needs WebGL2 (the switch says so where the browser gives none) and is for whole-image maps. A map nobody
+  looks at in 3D loads as it did: the 3D places are asked for the first time 3D is chosen.
+- **A map can have a 3D layout** ([SDK.md](docs/SDK.md#compute-visualization)).
+  `dataset.compute_visualization(field, dims=3)` fits a second layout of a map's points in three dimensions and
+  stores it beside the 2D one. It is a fit of its own from the same vectors: it does not move the 2D map, and laying
+  the 2D map out again does not move it. The field needs its 2D map first, and it is for a whole-image field, not a
+  patch scale. For a map of up to 200,000 points the server fits it itself (`POST /embeddings/reduce` with
+  `"dims": 3`, always every point of the map: `max_embeddings` is refused there). Places computed elsewhere are stored with `client.upload_coordinates3` (`POST
+  /embeddings/coordinates3`, edit level): only a sample that is on the map takes one, and the answer counts the ones
+  that are not. A map with scheduled re-fits refuses a manual 3D layout, as it refuses a manual 2D one. The
+  server places each new sample in the 3D layout too, from its nearest mapped neighbours that have a place in it.
+  While a 3D layout is being fitted, new images wait, as they do during a fit of the 2D map: they reach neither
+  the map nor the 3D layout until it is stored (the fit of a map of 3.7 million points took 38 minutes on a
+  workstation), and are then placed in both.
+  `/embeddings/query` names the map's 3D layout in every answer (`layout3_id`, null when there is none) and, asked
+  with `include_3d`, gives each point's `x3, y3, z3` beside its `x, y`, or none where the point has no 3D place
+  (`client.query_embeddings(..., include_3d=True)`). The points are the ones the answer holds without it.
+  When a 3D layout is made on a primary, its followers read that map's 2D coordinates again, as after a re-fit; the 3D
+  layout itself is not copied yet ([FOLLOWERS.md](docs/FOLLOWERS.md)).
+
+### Changed
+
+- **After a full layout of a map, new images are placed up to three minutes later than before.** A fit holds the
+  placing of new images on its map, and its end used to free it at once. Two fits of one map can run at the same
+  time (its 2D layout from the SDK, its 3D layout from the server), and the end of the first then let new images be
+  placed from the layout the other was still replacing. Now the end of a fit leaves three minutes on the hold, in
+  which a fit still running renews it; with none running, placing goes on after those three minutes. The server's
+  own fits (`POST /embeddings/reduce`) also renew their hold while they run, as the SDK does, so a fit longer than
+  ten minutes no longer outlasts it.
+
+### Fixed
+
+- **Deleting many images that hold many objects no longer loses most of its time or fails.** A bulk delete
+  (`Dataset.delete_samples`, `POST /api/datasets/{id}/samples/bulk-delete`) went in steps of 1,000 images, each step
+  with all the objects of its images and five seconds to finish. From about a dozen objects an image, steps ran out of
+  time, were undone and tried again with fewer images, and every step that worked sent the next one back to 1,000. From
+  about 200 objects an image the job could fail for good, and resuming it failed the same way. A step is now sized by the
+  rows it deletes, objects included; the size that works is kept for the rest of the job and when it is resumed, and
+  grows again once steps are quick. On a test machine, deleting 2,000 images with 60 objects each took 494 s and now
+  takes 46 s; 100 images with 600 objects each failed after 57 s with nothing deleted and now takes 25 s. A job that an
+  earlier release left failed for this reason finishes when you resume it. Bulk tagging, setting values,
+  renaming, cloning and clearing a field, and deleting its vectors keep the size that works too.
+  One image that alone takes longer than a step (about 13,000 objects on that machine) still stops the job. Its error
+  now names the image and the call that deletes it by itself, `dataset.delete_sample(id)`; then resume the job
+  ([Bulk view mutations](docs/architecture/JOBS.md#bulk-view-mutations)).
+- **A bulk delete by a filter that looks at an image's objects no longer deletes images it had not matched, nor leaves
+  some behind.** It could where objects were added before their images. With "images that have no object
+  like this, or the objects like this", the objects went in an earlier step; their image then had none, matched, and was
+  deleted too. With "images that have an object like this, or those objects", such an image no longer matched and
+  stayed. An image is now judged once, before any of its objects goes. Where every image was added before its objects,
+  nothing was wrong. Not covered: a list of ids sent together with such a filter, which only a direct call of the
+  endpoint or of `client.bulk_delete_samples` can do, and a filter on objects that looks at the other objects of their
+  image ([Bulk view mutations](docs/architecture/JOBS.md#bulk-view-mutations)).
+- **A bulk delete no longer deletes every sample because something in its filter came out empty.** A condition without
+  a value was read as "every sample", and the job said it had succeeded. A script met it when a variable was empty:
+  `view.match(F('score') < threshold).delete_samples()` with a threshold of `None`, or
+  `view.exclude(F('id').is_in(keep)).delete_samples()` with an empty `keep`, emptied the dataset. The server now answers
+  400, names the condition and deletes nothing. The empty filter `{}` (a view with no filter) still means every sample,
+  and `is_in([])` by itself still deletes nothing ([which values count](docs/SDK.md#deleting-samples-by-a-view)).
+  An expired selection inside another test did the same: a delete of "images with no object in this selection" took
+  every image once the selection was two hours old. A bulk delete, tag or metadata edit of a dataset's own samples, and
+  a delete of a field's vectors, is now refused (410) when its filter names an expired selection, inside another test
+  too, and a live one is kept until the job is done with it.
+  Not covered yet: tagging or setting values by a filter with an empty condition still changes every sample, and a
+  mirror's tag edit by a filter does not check its selections.
+- **A lasso on the embeddings map that crosses itself selects the same points on the page and on the server.** The
+  panel counted how often the outline is crossed (odd meant inside) and the server how often it goes around a point,
+  so for the middle of a star drawn in one stroke, or any loop gone around twice, the panel left the points out and
+  the applied filter took them; on a patch map the count shown differed from the filter too. All three now read an
+  outline as the server's filter always did: inside is what the stroke goes around.
+- **A Shift+Click on the embeddings map that slips by a pixel no longer makes a lasso.** The slip left an outline of
+  three points that is back where it began; on a sampled map applying it failed with a server error ("geometry
+  requires more points"). The panel now takes an outline of fewer than three different points as the click it is,
+  and the server reads such an outline in a stored filter as one that selects nothing.
+- **Asking for every point of a very large map as JSON no longer stops its server process from serving anyone
+  else.** `POST /api/datasets/{id}/embeddings/query` without `?format=bin` (what `client.query_embeddings` reads, with
+  its default of every point) built its answer in one go on the process's event loop: for a map of 3.7 million
+  points that took 21 seconds, 37 with 3D places, in which that process answered no other request, and a server
+  started with `uvicorn --workers` replaced it for not answering, dropping the request and every other one it was
+  serving. The answer is now built beside the event loop, a slice of points at a time, and sent as it was built. On
+  the same map it takes 4 seconds (9 with 3D places), other requests to the process are answered meanwhile (a
+  trivial one in 37 to 57 ms at the median), and the process needs no more memory for the answer than its rows
+  already took, where it needed five times the answer's size on top of them. The answer's `Content-Length` and its
+  bytes are unchanged, with one exception: inside an include field's value, a key beginning with `_sa` used to be
+  dropped by the encoder and is now kept. The web app reads the binary form, which was built in under two seconds
+  and is now built beside the loop too.
+- **With a database login that is not a superuser, five operations no longer fail with an internal error**
+  ([Docker deployment](docs/DOCKER_DEPLOYMENT.md#the-free-space-check-and-the-database-login)): restoring a removed
+  index, syncing a mirror's vectors, importing patches, reducing a layout, and uploading one (what the SDK's
+  `upload_coordinates` sends). The check of the database's free disk that runs before them may not be run by such a
+  login and is meant to be skipped for it, but the server's refusal broke the write it was guarding: the request
+  failed with an internal error, the patch import job failed, and a mirror stayed at "copying" with "current
+  transaction is aborted" as its error and never got its vectors. Now the check is skipped without breaking the
+  write, and such a mirror copies its vectors at its next try. A superuser login, which the Docker and AWS
+  deployments use, measures and refuses as before. This mends these five operations; it does not make a login that
+  is not a superuser a supported setup in general.
+
+### Known limits
+
+These are older than this release. The first three have one cause: a bulk job judges its filter step by step, where it
+should decide once what it changes.
+
+- **A bulk delete by a view with "Collapse duplicates" on can also delete the hidden copies.** The view shows one image
+  of each group of duplicates. Between two steps of the job a hidden copy can become the shown one, and is then deleted
+  too; in a test every copy went. Only the SDK and the API can ask for it (`dataset.load_view("...").delete_samples()`
+  on a view saved with the collapse on); no page deletes samples by a view. Until it is mended, take the ids of the
+  samples the view shows and delete those.
+- **Deleting the objects whose image is gone can go on to objects that name those objects.** Where an object's
+  `parent_id` names another object, deleting the first makes the second count as "image gone" in a later step. Freedom
+  Ridge writes no such objects itself; a dataset has them only if they were uploaded or edited so. Until it is mended,
+  delete by ids in such a dataset.
+- **A bulk edit by a filter that reaches from images to their objects can leave some of them unchanged and still say it
+  succeeded.** An example is "remove a tag from the images that have it, and from the objects whose image has it": once
+  the image is changed, its objects no longer match when their step comes. Until it is mended, edit the objects first
+  and the images after, or send ids.
+- **A bulk request written by hand for the API ignores what it doesn't know, without a word.** A rename, clone or clear
+  of a field works on the whole field: a filter sent with it is ignored, and every sample that has the field is changed.
+  And a misspelled key of any bulk request is ignored too: with `excluded_id` for `excluded_ids`, the samples it was
+  meant to spare are changed or deleted with the rest. Until it is mended, send no `filters` with those three, and
+  check the names of the keys. The SDK's own methods send the right ones.
+- **A bulk edit by a filter with a condition that has no value changes more than was meant.** A condition whose value is
+  missing (`F('score') < None`, from a script whose threshold came out empty) is read as no condition. A bulk tag or
+  set by it changes every sample, or every sample the rest of the filter selects, and says it succeeded. Until it is
+  mended, check that a threshold or a list is not empty before sending a bulk edit.
+- **Reverting a dataset to a version that brings back many thousands of objects can take minutes, and can be reported as
+  timed out although it went through.** It happens in a dataset uploaded shortly before, whose table the database has
+  not analysed yet; once it has, the same revert takes seconds. If a revert times out, look at the dataset's versions
+  before trying again: it may have completed.
+
 ## 3.3.0 (2026-12-22)
 
 The embeddings map is drawn on the graphics card, so moving around a large one is smooth, and it stays on screen while a

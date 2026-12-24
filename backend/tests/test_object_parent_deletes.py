@@ -382,11 +382,18 @@ def test_a_large_delete_of_images_deletes_and_logs_every_object(registry_databas
         bulk = time.monotonic() - began
         assert (job['result']['deleted_count'], job['result']['objects_deleted']) == (10000, 100000)
         began = time.monotonic()
-        await database.execute('DELETE FROM samples WHERE id > 10000 AND id <= 11000')
+        # This one stands for a delete typed in psql, which has no statement timeout, so it has none here. The 10 s the
+        # fixture gives every statement is no limit of the app's for it: its 11,000 rows, whose keys and triggers run
+        # row by row, take 4 s on a quiet machine and took more than 10 s on a loaded one.
+        async with database.pool.acquire() as connection, connection.transaction():
+            await connection.execute('SET LOCAL statement_timeout = 0')
+            await connection.execute('DELETE FROM samples WHERE id > 10000 AND id <= 11000')
         plain = time.monotonic() - began
-        assert await database.fetchval('SELECT count(*) FROM samples') == 0
+        kept = await database.fetchval('SELECT count(*) FROM samples')
+        assert kept == 0, f'{kept} samples are still there after both deletes'
         blocks = {block for _, block in (await logged(database))['followers']}
-        assert blocks >= {(100000 + 10 * g) // 4096 for g in range(1, 11001)}
+        unlogged = {(100000 + 10 * g) // 4096 for g in range(1, 11001)} - blocks
+        assert not unlogged, f'blocks whose objects were deleted and not logged for followers: {sorted(unlogged)}'
         print(
             f'\n10,000 images, 100,000 objects by a bulk delete: {bulk:.1f} s; 1,000 and 10,000 by psql: {plain:.1f} s',
         )

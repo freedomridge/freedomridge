@@ -18,6 +18,7 @@ from backend import bulk_jobs, dataset_deletion, map_placement
 from backend.map_artifacts import LocalArtifactStore
 from backend.routers import datasets, embeddings
 from backend.tests import test_field_registry_postgres
+from backend.tests.map_answers import json_answer
 from backend.tests.test_bulk_jobs import finish
 from backend.tests.test_dataset_deletion import claim, step
 from backend.tests.test_layout_coordinates import seed, upload
@@ -297,17 +298,17 @@ def test_the_scatter_and_the_dataset_answer_each_map_s_layout_id(registry_databa
         await placed_before_the_upgrade(db, range(1, 9), field='clip_patch_2x2_r0c0')
         request = embeddings.EmbeddingsRequest(field='clip', sample_pct=100)
         # Not laid out since the upgrade: null, the layout a lasso saved without an id was drawn on.
-        assert (await embeddings.get_embeddings_post(1, request))['layout_id'] is None
+        assert (json_answer(await embeddings.get_embeddings_post(1, request)))['layout_id'] is None
         assert binary_header(await embeddings.get_embeddings_post(1, request, format='bin'))['layout_id'] is None
         assert (await datasets.get_dataset(1, request=None))['map_layouts'] == {}  # type: ignore[arg-type]
 
         await upload([1], shift=1)
         await upload([1], shift=1, field='clip_patch_2x2_r0c0')
         clip, patch = await layout(db), await layout(db, 'clip_patch_2x2')
-        assert (await embeddings.get_embeddings_post(1, request))['layout_id'] == clip
+        assert (json_answer(await embeddings.get_embeddings_post(1, request)))['layout_id'] == clip
         assert binary_header(await embeddings.get_embeddings_post(1, request, format='bin'))['layout_id'] == clip
         patch_request = embeddings.EmbeddingsRequest(field='clip_patch_2x2', sample_pct=100)
-        assert (await embeddings.get_embeddings_post(1, patch_request))['layout_id'] == patch
+        assert (json_answer(await embeddings.get_embeddings_post(1, patch_request)))['layout_id'] == patch
         answer = await datasets.get_dataset(1, request=None)  # type: ignore[arg-type]
         assert answer['map_layouts'] == {'clip': clip, 'clip_patch_2x2': patch}
         assert (await datasets.get_dataset(2, request=None))['map_layouts'] == {}  # type: ignore[arg-type]
@@ -334,7 +335,9 @@ def test_the_scatter_reads_the_points_again_when_a_new_layout_lands_meanwhile(re
             return result
 
         monkeypatch.setattr(embeddings, '_query_embeddings_no_filter', query)
-        answer = await embeddings.get_embeddings_post(1, embeddings.EmbeddingsRequest(field='clip', sample_pct=100))
+        answer = json_answer(
+            await embeddings.get_embeddings_post(1, embeddings.EmbeddingsRequest(field='clip', sample_pct=100)),
+        )
         assert len(reads) == 2
         assert answer['layout_id'] == await layout(db)
         assert min(point['x'] for point in answer['points']) >= 100  # the points of that layout

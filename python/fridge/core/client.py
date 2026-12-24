@@ -69,19 +69,34 @@ def _decode_vectors_binary(buf: bytes) -> Dict[str, Any]:
 
 class StaleLassoWarning(UserWarning):
     """A filter holds a lasso drawn on an earlier layout of its map: it may select different samples now. Redraw it in
-    the app, or remove it. A bulk delete by such a filter is refused instead (an ``HTTPError``)."""
+    the app, or remove it. Or it holds a region of a 3D layout on a map that has none here (a mirror does not carry
+    its primary's): the region selects no samples. A bulk delete by such a filter is refused instead (an
+    ``HTTPError``)."""
+
+
+def _maps(names) -> str:
+    return f"the {' and '.join(str(name) for name in names)} map{'s' if len(names) > 1 else ''}"
 
 
 def _warn_stale_lassos(answer, stacklevel=3):
     """The server names the maps of the request's filter that were laid out again after its lasso was drawn
-    (``stale_lassos``): say so, once per call."""
-    maps = answer.get("stale_lassos") if isinstance(answer, dict) else None
+    (``stale_lassos``), and those a 3D region of the filter is on that have no 3D layout
+    (``maps_without_3d_layout``): say each, once per call."""
+    named = answer if isinstance(answer, dict) else {}
+    maps = named.get("stale_lassos")
     if isinstance(maps, list) and maps:
-        names = " and ".join(str(name) for name in maps)
         warnings.warn(
-            f"The filter holds a lasso drawn on an earlier layout of the {names} map"
-            f"{'s' if len(maps) > 1 else ''}: it may select different samples now. Redraw it in the app, or remove "
-            "it from the view.",
+            f"The filter holds a lasso drawn on an earlier layout of {_maps(maps)}: it may select different samples "
+            "now. Redraw it in the app, or remove it from the view.",
+            StaleLassoWarning,
+            stacklevel=stacklevel,
+        )
+    maps = named.get("maps_without_3d_layout")
+    if isinstance(maps, list) and maps:
+        warnings.warn(
+            f"The filter holds a region of a 3D layout, and {_maps(maps)} {'has' if len(maps) == 1 else 'have'} no 3D "
+            "layout here: the region selects no samples. Remove it from the view, or draw it again in the app once "
+            "the map has a 3D layout.",
             StaleLassoWarning,
             stacklevel=stacklevel,
         )
@@ -1055,6 +1070,31 @@ class Client:
             )
             _raise_for_status(resp)
         return {"total": total}
+
+    def upload_coordinates3(self, dataset_id, field_name, coordinates, batch_size=5000) -> dict:
+        """Upload a map's 3D layout in batches: ``[{"sample_id", "x3", "y3", "z3"}, ...]``.
+
+        A second layout of the map's points, for the Embeddings panel's 3D view. Only a sample that is on
+        the map (it has a 2D place) takes a 3D place; the others are counted in ``not_on_map``. The 2D map
+        is not touched. Refused for a patch scale (400) and for a map with scheduled re-fits (409), which
+        lay it out themselves. Returns ``{"updated", "not_on_map"}`` summed over the batches.
+
+        With no coordinates one empty request is still sent: it stores nothing, and the server answers it
+        as it would the real one where the caller has no edit level (403) or the server is older than 3D
+        layouts (404). ``compute_visualization(dims=3)`` asks that before its fit.
+        """
+        summed = {"updated": 0, "not_on_map": 0}
+        for i in range(0, max(len(coordinates), 1), batch_size):
+            resp = self.session.post(
+                f"{self.base_url}/datasets/{dataset_id}/embeddings/coordinates3",
+                params={"field_name": field_name},
+                json=coordinates[i : i + batch_size],
+            )
+            _raise_for_status(resp)
+            answer = resp.json()
+            summed["updated"] += answer["updated"]
+            summed["not_on_map"] += answer["not_on_map"]
+        return summed
 
     def get_map_state(self, dataset_id, field_name) -> dict:
         """A field's map: its current model (``model_id``, ``artifact_location``/``artifact_path``,
@@ -2219,22 +2259,37 @@ class Client:
         _raise_for_status(resp)
         return resp.json()
 
-    def query_embeddings(self, dataset_id, field="clip", filters=None, sample_pct=100, include_fields=None) -> dict:
-        """Query embeddings with optional filters and sampling."""
+    def query_embeddings(
+        self,
+        dataset_id,
+        field="clip",
+        filters=None,
+        sample_pct=100,
+        include_fields=None,
+        include_3d=False,
+    ) -> dict:
+        """Query embeddings with optional filters and sampling.
+
+        The answer's ``layout3_id`` names the map's 3D layout (None: it has none). With ``include_3d`` each
+        point also has ``x3``, ``y3``, ``z3``, its place in that layout, or None where it has no place in it.
+        """
         payload = {"field": field, "sample_pct": sample_pct}
         if filters:
             payload["filters"] = filters
         if include_fields:
             payload["include_fields"] = include_fields
+        if include_3d:
+            payload["include_3d"] = True
         resp = self.session.post(f"{self.base_url}/datasets/{dataset_id}/embeddings/query", json=payload)
         _raise_for_status(resp)
         return resp.json()
 
-    def lookup_embedding_coordinates(self, dataset_id, sample_ids, field="clip") -> dict:
+    def lookup_embedding_coordinates(self, dataset_id, sample_ids, field="clip", include_3d=False) -> dict:
         """Get 2D UMAP visualization coordinates for specific sample IDs.
 
         Returns ``{"points": [{"sample_id", "x", "y"}, ...]}`` from the
-        embeddings ``/lookup`` endpoint.
+        embeddings ``/lookup`` endpoint. With ``include_3d`` each point also has ``x3``, ``y3``, ``z3``,
+        its place in the map's 3D layout, or None where it has none.
 
         NOTE: these are the reduced 2D coordinates produced by
         ``reduce_embeddings`` / ``compute_visualization``, **not** raw embedding
@@ -2242,7 +2297,7 @@ class Client:
         """
         resp = self.session.post(
             f"{self.base_url}/datasets/{dataset_id}/embeddings/lookup",
-            json={"sample_ids": sample_ids, "field": field},
+            json={"sample_ids": sample_ids, "field": field, **({"include_3d": True} if include_3d else {})},
         )
         _raise_for_status(resp)
         return resp.json()

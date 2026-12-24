@@ -30,6 +30,7 @@ from PIL import Image
 from backend import image_metrics, main, media_read, storage
 from backend.crypto import hash_token
 from backend.routers import workers
+from backend.tests import image_metrics_worker_sdk_stand_ins as stand_ins
 from backend.tests import test_image_metrics_worker_build as built
 from backend.tests import test_regions_spec
 from backend.tests.test_access_rule_spec import ADMIN
@@ -74,12 +75,6 @@ def alone_kills_31x17_crashes_29x13(answer, step: str, source: bytes) -> None:
     image_metrics_compute.alone(answer, step, source)
 
 
-def hangs_27x11(source: bytes):
-    if _size(source) == (27, 11):
-        time.sleep(3600)
-    return image_metrics_compute.compute(source)
-
-
 def not_finite(source: bytes):
     """compute_step: numbers that are no numbers, which the server refuses."""
     return 'ok', dict.fromkeys(image_metrics.EIGHT, math.nan)
@@ -88,6 +83,23 @@ def not_finite(source: bytes):
 def slow(source: bytes):
     time.sleep(0.5)
     return image_metrics_compute.compute(source)
+
+
+STARTED_SECONDS = 60.0  # a ceiling for the computing processes' start, only to fail clearly
+
+
+def computing_processes_started(folder, picture: bytes) -> None:
+    """New computing processes, as many as a unit of two images uses at once (at most the pool's), each started, with
+    the stand-ins' module loaded and its first computing made: a process's start and its first call cost machine time,
+    spent here and not inside an image's time. Each submit while no process is free starts one; the unit's submits
+    then find these free and start none."""
+    image_metrics_worker.end_processes()
+    pool = image_metrics_worker._processes()
+    count = min(2, image_metrics_worker._cpus())
+    folder.mkdir()
+    ready = [pool.submit(stand_ins.started, str(folder), count, picture, STARTED_SECONDS) for _ in range(count)]
+    pids = {future.result(timeout=2 * STARTED_SECONDS) for future in ready}
+    assert len(pids) == count, pids
 
 
 # --- The world: the app, a stand-in object store, the SDK worker in a thread ----------------------------------------
@@ -341,6 +353,10 @@ def test_a_lost_process_makes_the_pools_samples_compute_alone_and_each_ending_is
 
 
 def test_an_image_past_its_time_is_too_large_for_time(regions_world, sdk):
+    """The 27x11 image's computing outlasts the unit's `image_seconds` (2 seconds here) in the pool: it is too large
+    for time, with its pixels, and the unit's other image is computed. The computing processes the unit uses are
+    started first, so the 2 seconds hold the images' own steps and not a process's start or a first import."""
+
     async def scenario(r):
         await built.world(r, 0)
         (r.folder / 'data/long.png').write_bytes(png((27, 11)))
@@ -348,14 +364,15 @@ def test_an_image_past_its_time_is_too_large_for_time(regions_world, sdk):
         long_id = await built.sample(r, 'long.png')
         await built.sample(r, 'short.png')
         r.monkeypatch.setattr(image_metrics, 'unit_deadline', lambda: 2.0)  # the unit's image_seconds
-        r.monkeypatch.setattr(image_metrics_worker, 'compute_step', hangs_27x11)
+        r.monkeypatch.setattr(image_metrics_worker, 'compute_step', stand_ins.hangs_27x11)
+        await asyncio.to_thread(computing_processes_started, r.folder / 'started', png((8, 8)))
         client = await sdk.make(r)
         worker_id = await register(client)
         job_id = await built.start(r)
         job = await through_the_end(r, job_id, built.runner(r), client, worker_id)
-        (large,) = job['result']['named']['too_large']
-        assert (large['id'], large['reason'], large['pixels']) == (long_id, 'time', 27 * 11)
-        assert job['result']['computed'] == 1
+        result = job['result']
+        named = [(entry['id'], entry['reason'], entry.get('pixels')) for entry in result['named']['too_large']]
+        assert (named, result['computed']) == ([(long_id, 'time', 27 * 11)], 1), result
 
     regions_world(scenario)
 

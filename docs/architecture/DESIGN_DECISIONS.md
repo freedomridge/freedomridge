@@ -61,6 +61,67 @@ July's layout while every lasso was evaluated against August's (100% mismatch, n
 `embedding_viz_meta.rank_stale` marks it; `/embeddings/query` reports it; the UI shows "coverage stale";
 a full `recompute_viz_rank(dataset, field, TRUE)` clears it. Coordinates themselves are always current.
 
+### A Map's 3D Layout Is a Second Layout of the Same Points
+**Decision:** A map may have a 3D layout beside its 2D one. A point's 3D place is three nullable columns
+(`x3, y3, z3`) beside its `x, y`, in `embedding_coordinates` and in its copy for reading, `embedding_viz_rank`; the
+layout has an id of its own, `embedding_layouts.layout3_id`. It is fitted from the same vectors with the same
+settings, on its own: it is not the 2D layout with a depth added, and making or remaking either layout leaves the
+other where it was (their ids change apart). A point is on a map by its 2D place, so a 3D place is only ever given to
+a point that has one (`POST /embeddings/coordinates3` counts the samples it leaves out), and a point may have no 3D
+place: the map had none when it arrived. Whole-image maps only.
+
+**Why its own fit:** three dimensions fitted on their own keep more of each point's true neighbours near it than the
+2D layout does, and use the depth; a 3D layout grown from the 2D one keeps about as many but stays flatter. The two
+views are also used apart, so neither should move because the other was laid out again.
+
+**Why beside the 2D place, in both tables:** the scatter reads a map from `embedding_viz_rank` alone, in rank order.
+With the 3D places in the same rows, a 3D answer is that one read with three more columns (`include_3d` on
+`/embeddings/query`); read from `embedding_coordinates` by a join, it took several times as long on a map of a million
+points. The trigger that keeps a rank row's `x, y` equal to the point's keeps its `x3, y3, z3` equal too, and a write
+of 3D places alone moves no point between grid cells, so it does not mark the ranks stale.
+
+**One sample for both views:** the points of an answer are chosen by the 2D ranks whether or not their 3D places are
+asked for. The same points are then drawn in 2D and in 3D, so switching between the views moves points instead of
+exchanging them. A point with no 3D place comes with none: a 3D drawing leaves it out and says how many it left out.
+
+**What a 3D place lives and dies with:** its point. Deleting the sample, or the point (its vector changed, so it is
+placed again on the 2D map), takes the 3D place with it. A point placed on the map by the server (a new sample,
+or one placed again) gets its 3D place in the same write, from its nearest mapped neighbours that have one, by the
+rule of the 2D placement; with no such neighbour it has none until the 3D layout is made again. Deleting a whole
+field's vectors leaves the map no
+3D layout (`layout3_id` null). `layout3_id` otherwise changes when 3D places that existed are replaced, and when
+places are given on a map where no point has one: that is asked of the points, not of the id, which the map still
+carries after every place was lost (its vectors replaced). A layout is of every point on the map or of none, so the
+server's own fit takes no limit on how many it fits.
+
+### A Selection in 3D Is a Region Cut Out by Lassos
+**Decision:** A lasso drawn on the 3D view takes every point the view draws inside its outline, whatever its depth.
+One lasso therefore goes through the whole cloud, and a part of it is selected by several: in 3D each further lasso
+narrows the selection to what is inside all of them. The filter (`embedding_region_3d`) is the list of those cuts,
+each a lasso with the view it was drawn through: the matrix that takes a point's stored 3D place to that view's clip
+space, and the outline on a screen from -1 to 1. Nothing of the panel's size or its framing of the layout is in it:
+the page multiplies them into the matrix (`regionCut`), so the server tests the stored places themselves.
+
+**Why cuts and not a shape in space:** the product of screen lassos is what was drawn, exactly, and its test is the
+drawing's own arithmetic: a point is taken when the view draws it (in front of the camera, between the near and far
+planes) inside the outline. The page applies the same test to the points it holds (`insideCuts`), so a lasso shows
+what it took at once, and on a sampled scatter the server applies it to every point of the map in one read of the
+map's rows, a row going to a cut only when the cuts before took it.
+
+**The same test on both sides, to the same numbers:** inside an outline is what its stroke goes around, however
+often (the winding number is not 0), which is how the database's `ST_Contains` reads a ring that crosses itself:
+the middle of a star drawn in one stroke is inside, on the page and on the server. `regionCut` keeps the outline to
+4 decimals of the screen and the matrix to 9 digits, and the page tests with that cut, so the page, the link and
+the server hold the same numbers, and a link holds several lassos. An outline of fewer than three different points
+goes around nothing: the page takes it as a click (a Shift+Click that slipped by a pixel), and the server refuses
+it (400) rather than hand the database a ring it cannot read.
+
+**Why a new operator:** a server without it answers 400 for it, as for any operator it does not know. Had the cuts
+been folded into `embedding_polygon`, an older server would have selected by the 2D map. A NOT around a region
+follows the one rule (a row with a place in the 3D layout that the region does not take); there is no excluded
+form of its own. It records the 3D layout it was drawn on (`layout3_id`) and is stale once that layout was made
+again, as a lasso is for the 2D layout.
+
 ### Sample Percentage (Not Fixed Point Count)
 **Decision:** Embeddings sampling uses a percentage (5%-100%) not a fixed number.
 
@@ -108,6 +169,21 @@ The embeddings panel draws its points with WebGL2 (`frontend/lib/scatter-gl.ts`,
 A browser that gives no WebGL2 context (Chrome on a machine with no usable graphics card), or loses it, gets the earlier Canvas 2D drawing: color-bucketed coordinate arrays and one `fillRect` per point. Both drawings read the same layer bytes (`scatterLayers`), and `frontend/e2e/embeddings-drawing.spec.ts` reads the picture of each.
 
 The WebGL points have hard edges. Canvas 2D blends a point's edge into the pixels next to it, so the fallback looks a little softer and, zoomed all the way out, a little more filled. The difference is kept on purpose: the crisp points were preferred to softening them in the shader.
+
+**The 3D view** (a map's 3D layout, "A Map's 3D Layout Is a Second Layout of the Same Points") is drawn by the same
+drawer on the same canvas: the positions, colours and layer bytes on the GPU are the 2D view's, and the points' 3D
+places are three more columns, uploaded the first time 3D is chosen. The points go through a camera
+(`frontend/lib/scatter-camera.ts`, plain arithmetic with unit tests). Its scene is measured in the 2D drawing's
+pixels at zoom 1, so a head-on camera can be put exactly where the 2D view has the map (`flatCamera`): switching
+views flies the points between their flat and their 3D places and the camera between the two views, and the map
+never jumps. The price of that measure is that a panel of another size has the layout elsewhere and of another
+size, so the 3D cameras are converted when the panel changes size (`cameraForSize`): the camera keeps looking at the
+same place of the layout from the same share of the distance that shows all of it. Zooming and turning go around the place under the pointer, taken at the depth of the nearest point
+drawn there (`depthUnder`, one pass over the points when a turn or a zoom begins, not a read of the picture), so one
+can go into a part of the cloud. The drawer shifts the camera's clip space to its own viewport, so a point is drawn at
+the canvas pixel that arithmetic gives: `frontend/e2e/embeddings-3d.spec.ts` checks the picture against it, and a
+selection drawn on the 3D view can be tested against the same numbers. There is no Canvas 2D fallback for 3D: without
+WebGL2 the 3D view cannot be chosen, and the switch says why.
 
 ### Scatter Data
 The scatter's points travel and are held as columns, never as an object a point. `POST /embeddings/query?format=bin` answers with a small JSON header and one typed column after another: sample ids, x, y, and, when the map is coloured by a field, that field's values (`_embeddings_binary_response`). The values are an index for each point into the header's list of the different values, each exactly as the JSON answer gives it; or, for a field the panel asks as numbers (`value_numbers`) whose every value is a number for certain, one float64 a point. One text that JavaScript and Python might read differently sends the whole column as the list again, so the panel's own rule for what counts as a number decides, as it does for a JSON answer. More than one include field and a patch map answer JSON.

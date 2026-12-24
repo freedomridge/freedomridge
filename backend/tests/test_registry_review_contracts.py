@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from backend.field_registry import FIELD_TYPES, field_stats
 from backend.routers import datasets, embeddings
+from backend.tests.map_answers import json_answer
 from backend.tests.statistics_helpers import run_refresh
 from backend.tests.test_field_registry_postgres import USER, ingest, registry_database
 
@@ -184,9 +185,11 @@ def test_inferred_tags_scatter_uses_metadata_unless_dataset_owns_column(registry
             sample_id,
         )
         await database.execute("INSERT INTO embedding_coordinates VALUES ($1, 'clip', 0, 0)", sample_id)
-        response = await embeddings.get_embeddings_post(
-            1,
-            embeddings.EmbeddingsRequest(include_fields=['inferred_tags'], sample_pct=100),
+        response = json_answer(
+            await embeddings.get_embeddings_post(
+                1,
+                embeddings.EmbeddingsRequest(include_fields=['inferred_tags'], sample_pct=100),
+            ),
         )
         assert 'metadata-label' in json.dumps(response)
         assert 'inferred_tags' not in await embeddings._array_field_names(1)

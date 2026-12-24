@@ -41,6 +41,29 @@ def test_a_query_whose_filter_holds_a_stale_lasso_warns_once_naming_the_map():
     assert fridge.StaleLassoWarning is StaleLassoWarning
 
 
+def test_a_region_on_a_map_with_no_3d_layout_warns_in_its_own_words():
+    """Not "drawn on an earlier layout... redraw it": the map has no 3D layout here, and the region selects nothing."""
+    region = {'field': 'clip', 'operator': 'embedding_region_3d', 'value': []}
+    client = client_answering(200, {'items': [], 'total': 0, 'maps_without_3d_layout': ['clip']})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        assert client.query_samples(7, filters=region)['total'] == 0
+    assert [type(w.message) for w in caught] == [StaleLassoWarning]
+    said = str(caught[0].message)
+    assert 'the clip map has no 3D layout here' in said and 'selects no samples' in said
+    assert 'earlier layout' not in said and caught[0].filename == __file__
+    # With a stale lasso in the same filter: one warning each.
+    both = client_answering(
+        200,
+        {'items': [], 'total': 0, 'stale_lassos': ['dino'], 'maps_without_3d_layout': ['clip']},
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        both.query_samples(7, filters=region)
+    assert ['earlier layout of the dino map' in str(w.message) for w in caught] == [True, False]
+    assert ['the clip map has no 3D layout here' in str(w.message) for w in caught] == [False, True]
+
+
 def test_a_tag_by_a_stale_lasso_warns_and_goes_ahead():
     client = client_answering(
         202,

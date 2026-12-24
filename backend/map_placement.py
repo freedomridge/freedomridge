@@ -1,4 +1,5 @@
-"""Placing new samples on maps (kind ``map_place``), from their nearest already-mapped neighbours.
+"""Placing new samples on maps (kind ``map_place``), from their nearest already-mapped neighbours: on the 2D map, and
+in the map's 3D layout where it has one.
 
 No map keeps a model. Each sample waiting in the projection queue of a field with a map (an
 ``embedding_viz_meta`` row with points: every whole-image map; patch maps are not placed) goes where the
@@ -8,17 +9,19 @@ sample goes to the densest group: the neighbour whose similarity-weighted map di
 smallest, then the similarity-weighted mean of the neighbours within twice their median distance from it
 (``place``). Measured against where UMAP put the same images, on Open Images (42k) and a 3.7M-image dataset,
 9 in 10 land within 1.0-1.3% of the map's width of UMAP's spot; a plain mean of the neighbours is two to four
-times worse there (docs/architecture/JOBS.md).
+times worse there (docs/architecture/JOBS.md). The sample's place in the map's 3D layout is found the same way, in
+the same write, from those of its neighbours that have a 3D place; with none it gets none.
 
 A scheduler (``schedule_placements``) queues one job per map with samples waiting, up to the newest one
 waiting then (its barrier), so a job ends even while ingest continues and the dataset's other maintenance
 work gets its turn. Each step places one batch: the lookups run in parallel, one batch of samples per
 connection, and the coordinates are written under the fence every map writer takes (``check_map_fence``).
-Nothing is placed while the map is being re-fitted, or while a full layout of it is being written
-(``placement_held_until``: the SDK's ``compute_visualization`` holds placement from before it fetches the vectors
-until it has ranked the new layout, renewing the hold as it goes). A batch looked up on a map that was replaced
-or held meanwhile is dropped (its samples stay queued, for the new map), and a sample another writer gave a
-place meanwhile keeps it.
+Nothing is placed while the map is being re-fitted, or while a full layout of it, 2D or 3D, is being written
+(``placement_held_until``: the SDK's ``compute_visualization`` and the server's own fits hold placement from
+before they read the vectors until the new layout is stored, renewing the hold as they go). Two fits of one map may
+run at once, each with its hold, so the end of one only shortens the hold (``release``) and the other's next
+renewal keeps it. A batch looked up on a map that was replaced or held meanwhile is dropped (its samples stay
+queued, for the new map), and a sample another writer gave a place meanwhile keeps it.
 """
 
 import asyncio
@@ -47,13 +50,19 @@ MAX_SCAN_TUPLES = 200_000
 # HOLD_RENEW_SECONDS): a script that dies holds placement up for at most this long.
 PLACEMENT_HOLD_SECONDS = 600
 HOLD_RENEW_SECONDS = 120
+# What is left of a hold once it is released: a little over one renewal. A map has one hold, and two fits of it may
+# run at once (its 2D layout by the SDK, its 3D layout by the server). Had the first to end cleared the hold, new
+# samples would be placed from the layout the other is still replacing until that one's next renewal; left this
+# long, the other renews first. The price is that new samples wait this long after every layout.
+RELEASE_GRACE_SECONDS = HOLD_RENEW_SECONDS + 60
 logger = logging.getLogger(__name__)
 
+# Each neighbour comes with its place on the 2D map and, where it has one, in the map's 3D layout.
 _LOOKUP = """
-SELECT q.sample_id, n.distance, n.x, n.y
+SELECT q.sample_id, n.distance, n.x, n.y, n.x3, n.y3, n.z3
 FROM embeddings q
 CROSS JOIN LATERAL (
-    SELECT e.vector::vector({dimension}) <=> q.vector::vector({dimension}) AS distance, c.x, c.y
+    SELECT e.vector::vector({dimension}) <=> q.vector::vector({dimension}) AS distance, c.x, c.y, c.x3, c.y3, c.z3
     FROM embeddings e
     JOIN embedding_coordinates c ON c.sample_id = e.sample_id AND c.field_name = e.field_name
     JOIN samples s ON s.dataset_id = e.dataset_id AND s.id = e.sample_id
@@ -76,7 +85,8 @@ def lookup_sql(dimension: int, *, exact: bool = False) -> str:
 
 
 def place(positions: np.ndarray, distances: np.ndarray) -> np.ndarray:
-    """Where a sample goes, from its neighbours' map positions (n, 2) and cosine distances (n,)."""
+    """Where a sample goes, from its neighbours' positions (n, 2 on the map; n, 3 in its 3D layout) and cosine
+    distances (n,). The same rule in both layouts, each by its own positions: the layouts are made apart."""
     weights = 1.0 / np.maximum(distances, 1e-6)
     gaps = np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=-1)
     centre = positions[np.argmin((gaps * weights[None, :]).sum(axis=1))]
@@ -86,7 +96,8 @@ def place(positions: np.ndarray, distances: np.ndarray) -> np.ndarray:
 
 
 async def _lookup(pool, sample_ids, field, dataset_id, dimension, *, exact=False):
-    """{sample_id: [(distance, x, y), ...]} for the samples, nearest first, from one connection."""
+    """{sample_id: [(distance, x, y, x3, y3, z3), ...]} for the samples, nearest first, from one connection; the
+    last three None for a neighbour with no place in the 3D layout."""
     async with pool.acquire(timeout=30) as connection, connection.transaction(readonly=True):
         await connection.execute("SELECT '[0]'::vector(1)")  # registers pgvector's settings on a new session
         await connection.execute(
@@ -105,7 +116,9 @@ async def _lookup(pool, sample_ids, field, dataset_id, dimension, *, exact=False
         )
     found: dict = {}
     for row in rows:
-        found.setdefault(row['sample_id'], []).append((row['distance'], row['x'], row['y']))
+        found.setdefault(row['sample_id'], []).append(
+            (row['distance'], row['x'], row['y'], row['x3'], row['y3'], row['z3']),
+        )
     return found
 
 
@@ -130,7 +143,10 @@ async def _neighbours(pool, sample_ids, field, dataset_id, dimension, lookups):
 # field without a map (no embedding_viz_meta row) has nothing placed on it, so nothing to hold.
 HOLD_SQL = """UPDATE embedding_viz_meta SET placement_held_until = clock_timestamp() + $3 * interval '1 second'
               WHERE dataset_id = $1 AND field_name = $2 RETURNING placement_held_until"""
-RELEASE_SQL = 'UPDATE embedding_viz_meta SET placement_held_until = NULL WHERE dataset_id = $1 AND field_name = $2'
+# A release never lengthens a hold, and makes none where there is none.
+RELEASE_SQL = """UPDATE embedding_viz_meta
+                 SET placement_held_until = LEAST(placement_held_until, clock_timestamp() + $3 * interval '1 second')
+                 WHERE dataset_id = $1 AND field_name = $2 AND placement_held_until IS NOT NULL"""
 
 
 async def hold(connection, dataset_id, field):
@@ -139,7 +155,31 @@ async def hold(connection, dataset_id, field):
 
 
 async def release(connection, dataset_id, field) -> None:
-    await connection.execute(RELEASE_SQL, dataset_id, field)
+    """End the caller's hold: placement goes on RELEASE_GRACE_SECONDS from now at the latest, unless another fit of
+    the map renews the hold before then."""
+    await connection.execute(RELEASE_SQL, dataset_id, field, RELEASE_GRACE_SECONDS)
+
+
+def renew_while_running(connection, dataset_id, field) -> asyncio.Task:
+    """Keep the hold the caller has just taken for as long as the caller runs (the task of its request): renewed
+    every HOLD_RENEW_SECONDS, as the SDK renews its own from a thread. A fit that outlasts one hold would otherwise
+    have new samples placed from the layout it is replacing. The renewing ends with the caller, however it ends;
+    the caller cancels the task returned here before it releases the hold, so no renewal comes after the release."""
+
+    async def renewing():
+        while True:
+            await asyncio.sleep(HOLD_RENEW_SECONDS)
+            try:
+                await hold(connection, dataset_id, field)
+            except Exception:
+                # Said, and tried again at the next turn: the hold lasts several renewals.
+                logger.exception('Could not renew the hold on placement of dataset %s, %s', dataset_id, field)
+
+    owner = asyncio.current_task()
+    renewer = asyncio.create_task(renewing())
+    if owner is not None:
+        owner.add_done_callback(lambda _: renewer.cancel())
+    return renewer
 
 
 async def _held(connection, dataset_id, field, *, lock=False) -> bool:
@@ -211,13 +251,17 @@ async def _measure(pool, job, lookups):
     found = await _neighbours(pool, matching, field, dataset_id, dimension, lookups) if matching else {}
     placed, versions, unplaced = [], [], 0
     for row in waiting:
-        neighbours = np.array(found.get(row['sample_id'], ()), dtype=np.float64).reshape(-1, 3)
-        neighbours = neighbours[np.isfinite(neighbours).all(axis=1)]  # a zero vector has no cosine distance
+        neighbours = np.array(found.get(row['sample_id'], ()), dtype=np.float64).reshape(-1, 6)
+        neighbours = neighbours[np.isfinite(neighbours[:, :3]).all(axis=1)]  # a zero vector has no cosine distance
         if not len(neighbours):
             unplaced += 1  # stays queued, for a later job (or a re-fit) to place
             continue
-        x, y = place(neighbours[:, 1:], neighbours[:, 0])
-        placed.append((row['sample_id'], float(x), float(y)))
+        x, y = place(neighbours[:, 1:3], neighbours[:, 0])
+        # In the map's 3D layout too, from the neighbours that have a place in it (None became NaN above). With none,
+        # the map has no 3D layout or none around this sample, and it gets no 3D place: the panel says so.
+        in_layout3 = neighbours[np.isfinite(neighbours[:, 3:]).all(axis=1)]
+        spot3 = [float(v) for v in place(in_layout3[:, 3:], in_layout3[:, 0])] if len(in_layout3) else [None] * 3
+        placed.append((row['sample_id'], float(x), float(y), *spot3))
         versions.append(row['vector_version'])
     return {
         'model_id': state['model_id'] if state else None,  # None: a map never re-fitted
@@ -273,14 +317,14 @@ def handler(pool, lookups: int = 1):
                 for row in await connection.fetch(
                     """SELECT sample_id FROM embedding_projection_pending
                        WHERE sample_id = ANY($1::int[]) AND field_name = $2 FOR SHARE SKIP LOCKED""",
-                    [sample_id for sample_id, _, _ in batch['placed']],
+                    [spot[0] for spot in batch['placed']],
                     field,
                 )
             }
             kept = [(spot, version) for spot, version in zip(batch['placed'], batch['versions']) if spot[0] in waiting]
             if not kept:
                 return
-            ids, xs, ys = zip(*(spot for spot, _ in kept))
+            ids, xs, ys, x3s, y3s, z3s = zip(*(spot for spot, _ in kept))
             status = await connection.execute(
                 SAVE_PROJECTED_COORDINATES,
                 list(ids),
@@ -289,6 +333,9 @@ def handler(pool, lookups: int = 1):
                 dataset_id,
                 field,
                 [version for _, version in kept],
+                list(x3s),
+                list(y3s),
+                list(z3s),
             )
             # Runs before the checkpoint is saved, in its transaction: count only what was written (a sample
             # whose vector changed since the lookup is skipped, and queued again).

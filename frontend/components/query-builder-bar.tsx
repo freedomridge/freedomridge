@@ -6,7 +6,7 @@ import { FilterStageEditor, FilterModeSwitch } from './filter-stage-editor';
 import { describeFilter, isAutoFilterLabel } from '@/lib/filter-utils';
 import { type DefaultView, defaultViewStages, isDefaultViewStage } from '@/lib/default-view';
 import { EXPIRED_SELECTION_TITLE, type ExpiredSelection, isConceptScoreStage, isLassoStage, isReadOnlyStage } from '@/lib/filter-query';
-import { STALE_LASSO_WARNING, STALE_LASSO_WARNING_IN_VIEW, staleLasso } from '@/lib/stale-lasso';
+import { REGION_3D_OPERATOR, lassoCount, lassoWarning, staleLasso } from '@/lib/stale-lasso';
 import { SEARCH_LIMIT_CHOICES, SEARCH_LIMIT_TITLE } from './find-similar';
 import { type RegionTest, regionChipLabel, regionTestOf, toggledRegionFilter } from '@/lib/regions';
 import * as Popover from '@radix-ui/react-popover';
@@ -35,6 +35,8 @@ interface QueryBuilderBarProps {
     onSearchLimit?: (limit: number) => void;
     // The dataset's map_layouts: a lasso chip drawn on an earlier layout of its map warns (lib/stale-lasso.ts).
     mapLayouts?: Record<string, string> | null;
+    // The dataset's map_layouts3: the same for a region drawn on a map's 3D view.
+    mapLayouts3?: Record<string, string> | null;
     // The filters came from a saved view the viewer may update: a stale lasso's chip says to, once redrawn.
     canUpdateView?: boolean;
 }
@@ -109,6 +111,7 @@ export function QueryBuilderBar({
     activeSearchId,
     onSearchLimit,
     mapLayouts,
+    mapLayouts3,
     canUpdateView = false,
 }: QueryBuilderBarProps) {
     const [editingIndex, setEditingIndex] = useState<number | null>(null);
@@ -171,6 +174,11 @@ export function QueryBuilderBar({
                     )}
                 </>
             );
+        }
+        if (stage.filter.operator === REGION_3D_OPERATOR) {
+            // Lassos drawn on the map's 3D view: each one narrowed the region.
+            const count = lassoCount(stage.filter);
+            return `Embeddings 3D region · ${stage.filter.field} map${count > 1 ? ` · ${count} lassos` : ''}`;
         }
         if (isLassoStage(stage)) {
             return `${stage.filter.operator === 'embedding_polygon_exclude' ? 'Exclude ' : ''}Embeddings region · ${stage.filter.field} map`;
@@ -298,8 +306,10 @@ export function QueryBuilderBar({
                 )}
                 {stages.map((stage, index) => {
                     const isReadOnly = isReadOnlyStage(stage);
-                    // A lasso drawn on an earlier layout of its map: it keeps filtering, and says so.
-                    const stale = isLassoStage(stage) && staleLasso(stage.filter, mapLayouts) !== null;
+                    // A lasso drawn on an earlier layout of its map: it keeps filtering, and says so. So does a region of
+                    // a 3D layout on a map that has none, in its own words: it selects nothing.
+                    const staleFound = isLassoStage(stage) ? staleLasso(stage.filter, mapLayouts, mapLayouts3) : null;
+                    const stale = staleFound !== null;
                     const region = regionTestOf(stage.filter);
 
                     const ChipContent = (
@@ -331,7 +341,7 @@ export function QueryBuilderBar({
                                     {isDefaultViewStage(stage, defaultView) && <span data-testid="default-view-star" className="mr-1 text-amber-300">★</span>}
                                 </RegionToggle>
                             )}
-                            {!region && <span className={`whitespace-nowrap truncate ${stage.metadata?.search || isLassoStage(stage) ? 'max-w-[360px]' : 'max-w-[200px]'}`} title={stale ? (canUpdateView ? STALE_LASSO_WARNING_IN_VIEW : STALE_LASSO_WARNING) : stage.description}>
+                            {!region && <span className={`whitespace-nowrap truncate ${stage.metadata?.search || isLassoStage(stage) ? 'max-w-[360px]' : 'max-w-[200px]'}`} title={staleFound ? lassoWarning(staleFound, mapLayouts3, canUpdateView) : stage.description}>
                                 {stage.type === 'map_region' && <span className="mr-1">🌍</span>}
                                 {stale && <span className="mr-1">⚠</span>}
                                 {isLassoStage(stage) && <span className="mr-1">⬡</span>}
@@ -375,8 +385,9 @@ export function QueryBuilderBar({
                         );
                     }
 
-                    if (isLassoStage(stage)) {
-                        // Toggle between embedding_polygon (include) and embedding_polygon_exclude, as a map region does
+                    if (isLassoStage(stage) && stage.filter.operator !== REGION_3D_OPERATOR) {
+                        // Toggle between embedding_polygon (include) and embedding_polygon_exclude, as a map region does.
+                        // A region of the 3D layout has no excluded form: its chip is not a toggle.
                         const isExclude = stage.filter.operator === 'embedding_polygon_exclude';
                         return (
                             <div key={index} className="cursor-pointer" onClick={() => {

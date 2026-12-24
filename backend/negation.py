@@ -31,6 +31,7 @@ without it holds no value for it (NULL), and its empty list is a value. So:
 - ('elements', field): the field is a list, empty or not (an element match, `match_elements`).
 - ('location',): the sample's own location (a place: `location within`, a drawn polygon, `geo_near`).
 - ('points', field): a point on that embedding field's map (a lasso).
+- ('places3', field): a place in that embedding field's 3D layout (a region of it, `embedding_region_3d`).
 - ('score', concept id): a score for the concept.
 
 `is empty` asks whether a field's value is a list that holds nothing, and `is not empty` is its NOT: a test of the
@@ -89,6 +90,8 @@ def empty_is_no_value(field: Any) -> bool:
 
 PLACES = {'geo_polygon', 'geo_polygon_exclude', 'geo_region', 'geo_region_exclude', 'geo_near'}
 LASSOS = {'embedding_polygon', 'embedding_polygon_exclude'}
+# A region of a map's 3D layout, cut out by lassos drawn on the 3D view.
+REGIONS_3D = {'embedding_region_3d'}
 CONCEPTS = {'concept_select', 'concept_exclude'}
 
 
@@ -137,6 +140,9 @@ def needs(node: Any, fields: Fields) -> list[Need]:
         elif operator in LASSOS:
             if isinstance(field, str):
                 found[('points', field)] = None
+        elif operator in REGIONS_3D:
+            if isinstance(field, str):
+                found[('places3', field)] = None
         elif operator in ELEMENT_MATCHES:
             if isinstance(field, str):
                 found[('elements', field)] = None

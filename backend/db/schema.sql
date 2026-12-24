@@ -504,9 +504,16 @@ CREATE TABLE IF NOT EXISTS embedding_coordinates (
     x DOUBLE PRECISION NOT NULL CHECK (x > '-Infinity'::float8 AND x < 'Infinity'::float8),
     y DOUBLE PRECISION NOT NULL CHECK (y > '-Infinity'::float8 AND y < 'Infinity'::float8),
     dataset_id INTEGER NOT NULL,  -- for the FK into the dataset's partition; filled from samples on insert (0021)
+    -- (0049) The point's place in the map's 3D layout: a second layout of the same points, fitted on its own. All
+    -- three, or none: none when the map has no 3D layout, or the point is not on it yet (a sample put on the 2D map
+    -- since). The 2D place above is what puts a point on the map; writing it leaves these alone, and the other way.
+    x3 DOUBLE PRECISION CHECK (x3 > '-Infinity'::float8 AND x3 < 'Infinity'::float8),
+    y3 DOUBLE PRECISION CHECK (y3 > '-Infinity'::float8 AND y3 < 'Infinity'::float8),
+    z3 DOUBLE PRECISION CHECK (z3 > '-Infinity'::float8 AND z3 < 'Infinity'::float8),
     PRIMARY KEY (sample_id, field_name),
     FOREIGN KEY (dataset_id, sample_id, field_name) REFERENCES embeddings(dataset_id, sample_id, field_name)
-        ON DELETE CASCADE
+        ON DELETE CASCADE,
+    CONSTRAINT embedding_coordinates_3d_whole CHECK ((x3 IS NULL) = (y3 IS NULL) AND (y3 IS NULL) = (z3 IS NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_embedding_coordinates_visualization
     ON embedding_coordinates(field_name, x, y, sample_id);
@@ -611,6 +618,13 @@ CREATE TABLE IF NOT EXISTS embedding_viz_rank (
     rank       INTEGER NOT NULL,
     x          REAL NOT NULL,
     y          REAL NOT NULL,
+    -- (0049) The point's 3D place too (embedding_coordinates.x3, y3, z3), so that the 3D view reads its points in
+    -- the same order from this narrow table. Not in the covering index: a view asks for them once, and reading
+    -- the table's rows for a whole map costs a second or two (measured on 3.7 million points), where a join to
+    -- embedding_coordinates costs six to twelve.
+    x3         REAL,
+    y3         REAL,
+    z3         REAL,
     PRIMARY KEY (dataset_id, field_name, sample_id)
 );
 -- Covering index: `dataset_id = ? AND field_name = ? AND rank < ?` → index-only scan
@@ -686,7 +700,7 @@ BEGIN
             RETURN 0;
         END IF;
 
-        INSERT INTO embedding_viz_rank (dataset_id, field_name, sample_id, rank, x, y)
+        INSERT INTO embedding_viz_rank (dataset_id, field_name, sample_id, rank, x, y, x3, y3, z3)
         SELECT p_dataset_id, p_field, e.sample_id,
                ROW_NUMBER() OVER (
                    PARTITION BY
@@ -694,7 +708,7 @@ BEGIN
                        LEAST(GREATEST(FLOOR((e.y - v_ymin) / NULLIF(v_ymax - v_ymin, 0) * g)::int, 0), g - 1)
                    ORDER BY random()
                ) - 1,
-               e.x, e.y
+               e.x, e.y, e.x3, e.y3, e.z3
           FROM embedding_coordinates e JOIN samples s ON e.sample_id = s.id
          WHERE s.dataset_id = p_dataset_id AND e.field_name = p_field AND e.x IS NOT NULL;
         GET DIAGNOSTICS v_n = ROW_COUNT;
@@ -819,6 +833,8 @@ CREATE TRIGGER trg_coordinates_skip_unchanged
 -- Keep embedding_viz_rank in step with coordinate writes (a move keeps its rank and marks coverage
 -- stale; a clear removes the rank row and decrements the count), on narrow tables only. An
 -- unranked field keeps its grid fallback until the next rank refresh.
+-- (0049) A point's 3D place is copied with its 2D one. The ranks are an even cover of the 2D map, so only a point
+-- that moved in 2D marks them stale: a write of 3D places alone (a map's 3D layout made or made again) does not.
 CREATE OR REPLACE FUNCTION coordinates_sync_viz_rank() RETURNS trigger AS $$
 BEGIN
     IF NULLIF(current_setting('fridge.deletion_dataset', TRUE), '') IS NOT NULL THEN
@@ -833,20 +849,22 @@ BEGIN
              ORDER BY 1) d;
     IF TG_OP = 'UPDATE' THEN
         EXECUTE $q$
-            UPDATE embedding_viz_rank r SET x = n.x, y = n.y
+            UPDATE embedding_viz_rank r SET x = n.x, y = n.y, x3 = n.x3, y3 = n.y3, z3 = n.z3
               FROM coordinate_new n JOIN samples s ON s.id = n.sample_id
              WHERE r.dataset_id = s.dataset_id AND r.field_name = n.field_name AND r.sample_id = n.sample_id$q$;
         EXECUTE $q$
             UPDATE embedding_viz_meta m SET rank_stale = TRUE
               FROM (SELECT DISTINCT s.dataset_id, n.field_name FROM coordinate_new n
-                    JOIN samples s ON s.id = n.sample_id) d
+                    JOIN coordinate_old o ON o.sample_id = n.sample_id AND o.field_name = n.field_name
+                    JOIN samples s ON s.id = n.sample_id
+                   WHERE (o.x, o.y) IS DISTINCT FROM (n.x, n.y)) d
              WHERE m.dataset_id = d.dataset_id AND m.field_name = d.field_name AND NOT m.rank_stale$q$;
     ELSE
         EXECUTE $q$
-            INSERT INTO embedding_viz_rank (dataset_id, field_name, sample_id, rank, x, y)
+            INSERT INTO embedding_viz_rank (dataset_id, field_name, sample_id, rank, x, y, x3, y3, z3)
             SELECT s.dataset_id, n.field_name, n.sample_id,
                    FLOOR(random() * GREATEST(m.total_points::double precision / GREATEST(m.occupied_cells, 1), 1.0))::int,
-                   n.x, n.y
+                   n.x, n.y, n.x3, n.y3, n.z3
               FROM coordinate_new n JOIN samples s ON s.id = n.sample_id
               JOIN embedding_viz_meta m ON m.dataset_id = s.dataset_id AND m.field_name = n.field_name
             ON CONFLICT (dataset_id, field_name, sample_id) DO NOTHING$q$;
@@ -862,7 +880,7 @@ CREATE TRIGGER trg_coordinates_insert
     AFTER INSERT ON embedding_coordinates REFERENCING NEW TABLE AS coordinate_new
     FOR EACH STATEMENT EXECUTE FUNCTION coordinates_sync_viz_rank();
 CREATE TRIGGER trg_coordinates_update
-    AFTER UPDATE ON embedding_coordinates REFERENCING NEW TABLE AS coordinate_new
+    AFTER UPDATE ON embedding_coordinates REFERENCING OLD TABLE AS coordinate_old NEW TABLE AS coordinate_new
     FOR EACH STATEMENT EXECUTE FUNCTION coordinates_sync_viz_rank();
 
 CREATE OR REPLACE FUNCTION coordinates_delete_viz_rank() RETURNS trigger AS $$
@@ -2875,8 +2893,14 @@ CREATE TABLE IF NOT EXISTS embedding_layouts (
     -- primary's read of it could see.
     pending_layout_id UUID,
     pending_txid BIGINT,
+    -- (0049) The id of the map's 3D layout, of its own: it changes each time the 3D layout is made again, and a new 2D
+    -- layout leaves it, as a new 3D layout leaves layout_id. NULL: the map has no 3D layout. A mirror holds the
+    -- primary's newer one in pending_layout3_id beside pending_layout_id, under the one pending_txid.
+    layout3_id UUID,
+    pending_layout3_id UUID,
     PRIMARY KEY (dataset_id, field_name),
-    CHECK ((pending_layout_id IS NULL) = (pending_txid IS NULL))
+    CONSTRAINT embedding_layouts_check
+        CHECK ((pending_txid IS NULL) = (pending_layout_id IS NULL AND pending_layout3_id IS NULL))
 );
 
 -- A new layout of a map, in the transaction that writes it. Its writers call it: POST /embeddings/reduce, a map
@@ -2893,6 +2917,23 @@ BEGIN
     INSERT INTO embedding_layouts (dataset_id, field_name, layout_id)
     VALUES (p_dataset_id, regexp_replace(p_field, '(_patch_\d+x\d+)_r\d+c\d+$', '\1'), made)
     ON CONFLICT (dataset_id, field_name) DO UPDATE SET layout_id = EXCLUDED.layout_id;
+    IF EXISTS (SELECT 1 FROM datasets WHERE id = p_dataset_id AND followed) THEN
+        INSERT INTO dataset_changes (dataset_id, kind) VALUES (p_dataset_id, 'maps');
+    END IF;
+    RETURN made;
+END;
+$$ LANGUAGE plpgsql;
+
+-- (0049) A new 3D layout of a map, in the transaction that writes it: its writers call it as the 2D layout's call
+-- bump_map_layout. The map's 2D layout id is left as it is (none, where the map was laid out before layouts had
+-- ids). A followed dataset logs a 'maps' change, so its followers read the new id with the map's state.
+CREATE OR REPLACE FUNCTION bump_map_layout3(p_dataset_id INTEGER, p_field TEXT) RETURNS UUID AS $$
+DECLARE
+    made UUID := gen_random_uuid();
+BEGIN
+    INSERT INTO embedding_layouts (dataset_id, field_name, layout3_id)
+    VALUES (p_dataset_id, regexp_replace(p_field, '(_patch_\d+x\d+)_r\d+c\d+$', '\1'), made)
+    ON CONFLICT (dataset_id, field_name) DO UPDATE SET layout3_id = EXCLUDED.layout3_id;
     IF EXISTS (SELECT 1 FROM datasets WHERE id = p_dataset_id AND followed) THEN
         INSERT INTO dataset_changes (dataset_id, kind) VALUES (p_dataset_id, 'maps');
     END IF;
@@ -4422,5 +4463,6 @@ INSERT INTO schema_migrations (filename) VALUES
     ('0045_list_columns_hold_never_set.sql'),
     ('0046_stored_values_fit.sql'),
     ('0047_background_lane.sql'),
-    ('0048_lane_order_index.sql')
+    ('0048_lane_order_index.sql'),
+    ('0049_map_layout_3d.sql')
 ON CONFLICT (filename) DO NOTHING;

@@ -633,7 +633,8 @@ shared with them and the public ones), by name: `slug`, `name`, `description` (c
 **`open_saved_view`** (`slug`): the saved view as a working view, as the app opens it (its stages, else its compiled
 filter): what `make_view` answers plus `"saved": {"slug", "name"}`, with the view's own `?view=` link. Each stage has
 its `text`, written again by the server, or `"text": null` and a `label` (`a shape drawn on the map`, `a lasso on the
-embedding map`, `a similarity search (50 samples)`, `picked samples (12 samples)`) for a stage with no text form or an
+embedding map`, `a region of the 3D embedding layout`, `a similarity search (50 samples)`, `picked samples (12
+samples)`) for a stage with no text form or an
 id list too long to show; never the words saved with the chip. A stage naming a concept the dataset no longer has is
 left out, as the app leaves it out, with a `note` naming it by its place and the concept's id. A stage that tests a
 private field for one of some values reads `serial = (a value kept from the assistant)` and still filters. A saved view

@@ -222,7 +222,7 @@ def test_missed_contended_schedule_keeps_the_real_reason(registry_database):
 @pytest.mark.parametrize('status', [404, 403, 500])
 def test_compute_visualization_tolerates_only_missing_map_state(monkeypatch, field, status):
     sdk, fit = sdk_fixture(monkeypatch)
-    fit.side_effect = lambda vectors, *args: (FakeModel(0), np.ones((len(vectors), 2)))
+    fit.side_effect = lambda vectors, *args, **named: (FakeModel(0), np.ones((len(vectors), 2)))
     sdk.client.get_map_state = Mock(side_effect=requests.HTTPError('map-state unavailable', response=response(status)))
     if status == 404:
         result = sdk.compute_visualization(field, 8)

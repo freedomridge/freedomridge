@@ -226,7 +226,7 @@ BEGIN
             RETURN 0;
         END IF;
 
-        INSERT INTO embedding_viz_rank (dataset_id, field_name, sample_id, rank, x, y)
+        INSERT INTO embedding_viz_rank (dataset_id, field_name, sample_id, rank, x, y, x3, y3, z3)
         SELECT p_dataset_id, p_field, e.sample_id,
                ROW_NUMBER() OVER (
                    PARTITION BY
@@ -234,7 +234,7 @@ BEGIN
                        LEAST(GREATEST(FLOOR((e.y - v_ymin) / NULLIF(v_ymax - v_ymin, 0) * g)::int, 0), g - 1)
                    ORDER BY random()
                ) - 1,
-               e.x, e.y
+               e.x, e.y, e.x3, e.y3, e.z3
           FROM embedding_coordinates e JOIN samples s ON e.sample_id = s.id
          WHERE s.dataset_id = p_dataset_id AND e.field_name = p_field AND e.x IS NOT NULL;
         GET DIAGNOSTICS v_n = ROW_COUNT;
@@ -352,20 +352,22 @@ BEGIN
              ORDER BY 1) d;
     IF TG_OP = 'UPDATE' THEN
         EXECUTE $q$
-            UPDATE embedding_viz_rank r SET x = n.x, y = n.y
+            UPDATE embedding_viz_rank r SET x = n.x, y = n.y, x3 = n.x3, y3 = n.y3, z3 = n.z3
               FROM coordinate_new n JOIN samples s ON s.id = n.sample_id
              WHERE r.dataset_id = s.dataset_id AND r.field_name = n.field_name AND r.sample_id = n.sample_id$q$;
         EXECUTE $q$
             UPDATE embedding_viz_meta m SET rank_stale = TRUE
               FROM (SELECT DISTINCT s.dataset_id, n.field_name FROM coordinate_new n
-                    JOIN samples s ON s.id = n.sample_id) d
+                    JOIN coordinate_old o ON o.sample_id = n.sample_id AND o.field_name = n.field_name
+                    JOIN samples s ON s.id = n.sample_id
+                   WHERE (o.x, o.y) IS DISTINCT FROM (n.x, n.y)) d
              WHERE m.dataset_id = d.dataset_id AND m.field_name = d.field_name AND NOT m.rank_stale$q$;
     ELSE
         EXECUTE $q$
-            INSERT INTO embedding_viz_rank (dataset_id, field_name, sample_id, rank, x, y)
+            INSERT INTO embedding_viz_rank (dataset_id, field_name, sample_id, rank, x, y, x3, y3, z3)
             SELECT s.dataset_id, n.field_name, n.sample_id,
                    FLOOR(random() * GREATEST(m.total_points::double precision / GREATEST(m.occupied_cells, 1), 1.0))::int,
-                   n.x, n.y
+                   n.x, n.y, n.x3, n.y3, n.z3
               FROM coordinate_new n JOIN samples s ON s.id = n.sample_id
               JOIN embedding_viz_meta m ON m.dataset_id = s.dataset_id AND m.field_name = n.field_name
             ON CONFLICT (dataset_id, field_name, sample_id) DO NOTHING$q$;
@@ -1444,6 +1446,20 @@ BEGIN
     INSERT INTO embedding_layouts (dataset_id, field_name, layout_id)
     VALUES (p_dataset_id, regexp_replace(p_field, '(_patch_\d+x\d+)_r\d+c\d+$', '\1'), made)
     ON CONFLICT (dataset_id, field_name) DO UPDATE SET layout_id = EXCLUDED.layout_id;
+    IF EXISTS (SELECT 1 FROM datasets WHERE id = p_dataset_id AND followed) THEN
+        INSERT INTO dataset_changes (dataset_id, kind) VALUES (p_dataset_id, 'maps');
+    END IF;
+    RETURN made;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION bump_map_layout3(p_dataset_id INTEGER, p_field TEXT) RETURNS UUID AS $$
+DECLARE
+    made UUID := gen_random_uuid();
+BEGIN
+    INSERT INTO embedding_layouts (dataset_id, field_name, layout3_id)
+    VALUES (p_dataset_id, regexp_replace(p_field, '(_patch_\d+x\d+)_r\d+c\d+$', '\1'), made)
+    ON CONFLICT (dataset_id, field_name) DO UPDATE SET layout3_id = EXCLUDED.layout3_id;
     IF EXISTS (SELECT 1 FROM datasets WHERE id = p_dataset_id AND followed) THEN
         INSERT INTO dataset_changes (dataset_id, kind) VALUES (p_dataset_id, 'maps');
     END IF;

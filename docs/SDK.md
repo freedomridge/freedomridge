@@ -2073,6 +2073,51 @@ through unchanged, and:
 Redraw the lasso in the app (and save the view again), or remove it. To make the warning an error:
 `warnings.simplefilter("error", fridge.StaleLassoWarning)`.
 
+A region of a map's 3D layout, cut out by lassos drawn on the embeddings panel's 3D view (`embedding_region_3d`), is
+the same with the map's other layout: it records `layout3_id`, the 3D layout it was drawn on, and is stale once
+that layout was made again (`compute_visualization(field, dims=3)`, or an upload that moves 3D places). The two
+layouts are made apart, so a new 2D layout leaves a 3D region as it was drawn, and a new 3D layout a lasso. Its
+value is a list of cuts, each `{"matrix": [16 numbers], "polygon": [[x, y], ...]}`: a lasso's outline on a screen
+from -1 to 1, with the matrix that takes a point's stored `x3, y3, z3` to that view's clip space. A sample is in the
+region when every cut's view draws its point inside that cut's outline: inside is what the outline goes around,
+however often, and an outline needs three different points (fewer is refused, 400). The app writes these; a server
+older than 3D layouts answers 400 for the operator.
+
+On a map that has no 3D layout a region selects no samples, whatever it records: no point there has a 3D place. That
+is a map on a mirror (a mirror does not carry its primary's 3D layout) and a map whose field was deleted. The
+server's answer then names the map under `maps_without_3d_layout` and the SDK issues a `fridge.StaleLassoWarning`
+that says so; a bulk delete by such a filter is refused with the same 409. Remove the region from the view, or draw
+it again in the app once the map has a 3D layout.
+
+### Deleting samples by a view
+
+```python
+ds.filter(batch="b7").delete_samples()      # or ds.delete_samples(view); ds.delete_samples([1, 2, 3]) for ids
+ds.delete_samples(ds.all())                 # every sample of the dataset
+```
+
+A view with no filter sends the filter `{}`, the only one that means every sample. Any other filter must be complete:
+the server refuses (400, raised as the usual `requests.HTTPError`) a delete by a filter with a condition that has no
+value, and its message names the condition. Two that a script meets when a variable came out empty:
+
+```python
+view.match(F("score") < threshold).delete_samples()     # threshold is None or ''
+view.exclude(F("id").is_in(keep)).delete_samples()      # keep is []
+```
+
+- No value is `None`, also inside a list (use `exists()` or `~F("label").exists()` to ask whether a sample has a value),
+  the empty text for `<`, `<=`, `>`, `>=` and `contains`, a threshold that is not a finite number (`NaN`, infinity), an
+  empty group of conditions, an empty filter inside a condition on an image's objects or an object's image, a place or a
+  lasso with no outline, and `geo_near` without its distance (a query by such a filter reads it as 1,000 km).
+- `F("label") == ""` is a comparison like any other, and so is `""` inside a list.
+- `is_in([])` by itself selects nothing: the delete goes ahead and deletes 0 samples. Turned around (`not_in([])`,
+  `exclude(F("id").is_in([]))`) it leaves nothing out, so it is refused.
+- A filter that is complete is never refused for what it selects, also when that is every sample.
+
+A selection the filter names (`in_selection`, made in the app) is looked up when the delete is asked for, wherever it
+stands in the filter: one that has expired is refused with 410, and one that is live is kept until the job is done with
+it. The same holds for a bulk tag or metadata edit of a dataset's own samples and for deleting a field's vectors.
+
 ### Deleting a field's vectors
 
 `delete_embeddings(field, sample_ids, *, wait=True, timeout=1800)` removes one embedding field's
@@ -2573,7 +2618,28 @@ dataset.compute_visualization(
 
 # Method: "umap" (default), "pca" (cheap/deterministic), or "tsne"
 dataset.compute_visualization(field_name="clip", method="pca")
+
+# The map's 3D layout, for the panel's 3D view: a second layout of the same points
+dataset.compute_visualization(field_name="clip", dims=3)
 ```
+
+`dims=3` fits a layout of its own in three dimensions, with the same settings and the same choices of
+`fit_sample_size` and `method`. It is independent of the 2D map: it does not move the map's points, and laying the
+map out again does not move it. A point is on a map by its 2D place, so the field needs its 2D map first
+(`compute_visualization(field)`, or it raises `ValueError` before reading any vector), and a sample that is not on
+the map gets no 3D place and is counted in the result's `not_on_map`. It is for a whole-image field, not a patch
+scale. `client.upload_coordinates3(dataset_id, field, [{"sample_id", "x3", "y3", "z3"}, ...])` stores 3D places
+computed elsewhere, under the same rules.
+`client.query_embeddings(dataset_id, field, include_3d=True)` reads a map's points back with their 3D places
+(`x3`, `y3`, `z3`, each `None` for a point that has none); its `layout3_id` names the 3D layout and changes when the
+layout is made again.
+The server places a new sample in the map's 3D layout as it places it on the 2D map, from its nearest mapped
+neighbours that have a 3D place. While a 3D layout is being fitted, placement on the map is held, as for a 2D fit:
+samples arriving meanwhile reach neither the 2D map nor the 3D layout until it is stored, and are then placed in
+both. A sample none of whose neighbours has a 3D place gets none until the layout is made again. A sample whose vector changes while the fit runs gets its place from the
+vector the fit read. Before it reads any vector, `dims=3` asks the server whether
+it may store a 3D layout, so a missing edit level or a server older than 3D layouts is said at once. For a map of up to 200,000 points the
+server can fit the 3D layout itself (`POST /embeddings/reduce` with `"dims": 3`).
 
 Managed maps change layout only through a re-fit. `compute_visualization` checks map state before
 fetching vectors or fitting and skips managed fields with a clear message; `compute_all` continues
@@ -2910,7 +2976,8 @@ class Dataset:
     def set_values(sample_ids: list[int], field: str, value: Any, *, wait=True, timeout=1800) -> int | Job
     # needs edit. Deleting an image deletes its object samples: the result's deleted_count counts the samples
     # targeted, objects_deleted the objects that went with their images. A bulk delete deletes an image's objects
-    # even when its filter or excluded_ids left them out, and counts them in objects_deleted.
+    # even when its filter or excluded_ids left them out, and counts them in objects_deleted. A view whose filter has
+    # a condition without a value is refused (400); see "Deleting samples by a view".
     def delete_samples(sample_ids, *, wait=True, timeout=1800) -> dict | Job
     # Objects with no image (docs/OBJECT_PATCH_VIEW.md): counts by kind, a view of them, and deleting the kinds named
     # (edit; by default only those whose image is gone; refused on a mirror)
@@ -2924,6 +2991,9 @@ class Dataset:
     # (a single Job for one batch). Completed batches stay applied if a later one fails.
     def set_values_per_sample(field: str, values_by_id: dict[int, Any], batch_size=5000, *, wait=True,
                               timeout=1800) -> int | Job | list[Job]
+    # A bulk delete never splits an image over two of its steps. One image that alone takes longer than a step stops
+    # the job, whose error names it: delete it with the single delete_sample(id) above, then resume the job
+    # (delete_samples([id]) is a bulk delete again and stops the same way).
     # A stopped (cancelled/failed) bulk job: client.resume_bulk_job(job_id) runs the rest;
     # client.discard_bulk_job(job_id) keeps completed chunks, never runs the rest and stops blocking revert.
 
@@ -2983,7 +3053,7 @@ class Dataset:
     def compute_patch_embeddings(model_name="openai/clip-vit-base-patch32", field_name="clip", scales=None,
                                  image_loader=None, batch_size=50, reduce=True, partition=None,
                                  total_partitions=None, num_threads=4) -> dict
-    def compute_visualization(field_name="clip", fit_sample_size="auto", method="umap") -> dict
+    def compute_visualization(field_name="clip", fit_sample_size="auto", method="umap", dims=2) -> dict
     def refresh_stats(*, wait=True, timeout=1800, force=False) -> dict | Job
 
     # List fields kept in a column of their own (array fields)

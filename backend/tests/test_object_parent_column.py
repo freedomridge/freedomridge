@@ -4,7 +4,6 @@ dataset, and is NULL otherwise and on every non-object, whichever is written fir
 fails because of it. Nothing reads it yet."""
 
 import os
-import time
 
 import asyncpg
 import pytest
@@ -314,57 +313,93 @@ def test_on_a_mirror_an_object_copied_before_its_image_is_linked_when_it_arrives
     registry_database(scenario)
 
 
-def test_ingest_throughput_is_unchanged(registry_database):
-    """Images, then objects naming them, added through add_samples with what this column adds to each write (its
-    triggers and its index) and without it, in turns. The image's side probes once per insert statement; an object's
-    own trigger reads its image by primary key."""
-    added = {
-        'trg_samples_parent_insert': 'TRIGGER trg_samples_parent_insert ON samples',
-        'trg_samples_parent_update': 'TRIGGER trg_samples_parent_update ON samples',
-        'trg_samples_children_insert': 'TRIGGER trg_samples_children_insert ON samples',
-        'trg_samples_children_update': 'TRIGGER trg_samples_children_update ON samples',
-        'idx_samples_dataset_parent': 'INDEX idx_samples_dataset_parent',
-    }
+INGESTED = 3000
+# The triggers whose function names parent_id and the indexes that use the column (as a key or in a predicate), read
+# from the catalog, so one a later change adds is counted with them.
+OF_THE_COLUMN = """
+    SELECT 'TRIGGER ' || t.tgname || ' ON samples'
+      FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+     WHERE t.tgrelid = 'samples'::regclass AND NOT t.tgisinternal AND p.prosrc ~ 'parent_id'
+    UNION ALL
+    SELECT DISTINCT 'INDEX ' || d.objid::regclass
+      FROM pg_depend d
+      JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid AND a.attname = 'parent_id'
+      JOIN pg_index i ON i.indexrelid = d.objid
+     WHERE d.classid = 'pg_class'::regclass AND d.refobjid = 'samples'::regclass"""
+# What the asking connection has done so far. The blocks (of tables and indexes, in memory or read) and the WAL records
+# are counted for it alone; the rows are those fetched from samples, this test's own table, which only it reads. WAL
+# records and not bytes: a checkpoint makes the next change of each page larger, whenever it comes.
+WORK_SO_FAR = """
+    SELECT (SELECT sum(hits + reads) FROM pg_stat_get_backend_io(pg_backend_pid()) WHERE object = 'relation')::bigint
+               AS "blocks touched",
+           wal_records AS "WAL records",
+           (SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables WHERE relid = 'samples'::regclass)
+               AS "rows of samples read"
+      FROM pg_stat_get_backend_wal(pg_backend_pid())"""
+# The most the column may add to each row written: what it takes, and half of one more. An image: its entry in
+# idx_samples_dataset_parent (2 blocks, 1 record); the statement's one probe finds no waiting object. An object: its
+# entry (the same), its image read by primary key (a row), and the parent key's check of that image, which reads it
+# again and locks it (a row and a record): 9 blocks in all.
+ALLOWED = {
+    'images': {'blocks touched': 2.5, 'WAL records': 1.5, 'rows of samples read': 0.5},
+    'objects': {'blocks touched': 9.5, 'WAL records': 2.5, 'rows of samples read': 2.5},
+}
+
+
+def ingest_work(registry_database, with_column):
+    """The work of adding images, then an object naming each, through add_samples, to a dataset that holds as many of
+    both: what the database did for it, and the statements sent. Without the column: without what it adds to a write."""
+    work: dict = {}
 
     async def scenario(database):
-        definitions = [
-            await database.fetchval(
-                """SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = $1 AND tgrelid = 'samples'::regclass
-                   UNION ALL SELECT indexdef FROM pg_indexes WHERE indexname = $1 AND schemaname = current_schema()""",
-                name,
-            )
-            for name in added
-        ]
-        await add(1, [(None, {}) for _ in range(500)], 's3://t/warm')
-        timings: dict = {'with': [], 'without': []}
-        for round_ in range(3):
-            for state in ('without', 'with') if round_ % 2 == 0 else ('with', 'without'):
-                if state == 'without':
-                    for target in added.values():
-                        await database.execute(f'DROP {target}')
-                prefix = f's3://t/{state}{round_}'
-                began = time.perf_counter()
-                await add(1, [(None, {'n': n}) for n in range(3000)], prefix + '-img')
-                images = time.perf_counter() - began
-                parents = await ids(database, 1, prefix + '-img')
-                began = time.perf_counter()
-                await add(1, [('object', {'parent_id': parent}) for parent in parents], prefix + '-obj')
-                timings[state].append((images, time.perf_counter() - began))
-                if state == 'without':
-                    for definition in definitions:
-                        await database.execute(definition)
-        best = {state: [min(run[part] for run in runs) for part in (0, 1)] for state, runs in timings.items()}
-        print(
-            '\n3,000 images, then 3,000 objects, through add_samples (best of 3, s): without the column '
-            f"{best['without'][0]:.3f} / {best['without'][1]:.3f}, with it {best['with'][0]:.3f} / "
-            f"{best['with'][1]:.3f}",
-        )
-        for part in (0, 1):
-            assert best['with'][part] < best['without'][part] * 1.25 + 0.2, timings
-        linked = "SELECT count(*) FROM samples WHERE media_type = 'object' AND parent_id IS NOT NULL"
-        assert await database.fetchval(linked) == 9000  # the objects added with it
+        # Autovacuum's ANALYZE would change the plans of one ingest and not of another.
+        await database.execute('ALTER TABLE samples SET (autovacuum_enabled = false)')
+        if not with_column:
+            for row in await database.fetch(OF_THE_COLUMN):
+                await database.execute(f'DROP {row[0]}')
+        sent: list = []
+        async with database.pool.acquire() as connection:  # the pool's one connection: the ingest's too
+            connection.add_query_logger(sent.append)
 
-    registry_database(scenario, pool_size=5)
+        async def so_far():
+            await database.execute('SELECT pg_stat_force_next_flush()')
+            return {**await database.fetchrow(WORK_SO_FAR), 'statements sent': len(sent)}
+
+        for round_ in ('fill', 'measured'):
+            parents: list = []
+            for part in ('images', 'objects'):
+                samples: list = [(None, {'n': n}) for n in range(INGESTED)]
+                if part == 'objects':
+                    samples = [('object', {'parent_id': parent}) for parent in parents]
+                before = await so_far()
+                parents = (await add(1, samples, f's3://t/{round_}-{part}'))['ids']
+                after = await so_far()
+                work[part] = {name: after[name] - before[name] for name in before}
+        linked = await database.fetchval("SELECT count(parent_id) FROM samples WHERE media_type = 'object'")
+        assert linked == (2 * INGESTED if with_column else 0)
+
+    registry_database(scenario, pool_size=1)
+    return work
+
+
+def test_ingest_throughput_is_unchanged(registry_database):
+    """Images, then objects naming them, added through add_samples with what this column adds to each write (its
+    triggers and its indexes) and without it. The image's side probes once per insert statement; an object's own trigger
+    reads its image by primary key. Measured by the work done and not by the time taken, which is the machine's: the
+    column adds to each row no more than ALLOWED says, and no statement."""
+    having, without = ingest_work(registry_database, True), ingest_work(registry_database, False)
+    # The app sends nothing for an object that it doesn't send for an image.
+    sent = {part: having[part]['statements sent'] for part in ALLOWED}
+    assert sent['objects'] == sent['images'], f'statements sent to add {INGESTED} of each: {sent}'
+    over = []
+    for part, allowed in ALLOWED.items():
+        for name, most in allowed.items():
+            added = (having[part][name] - without[part][name]) / INGESTED
+            line = f'{part}: {name}, {added:.2f} more a row with the column (at most {most})'
+            print(line)
+            if added > most:
+                over.append(line)
+    assert not over, f'{over}; with it {having}, without it {without}'
 
 
 def test_no_value_of_parent_id_fails_a_write(registry_database):

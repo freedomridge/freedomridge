@@ -388,7 +388,7 @@ A query takes at most 500 comparisons, and brackets and `NOT` nest at most 100 d
 
 ## What stays a chip
 
-These filters have no text form: regions drawn on the map, lassos, selections and similarity searches. Their values are ids, polygons or tokens rather than something to type. `format` returns `null` for each of them, and for a concept filter whose concept no longer exists, and they stay stages of their own. Their chips have no card: a click on a drawn map region, a lasso, a selection or a search toggles it between including and excluding what it holds. A named region (`location within "US-KS"`) has a text form, so it is a part like any other.
+These filters have no text form: regions drawn on the map, lassos (and the regions of a 3D layout that lassos cut out on the 3D view), selections and similarity searches. Their values are ids, polygons or tokens rather than something to type. `format` returns `null` for each of them, and for a concept filter whose concept no longer exists, and they stay stages of their own. Their chips have no card: a click on a drawn map region, a lasso, a selection or a search toggles it between including and excluding what it holds. A named region (`location within "US-KS"`) has a text form, so it is a part like any other.
 
 A concept's chip has no card either: its text is for links and for typing. A concept part on its own, in a link or in a filter card's text, makes the Concepts panel's chip (**Exclude:** or **Only:** and the concept's name), which the panel changes. So does a stage that is one concept test in a view saved by the SDK (`create_view(query=...)`) or the API, when the app opens that view. Inside a larger part it is one rule of that part's chip, which has a card.
 

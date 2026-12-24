@@ -275,11 +275,12 @@ def _parallel_queries(reducer):
             delattr(index, compiled)
 
 
-def fit_reducer(vectors, fit_sample_size, method="umap", timings=None):
+def fit_reducer(vectors, fit_sample_size, method="umap", timings=None, n_components=2):
     """Fit UMAP (or PCA) on all ``vectors`` or a random subset of ``fit_sample_size`` (-1 = all), then
     project the rest through the fitted model in batches, on all cores. Returns ``(reducer, coords)``
-    with one 2D row per input row; ``timings`` (a dict), if given, gets ``fit_seconds`` and
-    ``transform_seconds``. Shared by ``Dataset.compute_visualization`` and the scheduled map re-fit's
+    with one row of ``n_components`` numbers per input row: 2 for a map's 2D layout, 3 for its 3D one,
+    which is a fit of its own with the same settings. ``timings`` (a dict), if given, gets ``fit_seconds``
+    and ``transform_seconds``. Shared by ``Dataset.compute_visualization`` and the scheduled map re-fit's
     memory-capped child (``fridge.map_fit``)."""
     import time
 
@@ -300,7 +301,7 @@ def fit_reducer(vectors, fit_sample_size, method="umap", timings=None):
                 "umap-learn is required. Install with: pip install umap-learn (or: pip install \"freedomridge[all]\")",
             )
         reducer = umap.UMAP(
-            n_components=2,
+            n_components=n_components,
             n_neighbors=min(15, total - 1),
             min_dist=0.1,
             metric='cosine',
@@ -309,11 +310,11 @@ def fit_reducer(vectors, fit_sample_size, method="umap", timings=None):
     elif method == "pca":
         from sklearn.decomposition import PCA
 
-        reducer = PCA(n_components=2)
+        reducer = PCA(n_components=n_components)
     else:
         raise ValueError(f"Unknown visualization method: {method!r} (use 'umap', 'pca', or 'tsne')")
 
-    coords = np.empty((total, 2), dtype=np.float32)
+    coords = np.empty((total, n_components), dtype=np.float32)
     started = time.monotonic()
     if fit_sample_size == -1 or total <= fit_sample_size:
         print(f"Running {method.upper()} on all {total:,} vectors...")
@@ -3029,14 +3030,21 @@ class Dataset:
                 raise
             return {}
 
-    def compute_visualization(self, field_name="clip", fit_sample_size="auto", method="umap"):
-        """Compute 2D coordinates for embedding visualization.
+    def compute_visualization(self, field_name="clip", fit_sample_size="auto", method="umap", dims=2):
+        """Compute a layout of a field's embeddings for the Embeddings panel: the 2D map, or its 3D layout.
 
         Fetches vectors via API, reduces them locally, uploads coordinates back.
         Works over the network — no direct database connection needed.
         Managed maps are skipped before fetching vectors or fitting: run a scheduled re-fit to
         change their layout. New samples are placed on any map by the server, from their nearest mapped
         neighbours, so no model is kept.
+
+        ``dims=3`` fits a second layout of the same points, in three dimensions, for the panel's 3D view. It is
+        a fit of its own with the same settings: it does not move the 2D map, and laying the 2D map out again
+        does not move it. A point is on a map by its 2D place, so the field needs its 2D map first (this raises
+        ``ValueError`` otherwise), and a sample that is not on it is left out and counted in ``not_on_map``.
+        For a whole-image field only. A sample whose vector changes while the 3D layout is being fitted gets its
+        place from the vector the fit read: fit the 3D layout again to place it from the new one.
 
         Args:
             field_name: Embedding field name (default: "clip")
@@ -3046,17 +3054,23 @@ class Dataset:
                 — a big-memory host fits on more (better fidelity), up to all.
                 Pass an int to fix it, or -1 to fit on all. Ignored by t-SNE.
             method: "umap" (default), "pca" (cheap/deterministic), or "tsne".
+            dims: 2 (default) for the map, 3 for its 3D layout.
 
         Returns:
             Counts in total_embeddings, reduced (points placed), and fit_sample_size
             (resolved fit size), plus ranked (False when the coordinates were saved but
             the map's ranking failed), or skipped=True with reason='map_managed'.
+            With dims=3: dims, total_embeddings, reduced, not_on_map and fit_sample_size (a 3D layout
+            is not ranked: the map's ranks are its 2D layout's).
 
         Example:
             dataset.compute_visualization(field_name="embeddings_clip_vit_base32_torch")
+            dataset.compute_visualization(field_name="embeddings_clip_vit_base32_torch", dims=3)
         """
 
         method = method.lower()
+        if dims not in (2, 3):
+            raise ValueError(f"dims must be 2 (the map) or 3 (its 3D layout), not {dims!r}")
 
         tqdm: Any
         try:
@@ -3077,6 +3091,8 @@ class Dataset:
         # Condition on `tile_fields is not None` (not the bool alias) so the type narrows to list[str].
         fetch_fields = tile_fields if tile_fields is not None else [field_name]
         is_patch = tile_fields is not None
+        if dims == 3 and is_patch:
+            raise ValueError(f"A 3D layout is for a whole-image field, and '{field_name}' is a patch scale")
         for field in dict.fromkeys([field_name, *fetch_fields]):
             state = self._map_state(field)
             if state.get('managed') or state.get('model_id'):
@@ -3092,12 +3108,26 @@ class Dataset:
                     'reduced': 0,
                 }
 
-        # From before the vectors are read until the new layout is ranked, the server places no new sample on this
-        # map: those arriving meanwhile wait, and are placed on the new layout. Patch maps aren't placed.
-        with _PlacementHold(self.client, self._id, field_name, enabled=not is_patch) as hold:
-            return self._lay_out(field_name, fit_sample_size, method, fetch_fields, is_patch, tqdm, hold)
+        if dims == 3 and not self.client.query_embeddings(self._id, field=field_name, sample_pct=1).get('total'):
+            # Asked before the vectors are read and fitted, which is the long part.
+            raise ValueError(
+                f"'{field_name}' has no map yet. A 3D layout is a second layout of a map's points: "
+                f"run compute_visualization('{field_name}') first, then again with dims=3",
+            )
 
-    def _lay_out(self, field_name, fit_sample_size, method, fetch_fields, is_patch, tqdm, hold):
+        if dims == 3:
+            # The fit of a large map takes hours: a caller without the edit level, or a server older than 3D layouts,
+            # is refused now, by an upload of no places (403, 404), not after it.
+            self.client.upload_coordinates3(self._id, field_name, [])
+
+        # From before the vectors are read until the new layout is ranked, the server places no new sample on this
+        # map: those arriving meanwhile wait, and are placed on the new layout. A fit of the 3D layout holds it too: a
+        # sample is placed in both layouts at once, and one placed meanwhile would get its 3D place from the layout
+        # being replaced, and keep it in the new one. Patch maps aren't placed.
+        with _PlacementHold(self.client, self._id, field_name, enabled=not is_patch) as hold:
+            return self._lay_out(field_name, fit_sample_size, method, fetch_fields, is_patch, tqdm, hold, dims)
+
+    def _lay_out(self, field_name, fit_sample_size, method, fetch_fields, is_patch, tqdm, hold, dims=2):
         """compute_visualization's fetch, fit, upload and ranking of every vector of the field (or patch tiles)."""
         import numpy as np
 
@@ -3170,11 +3200,11 @@ class Dataset:
                 )
             print(f"Running t-SNE on {total:,} vectors...")
             perplexity = min(30, max(1, total - 1))  # must be < n_samples
-            all_coords_2d = TSNE(n_components=2, metric='cosine', init='pca', perplexity=perplexity).fit_transform(
+            all_coords_2d = TSNE(n_components=dims, metric='cosine', init='pca', perplexity=perplexity).fit_transform(
                 all_vectors_np,
             )
         else:
-            reducer, all_coords_2d = fit_reducer(all_vectors_np, fit_sample_size, method)
+            reducer, all_coords_2d = fit_reducer(all_vectors_np, fit_sample_size, method, n_components=dims)
 
         # Free the full vectors array
         del all_vectors_np
@@ -3186,9 +3216,49 @@ class Dataset:
             hold.ensure_held()
         except RuntimeError as error:
             raise RuntimeError(f"{error}; nothing was uploaded, and the map is unchanged: run it again") from None
-        print(f"Uploading {total:,} 2D coordinates...")
+        print(f"Uploading {total:,} {dims}D coordinates...")
         upload_batch = 5000
         pbar = tqdm(total=total, desc="Uploading") if tqdm else None
+
+        if dims == 3:
+            # The map's 3D layout: places for the points that are on the map. Its 2D places and its ranks stay.
+            not_on_map = 0
+            for i in range(0, total, upload_batch):
+                batch = [
+                    {
+                        "sample_id": int(all_ids[j]),
+                        "x3": float(all_coords_2d[j][0]),
+                        "y3": float(all_coords_2d[j][1]),
+                        "z3": float(all_coords_2d[j][2]),
+                    }
+                    for j in range(i, min(i + upload_batch, total))
+                ]
+                not_on_map += self.client.upload_coordinates3(self._id, field_name, batch, batch_size=len(batch))[
+                    "not_on_map"
+                ]
+                if pbar:
+                    pbar.update(len(batch))
+            if pbar:
+                pbar.close()
+            try:
+                hold.ensure_held()
+            except RuntimeError as error:
+                message = (
+                    f"{error} while the 3D places were uploaded: samples placed then may sit where the old 3D "
+                    f"layout had their neighbours. Run compute_visualization('{field_name}', dims=3) again"
+                )
+                print(f"  Warning: {message}")
+                warnings.warn(message, stacklevel=3)
+            if not_on_map:
+                print(f"  {not_on_map:,} samples are not on the map and have no 3D place: lay the map out first.")
+            print(f"Done! A 3D layout of {total - not_on_map:,} points.")
+            return {
+                "dims": 3,
+                "total_embeddings": total,
+                "reduced": total - not_on_map,
+                "not_on_map": not_on_map,
+                "fit_sample_size": total if method == "tsne" or fit_sample_size == -1 else min(total, fit_sample_size),
+            }
 
         if is_patch:
             # Coordinates are keyed by (field, sample_id), so group the jointly-reduced points by

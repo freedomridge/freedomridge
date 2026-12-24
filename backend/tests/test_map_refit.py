@@ -17,6 +17,7 @@ from backend.map_artifacts import LocalArtifactStore, model_key
 from backend.routers import embeddings
 from backend.tests import test_field_registry_postgres
 from backend.tests.lane_order_spec_helpers import compute_worker, slot_on_record
+from backend.tests.map_answers import json_answer
 from backend.tests.test_job_runner import make_worker
 
 registry_database = test_field_registry_postgres.registry_database
@@ -545,7 +546,7 @@ def test_publish_is_atomic_for_concurrent_readers(registry_database, tmp_path, m
         async def read():
             request = embeddings.EmbeddingsRequest(field=FIELD, sample_pct=100)
             while not done.is_set():
-                response = await embeddings.get_embeddings_post(1, request)
+                response = json_answer(await embeddings.get_embeddings_post(1, request))
                 xs = [point['x'] for point in response['points']]
                 assert len(xs) == response['total'] == 20000
                 kind = 'old' if max(xs) < -50 else 'new' if min(xs) > 900 else 'mixed'
@@ -572,7 +573,9 @@ def test_publish_is_atomic_for_concurrent_readers(registry_database, tmp_path, m
         await asyncio.gather(*readers)
         assert finished['state'] == 'succeeded'
         assert seen['old'] > 0 and seen['new'] >= 0
-        response = await embeddings.get_embeddings_post(1, embeddings.EmbeddingsRequest(field=FIELD, sample_pct=100))
+        response = json_answer(
+            await embeddings.get_embeddings_post(1, embeddings.EmbeddingsRequest(field=FIELD, sample_pct=100)),
+        )
         assert response['map_state']['model_id'] == finished['result']['model_id']
 
     registry_database(scenario)
@@ -587,11 +590,11 @@ def test_scatter_reports_the_map_in_json_and_binary_header(registry_database, tm
         monkeypatch.setattr(embeddings, 'db', database)
         await seed(database, n=30)
         request = embeddings.EmbeddingsRequest(field=FIELD, sample_pct=100)
-        assert (await embeddings.get_embeddings_post(1, request))['map_state'] is None
+        assert (json_answer(await embeddings.get_embeddings_post(1, request)))['map_state'] is None
         finished = await run_job(database, await submit(database), store)
         state = await map_state(database)
         expected = {'model_id': finished['result']['model_id'], 'refitted_at': state['refitted_at'].isoformat()}
-        assert (await embeddings.get_embeddings_post(1, request))['map_state'] == expected
+        assert (json_answer(await embeddings.get_embeddings_post(1, request)))['map_state'] == expected
         header, ids, xs, ys = _parse(bytes((await embeddings.get_embeddings_post(1, request, format='bin')).body))
         assert header['map_state'] == expected and len(ids) == 30
         public = await embeddings.get_map_state(1, FIELD, USER)

@@ -10,7 +10,7 @@ import { conceptNames, describeFilter, convertSimpleFiltersToComplex, stageOfFil
 import { filterHasConcept, missingConceptsNotice, sealedValuesNotice, withConceptChips, withoutMissingConcepts, withoutSealedValues } from '@/lib/filter-query';
 import { copyLink, datasetAddress, datasetLink, decodeStages, joinQueryParts, LinkError, mayBeText, UNKNOWN_WORKING_VIEW_NOTICE, type DatasetLink } from '@/lib/links';
 import { useToast } from '@/contexts/ToastContext';
-import { STALE_LASSO_WARNING, lassoFilter, lassoKey, staleLasso } from '@/lib/stale-lasso';
+import { lassoFilter, lassoKey, lassoWarning, regionWithoutLayout, staleLasso } from '@/lib/stale-lasso';
 import { type SourceView, mayUpdateView, sameStages, sourceOf } from '@/lib/source-view';
 import { defaultViewStages } from '@/lib/default-view';
 import { regionTests } from '@/lib/regions';
@@ -415,27 +415,31 @@ function DatasetPageContent() {
 
     // A lasso drawn on an earlier layout of its map (the dataset's map_layouts): its chip, applied or draft, warns, and
     // a toast says so once per lasso while the page is open. The lasso keeps filtering (lib/stale-lasso.ts).
+    // A region of a map's 3D layout (lassos drawn on the 3D view) is the same with the map's 3D layout (map_layouts3).
     const mapLayouts = dataset?.map_layouts;
+    const mapLayouts3 = dataset?.map_layouts3;
     const staleDraftLasso = useMemo(
-        () => currentEmbeddingRegion ? staleLasso(lassoFilter(currentEmbeddingRegion), mapLayouts) : null,
-        [currentEmbeddingRegion, mapLayouts],
+        () => currentEmbeddingRegion ? staleLasso(lassoFilter(currentEmbeddingRegion), mapLayouts, mapLayouts3) : null,
+        [currentEmbeddingRegion, mapLayouts, mapLayouts3],
     );
     // The grid's selection is picked from the filters as they are (Select All, or a page of them): with a stale lasso
-    // among them, the tag dialog says it may hold other samples than the lasso was drawn around.
+    // among them, the tag dialog says it may hold other samples than the lasso was drawn around. A region on a map
+    // with no 3D layout is not one of those: it takes no samples, and its chip and the toast say so.
     const staleSelectionLasso = useMemo(
-        () => viewStages.map((stage) => staleLasso(stage.filter, mapLayouts)).find(Boolean) ?? staleDraftLasso,
-        [viewStages, mapLayouts, staleDraftLasso],
+        () => [...viewStages.map((stage) => staleLasso(stage.filter, mapLayouts, mapLayouts3)), staleDraftLasso]
+            .find((lasso) => lasso && !regionWithoutLayout(lasso, mapLayouts3)) ?? null,
+        [viewStages, mapLayouts, mapLayouts3, staleDraftLasso],
     );
     const announcedLassos = useRef(new Set<string>());
     useEffect(() => {
-        for (const lasso of [...viewStages.map((stage) => staleLasso(stage.filter, mapLayouts)), staleDraftLasso]) {
+        for (const lasso of [...viewStages.map((stage) => staleLasso(stage.filter, mapLayouts, mapLayouts3)), staleDraftLasso]) {
             if (!lasso) continue;
             const key = lassoKey(datasetId, lasso);
             if (announcedLassos.current.has(key)) continue;
             announcedLassos.current.add(key);
-            addToast(`A lasso on the ${lasso.field} map: ${STALE_LASSO_WARNING}`, 'warning', 10000);
+            addToast(`A lasso on the ${lasso.field} map: ${lassoWarning(lasso, mapLayouts3)}`, 'warning', 10000);
         }
-    }, [viewStages, staleDraftLasso, mapLayouts, datasetId, addToast]);
+    }, [viewStages, staleDraftLasso, mapLayouts, mapLayouts3, datasetId, addToast]);
 
     const [activeOverlayFields, setActiveOverlayFields] = useState<string[]>([]);
 
@@ -1744,8 +1748,8 @@ function DatasetPageContent() {
                             {(currentEmbeddingRegion || (selectionSource === 'Embeddings' && brushedIds.length > 0)) && (
                                 <DraftChip
                                     tone={staleDraftLasso ? 'amber' : 'indigo'}
-                                    label="Embeddings region"
-                                    warning={staleDraftLasso ? STALE_LASSO_WARNING : undefined}
+                                    label={currentEmbeddingRegion?.cuts?.length ? 'Embeddings 3D region' : 'Embeddings region'}
+                                    warning={staleDraftLasso ? lassoWarning(staleDraftLasso, mapLayouts3) : undefined}
                                     onClear={() => { setCurrentEmbeddingRegion(null); setBrushedIds([]); }}
                                 />
                             )}
@@ -1899,6 +1903,7 @@ function DatasetPageContent() {
                     <QueryBuilderBar
                         stages={viewStages}
                         mapLayouts={dataset?.map_layouts}
+                        mapLayouts3={dataset?.map_layouts3}
                         canUpdateView={mayUpdateView(sourceView, user, can(level, 'edit'))}
                         expiredSelections={expiredSelections}
                         onRemoveExpired={(index) => setExpiredSelections(prev => prev.filter((_, i) => i !== index))}

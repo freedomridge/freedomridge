@@ -433,6 +433,7 @@ _NO_TEXT_FORM = (
     ('geo_polygon', 'a shape drawn on the map'),
     ('embedding_polygon_exclude', 'outside a lasso on the embedding map'),
     ('embedding_polygon', 'a lasso on the embedding map'),
+    ('embedding_region_3d', 'a region of the 3D embedding layout'),
     ('in_selection', 'picked samples (a temporary selection)'),
 )
 _BY_TYPE = {

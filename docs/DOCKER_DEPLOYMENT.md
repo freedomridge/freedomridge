@@ -337,6 +337,27 @@ in that same directory. Use curl with
 `--resolve` and `-k` only for that rehearsal. Normal production always uses the CA
 certificate. The HTTP redirect intentionally targets canonical HTTPS port 443.
 
+### The free-space check and the database login
+
+Before the writes that can be large (adding samples, embeddings, coordinates and hashes, bulk metadata edits,
+version snapshots and reverts, restoring an index, syncing a mirror, importing patches, loading region boundaries,
+re-fitting a map), the backend asks PostgreSQL how much room its data volume has left, and with too little it
+refuses the write with HTTP 507 rather than let a full disk stop the database part-way through. PostgreSQL has no
+SQL function for free space, so the check runs `df` on the database server, and only some logins may do that:
+
+- **A superuser login: the check runs.** This stack's login is one: `POSTGRES_USER` is the database image's own
+  superuser.
+- **Any other login, such as the application login of a managed PostgreSQL service: the check is skipped.** Writes
+  go on and none is refused for lack of room. Settings → System status shows it: the Database disk card reads
+  UNKNOWN and says that free space can't be read.
+
+A login that is not a superuser but holds `pg_read_all_settings` and `pg_execute_server_program` (and the TEMP right
+on the database, which logins have by default) runs the check too. Do not grant `pg_execute_server_program` for
+the check's sake: it lets the application's login run any program on the database host as the server's
+operating-system user, which is close to a superuser. With a login for which the check is skipped, leave the login
+as it is and watch the database's free disk with the host's own alarm or your provider's, because Freedom Ridge will
+not refuse a write when that disk runs out of room.
+
 ## Your own web server in front
 
 The bundled nginx sends `/api/` and `/mcp` to the backend and everything else to the frontend. If you keep your own
