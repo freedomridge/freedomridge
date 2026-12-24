@@ -171,6 +171,10 @@ should decide once what it changes.
   timed out although it went through.** It happens in a dataset uploaded shortly before, whose table the database has
   not analysed yet; once it has, the same revert takes seconds. If a revert times out, look at the dataset's versions
   before trying again: it may have completed.
+- **Don't revert a dataset while uploads into it are running.** An image whose upload finishes just as a revert to a
+  version begins can be missed by it: it stays in the dataset, but is not in the automatic snapshot made before the
+  revert, and undoing the revert then deletes it. Stop the uploads first. If it has happened, make a version before you
+  undo.
 
 ## 3.3.0 (2026-12-22)
 
