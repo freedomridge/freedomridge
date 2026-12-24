@@ -5104,6 +5104,10 @@ _GRID_KINDS = {('=', 'object'): 'object', ('!=', 'object'): 'image'}
 # its own holds where it has none, but such a list is no field of the record (_record_name).
 _HOLD_WITH_VALUE = {'=', 'in', 'contains', 'is_not_null', 'exists', 'match_elements', 'elem_match', 'is_empty'}
 _RANGE_OPS = {'<', '<=', '>', '>='}
+# The operators a condition is complete without a value for: whether the row has one, whether its list is empty, and the
+# objects with no image (of every kind, when it names none). Every other operator needs a value, and so does one added
+# later until it is named here: a bulk delete by a condition that lacks it is refused (bulk_jobs._require_complete).
+COMPLETE_WITHOUT_VALUE = frozenset({*assistant_guard.PRESENCE, *negation.EMPTINESS, unlinked_objects.OPERATOR})
 
 
 def _kind_test(node: Any) -> Optional[str]:
@@ -6644,7 +6648,7 @@ def _compile_filter_node(
         # coverage warning and its filter agree.
         # (`location` also takes the geo operators, handled further down.)
         derived = _derived_field(field)
-        presence = op in ('exists', 'not_exists', 'is_not_null', 'is_null')
+        presence = op in assistant_guard.PRESENCE
         if derived is not None and (presence or field != 'location'):
             if not presence:
                 raise HTTPException(status_code=400, detail=f"'{field}' supports only exists / not_exists")
@@ -9696,6 +9700,14 @@ PER_SAMPLE_SYNC_LIMIT = 5000
 
 @router.post('/datasets/{id}/samples/bulk-delete', dependencies=[Depends(require_dataset_access)])
 async def bulk_delete_samples(id: int, request: BulkTargetRequest, user: dict = Depends(require_level('edit'))):
+    """Delete a captured target's samples, as a resumable bulk job: ``sample_ids``, a ``selection_token`` or
+    ``filters``, less ``excluded_ids``. Deleting an image deletes its object samples.
+
+    ``filters: {}`` is how to ask for every sample. Any other filter must be complete: one with a condition that has no
+    value where its operator needs one, an empty group, or an empty list turned around by a NOT is refused (400, naming
+    the condition), as it would delete every sample or compare nothing. A filter that names a selection that has
+    expired, at any depth, is refused too (410).
+    """
     if not request.sample_ids and not request.selection_token and request.filters is None:
         raise HTTPException(400, 'Provide sample_ids, selection_token, or filters ({} for all samples)')
     return await _bulk_response(id, user, 'delete', request.model_dump())

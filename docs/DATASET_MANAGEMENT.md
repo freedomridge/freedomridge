@@ -609,6 +609,13 @@ delete answers `objects_deleted`, and a bulk delete's result has `deleted_count`
 `objects_deleted` (the objects that went with their images). The SDK's `Dataset.delete_sample()` and
 `Dataset.delete_samples()` return the same.
 
+`"filters": {}` is how to ask for every sample. Any other filter must be complete: a bulk delete by a filter with a
+condition that has no value where its operator needs one (`score < null`, `filepath contains ""`), an empty group, or
+an empty list turned around by a NOT (`id not in []`) is refused with 400, in words that name the condition, and nothing
+is deleted ([which values count](SDK.md#deleting-samples-by-a-view)). A filter that names a selection that has expired,
+inside a test of an image's objects or an object's image too, is refused with 410 by a bulk delete, a bulk tag or
+metadata edit of a dataset's own samples, and a delete of a field's vectors.
+
 Object samples left with no image (their image never came, or was deleted on a release before deletes took the
 objects) are found with `POST /api/datasets/{id}/objects/unlinked` and deleted, a kind at a time, with
 `POST /api/datasets/{id}/objects/unlinked/delete` ([Object view](OBJECT_PATCH_VIEW.md)).

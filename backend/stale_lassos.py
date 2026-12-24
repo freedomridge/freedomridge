@@ -38,7 +38,8 @@ def _recorded(node: Any, operators: tuple, key: str) -> list[tuple[str, Optional
     if not isinstance(node, dict):
         return []
     found = []
-    if node.get('operator') in operators and isinstance(node.get('field'), str):
+    # The operator in any case, as the compiler reads it.
+    if str(node.get('operator', '')).lower() in operators and isinstance(node.get('field'), str):
         recorded = node.get(key)
         found.append((node['field'], recorded if isinstance(recorded, str) else None))
     for child in node.get('filters') or []:

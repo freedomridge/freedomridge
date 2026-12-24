@@ -83,6 +83,18 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   nothing was wrong. Not covered: a list of ids sent together with such a filter, which only a direct call of the
   endpoint or of `client.bulk_delete_samples` can do, and a filter on objects that looks at the other objects of their
   image ([Bulk view mutations](docs/architecture/JOBS.md#bulk-view-mutations)).
+- **A bulk delete no longer deletes every sample because something in its filter came out empty.** A condition without
+  a value was read as "every sample", and the job said it had succeeded. A script met it when a variable was empty:
+  `view.match(F('score') < threshold).delete_samples()` with a threshold of `None`, or
+  `view.exclude(F('id').is_in(keep)).delete_samples()` with an empty `keep`, emptied the dataset. The server now answers
+  400, names the condition and deletes nothing. The empty filter `{}` (a view with no filter) still means every sample,
+  and `is_in([])` by itself still deletes nothing ([which values count](docs/SDK.md#deleting-samples-by-a-view)).
+  An expired selection inside another test did the same: a delete of "images with no object in this selection" took
+  every image once the selection was two hours old. A bulk delete, tag or metadata edit of a dataset's own samples, and
+  a delete of a field's vectors, is now refused (410) when its filter names an expired selection, inside another test
+  too, and a live one is kept until the job is done with it.
+  Not covered yet: tagging or setting values by a filter with an empty condition still changes every sample, and a
+  mirror's tag edit by a filter does not check its selections.
 - **A lasso on the embeddings map that crosses itself selects the same points on the page and on the server.** The
   panel counted how often the outline is crossed (odd meant inside) and the server how often it goes around a point,
   so for the middle of a star drawn in one stroke, or any loop gone around twice, the panel left the points out and

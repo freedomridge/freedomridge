@@ -1,5 +1,6 @@
 """Finite view mutations. A cancelled job retains its committed prefix and frozen target."""
 
+import math
 import re
 import time
 from contextlib import suppress
@@ -7,8 +8,9 @@ from datetime import datetime
 
 from fastapi import HTTPException
 
-from . import field_kinds, field_types, image_metrics, job_queue, local_writes, stale_lassos
+from . import field_kinds, field_types, image_metrics, job_queue, local_writes, negation, stale_lassos
 from .api_errors import CodedHTTPException
+from .assistant.guard import SUB_FILTERS
 from .diskspace import INGEST_ROW_BYTES, require_free_space
 from .field_registry import (
     LOCAL_PREFIX,
@@ -34,6 +36,11 @@ BATCH_SIZE = 1000
 STAGE_BATCH_SIZE = 50000
 POLICY = job_queue.JobPolicy(max_unit_seconds=15, max_failures=5, retry_seconds=2)
 _SAMPLE_IDS = range(-(2**31), 2**31)
+# The operators the empty text is no value for (_require_complete): the compiler reads such a range as every sample,
+# every text contains it, and it names no selection. For `=`, `!=` and inside a list it is a value: "the samples whose
+# label is ''" is a comparison like any other.
+_NO_EMPTY_TEXT = frozenset({'<', '<=', '>', '>=', 'contains', 'in_selection'})
+_NOT_IN = frozenset(op for op, of in (negation.NEGATIONS | negation.LABEL_NEGATIONS).items() if of == 'in')
 
 
 def _count_key(operation):
@@ -130,12 +137,93 @@ async def require_no_pending_bulk(connection, dataset_id, *, fields_only=False):
 
 
 def selection_tokens(node):
+    """The selections a filter names, at any depth: in its groups, and in a filter an operator holds as its value (an
+    image's objects, an object's image). The operator is read in any case, as the compiler reads it. A `filters` that
+    is no list is refused (400): the compiler reads any node with `filters` as a group, and one with nothing in it as
+    every sample."""
     if not isinstance(node, dict):
         return set()
-    tokens = {node['value']} if node.get('operator') == 'in_selection' and isinstance(node.get('value'), str) else set()
-    for child in node.get('filters', []):
+    children, value = node.get('filters', []), node.get('value')
+    if not isinstance(children, list):
+        raise HTTPException(400, "Invalid filter node: 'filters' must be a list of conditions")
+    named = str(node.get('operator', '')).lower() == 'in_selection' and isinstance(value, str)
+    tokens = {value} if named else set()
+    for child in [*children, value]:
         tokens.update(selection_tokens(child))
     return tokens
+
+
+def _not_finite(values):
+    return any(isinstance(value, float) and not math.isfinite(value) for value in values)
+
+
+def _require_complete(filters, dataset_id, array_columns):
+    """400 for the filter of a delete when a condition of it, at any depth, has no value where its operator needs one:
+    a threshold or a list that came out empty in a script. The compiler reads most of these as every sample (a card of
+    the page that is not filled in yet), and a NOT turns the others into every sample. Which operators need no value is
+    the compiler's own set (datasets.COMPLETE_WITHOUT_VALUE), and whatever it compiles alone to a bare TRUE or FALSE
+    compares nothing. `in` an empty list selects nothing, which a script with nothing to delete may ask; under an odd
+    number of NOTs (`turned`) it selects everything."""
+    from .routers import datasets
+
+    def incomplete(node, turned=False, element=False):
+        """What the first incomplete condition of `node` lacks, in words, or None. `element`: `node` is asked of each
+        element of a list, whose compiler (_parse_element_filter) reads only a node with `logic` as a group."""
+        if not isinstance(node, dict):
+            return f'{datasets._shown(node)} is no condition'
+        if 'logic' in node or ('filters' in node and not element):
+            logic, children = str(node.get('logic', 'AND')).upper(), node.get('filters')
+            if not children:
+                return f'A group of conditions ({logic}) is empty'
+            turned = turned != (logic == 'NOT')
+            return next(filter(None, (incomplete(child, turned, element) for child in children)), None)
+        value, operator = node.get('value'), str(node.get('operator', '=')).lower()
+        condition = f"The condition '{node.get('field')} {node.get('operator', '=')}'"
+        if operator in datasets.COMPLETE_WITHOUT_VALUE:
+            return None
+        if value is None or (isinstance(value, list) and any(item is None for item in value)):
+            lacks = 'has no value' if value is None else 'has an empty value (null) in its list'
+            return f'{condition} {lacks}. To ask whether a sample has a value for a field, use exists or not_exists'
+        if value == '' and operator in _NO_EMPTY_TEXT:
+            return f'{condition} has an empty text for its value'
+        a_range = operator in datasets._RANGE_OPS
+        no_number = f'{condition} has a value that is not a finite number (NaN or infinity)'
+        if a_range and _not_finite([value]):
+            return no_number
+        if operator == 'geo_near' and isinstance(value, dict) and value.get('max_distance') is None:
+            # The compiler takes 1,000 km for it, which holds every sample of most datasets.
+            return f'{condition} has no distance (max_distance, in metres)'
+        if operator in negation.ELEMENT_MATCHES or operator in SUB_FILTERS:
+            if not value or not isinstance(value, dict):
+                return f'{condition} has no filter for its value'
+            return incomplete(value, turned, operator in negation.ELEMENT_MATCHES)
+        if value == [] and operator in ('in', *_NOT_IN):
+            turned = turned or operator in _NOT_IN
+            return f'{condition} has an empty list, turned around by a NOT: it leaves nothing out' if turned else None
+        args: list = []
+        sql, _ = (
+            datasets._parse_element_filter(node, args, 1)
+            if element
+            else datasets._compile_filter_node(
+                node,
+                args,
+                1,
+                dataset_id=dataset_id,
+                array_columns=array_columns,
+                concepts=set(),
+            )
+        )
+        if a_range and _not_finite(args):  # a text the compiler compares as that number
+            return no_number
+        return f'{condition} has a value that compares nothing' if sql.strip('() ') in ('TRUE', 'FALSE') else None
+
+    lacking = incomplete(filters)
+    if lacking:
+        raise HTTPException(
+            400,
+            f'The filter is not complete, so nothing is deleted. {lacking}. Complete the condition or take it out; to '
+            'delete every sample of the dataset, send the filter {}',
+        )
 
 
 async def submit(pool, dataset_id, user_id, operation, payload):
@@ -149,6 +237,10 @@ async def submit(pool, dataset_id, user_id, operation, payload):
         ids = list(patches)
     named = payload.get('filters') is None and not payload.get('selection_token')  # the samples, by their ids
     node = payload.get('filters') or {}
+    tokens = selection_tokens(node)
+    if operation == 'delete' and node:
+        # Only filters == {} deletes every sample without saying so in a condition.
+        _require_complete(node, dataset_id, await datasets.get_dataset_array_columns(dataset_id))
     id_filter = node.get('field') == 'id' and node.get('operator') == 'in' and not {'filters', 'logic'} & node.keys()
     if id_filter:
         values = node.get('value', [])
@@ -164,7 +256,6 @@ async def submit(pool, dataset_id, user_id, operation, payload):
         payload['filters'] = None
     ids = list(dict.fromkeys(ids))
     _require_sample_ids(ids)
-    tokens = selection_tokens(payload.get('filters'))
     if payload.get('selection_token'):
         tokens.add(payload['selection_token'])
     # A concept that isn't the dataset's is refused now, not when the first unit runs.

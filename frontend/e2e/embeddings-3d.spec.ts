@@ -88,6 +88,21 @@ test.afterAll(async () => {
     for (const id of [spaceId, flatId, lostId]) if (id) await deleteDatasetAndWait(cookie, id, 120_000);
 });
 
+// None of these tests is about jobs. The dataset's jobs bar appears above the panels when the page next asks for the
+// dataset's active jobs (every 5 s) and takes its height from the canvas. In the middle of a lasso that left a test
+// reckoning with a size the page no longer had: a new dataset's background job was still waiting, on a loaded
+// machine. So the page is told of no job waiting or running, whatever the server has; the rest of the answer (what
+// the fields are made of, the last statistics run) is the server's own.
+test.beforeEach(async ({ page }) => {
+    await page.route('**/api/datasets/*/jobs/active?*', async route => {
+        // Asked every 5 s, so one is often on its way when a test ends: then there is nobody left to answer.
+        const response = await route.fetch().catch(() => null);
+        if (!response) return;
+        const answer = { ...(await response.json()), running: [], resuming: [], waiting: [], next_cursor: null };
+        await route.fulfill({ response, json: answer }).catch(() => undefined);
+    });
+});
+
 const near = (colour: number[], wanted: number[]) => colour.every((channel, i) => Math.abs(channel - wanted[i]) <= 3);
 // A plain point in the 3D view: the panel's blue, dimmed by its depth to no less than a third of itself.
 const blue = (colour: number[]) => {
@@ -98,6 +113,39 @@ const size = async (canvas: Locator) => {
     const box = (await canvas.boundingBox())!;
     return { width: box.width, height: box.height };
 };
+type Box = { x: number; y: number; width: number; height: number };
+const sameBox = (a: Box, b: Box) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+// The canvas's place and size once they have stopped changing: the page around the canvas is laid out again when a
+// selection is shown or cleared, and a size read too early is not the one the next lasso is drawn on.
+async function stillBox(page: Page, canvas: Locator): Promise<Box> {
+    let box = (await canvas.boundingBox())!;
+    for (let same = 0, reads = 0; same < 3; reads++) {
+        expect(reads, 'the canvas kept changing its place or size').toBeLessThan(80);
+        await page.waitForTimeout(150);
+        const now = (await canvas.boundingBox())!;
+        same = sameBox(now, box) ? same + 1 : 0;
+        box = now;
+    }
+    return box;
+}
+// A lasso around a box of the canvas (canvas px: left, top, right, bottom), with Shift held; the outline it makes.
+// The canvas must still be where and as large as it was when the outline was begun: the page takes the selection
+// with the size it has when the mouse is let go, and a count reckoned for another size says nothing about the page.
+// It is looked at before the mouse is let go: the page then shows the selection and is laid out again for it, which
+// may rightly change the canvas, and that is what stillBox waits for.
+async function drawLasso(page: Page, canvas: Locator, [left, top, right, bottom]: number[]) {
+    const box = (await canvas.boundingBox())!;
+    const corners = [[left, top], [right, top], [right, bottom], [left, bottom]].map(([x, y]) => [Math.round(box.x + x), Math.round(box.y + y)]);
+    await page.keyboard.down('Shift');
+    await page.mouse.move(corners[0][0], corners[0][1]);
+    await page.mouse.down();
+    for (const [x, y] of [...corners.slice(1), corners[0]]) await page.mouse.move(x, y, { steps: 8 });
+    const drawnOn = (await canvas.boundingBox())!;
+    await page.mouse.up();
+    await page.keyboard.up('Shift');
+    expect(drawnOn, 'the canvas moved or changed size while a lasso was drawn').toEqual(box);
+    return corners.map(([x, y]) => ({ x: x - box.x, y: y - box.y }));
+}
 // Where the camera puts each point of the 3D layout on a canvas of this size.
 function drawnAt(camera: ScatterCamera, width: number, height: number): number[][] {
     const matrix = cameraMatrix(camera, width, height), frame = sceneFrame(width, height);
@@ -344,24 +392,14 @@ test('lassos on the 3D view: each narrows the selection to what is inside all of
     await page.getByTestId('embeddings-view-3d').click();
     await expect(canvas).toHaveAttribute('data-view', '3d', { timeout: 15_000 });
     await expect(page.getByTestId('embeddings-hint')).toContainText('Shift+Drag to lasso, again to narrow');
-    let { width, height } = await size(canvas);
+    let { width, height } = await stillBox(page, canvas);
     let camera = wholeCamera(width, height, REACH);
     // The layout as it is stored, for the cuts: each axis from 0 to 10, framed about 5 to a tenth.
     const STORED = { middle: [5, 5, 5], scale: 1 / 10 };
     const selected = page.getByTestId('embeddings-selected-text');
 
     // A lasso around everything left of `split` (canvas px), top to bottom, with Shift held; the outline it makes.
-    const lassoLeftOf = async (split: number) => {
-        const box = (await canvas.boundingBox())!;
-        const corners = [[2, 2], [split, 2], [split, height - 2], [2, height - 2]].map(([x, y]) => [Math.round(box.x + x), Math.round(box.y + y)]);
-        await page.keyboard.down('Shift');
-        await page.mouse.move(corners[0][0], corners[0][1]);
-        await page.mouse.down();
-        for (const [x, y] of [...corners.slice(1), corners[0]]) await page.mouse.move(x, y, { steps: 8 });
-        await page.mouse.up();
-        await page.keyboard.up('Shift');
-        return corners.map(([x, y]) => ({ x: x - box.x, y: y - box.y }));
-    };
+    const lassoLeftOf = (split: number) => drawLasso(page, canvas, [2, 2, split, height - 2]);
     // Where to split so that the lasso takes `keep` of the points in `among`, well clear of every point.
     const splitFor = (among: number[], keep: number) => {
         const xs = among.map(i => drawnAt(camera, width, height)[i][0]).sort((a, b) => a - b);
@@ -371,8 +409,7 @@ test('lassos on the 3D view: each narrows the selection to what is inside all of
     const inside = (cuts: RegionCut[]) => SPACE.map((_, i) => i).filter(i => insideCuts(cuts, SPACE[i][0], SPACE[i][1], SPACE[i][2]));
     // The page around the canvas changes when a selection is shown, and the canvas with it: the camera follows.
     const settled = async () => {
-        await page.waitForTimeout(400);
-        const now = await size(canvas);
+        const now = await stillBox(page, canvas);
         camera = cameraForSize(camera, width, height, now.width, now.height);
         ({ width, height } = now);
     };
@@ -473,7 +510,7 @@ test('on a sampled map two lassos are applied to every point of the map, and a c
         await expect(page.getByTestId('embeddings-point-count')).toHaveText(`${kept.size} / 300 points`, { timeout: 30_000 });
         await page.getByTestId('embeddings-view-3d').click();
         await expect(canvas).toHaveAttribute('data-view', '3d', { timeout: 15_000 });
-        let { width, height } = await size(canvas);
+        let { width, height } = await stillBox(page, canvas);
         let camera = wholeCamera(width, height, REACH);
         const STORED = { middle: [5, 5, 5], scale: 1 / 10 };
         const selected = page.getByTestId('embeddings-selected-text');
@@ -496,20 +533,9 @@ test('on a sampled map two lassos are applied to every point of the map, and a c
             throw new Error('no clear place for the lasso');
         };
         // A lasso around a box of the canvas (px), with Shift held; the outline it makes.
-        const lassoBox = async (left: number, top: number, right: number, bottom: number) => {
-            const box = (await canvas.boundingBox())!;
-            const corners = [[left, top], [right, top], [right, bottom], [left, bottom]].map(([x, y]) => [Math.round(box.x + x), Math.round(box.y + y)]);
-            await page.keyboard.down('Shift');
-            await page.mouse.move(corners[0][0], corners[0][1]);
-            await page.mouse.down();
-            for (const [x, y] of [...corners.slice(1), corners[0]]) await page.mouse.move(x, y, { steps: 8 });
-            await page.mouse.up();
-            await page.keyboard.up('Shift');
-            return corners.map(([x, y]) => ({ x: x - box.x, y: y - box.y }));
-        };
+        const lassoBox = (left: number, top: number, right: number, bottom: number) => drawLasso(page, canvas, [left, top, right, bottom]);
         const settled = async () => {
-            await page.waitForTimeout(400);
-            const now = await size(canvas);
+            const now = await stillBox(page, canvas);
             camera = cameraForSize(camera, width, height, now.width, now.height);
             ({ width, height } = now);
         };

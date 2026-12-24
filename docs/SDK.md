@@ -2089,6 +2089,35 @@ server's answer then names the map under `maps_without_3d_layout` and the SDK is
 that says so; a bulk delete by such a filter is refused with the same 409. Remove the region from the view, or draw
 it again in the app once the map has a 3D layout.
 
+### Deleting samples by a view
+
+```python
+ds.filter(batch="b7").delete_samples()      # or ds.delete_samples(view); ds.delete_samples([1, 2, 3]) for ids
+ds.delete_samples(ds.all())                 # every sample of the dataset
+```
+
+A view with no filter sends the filter `{}`, the only one that means every sample. Any other filter must be complete:
+the server refuses (400, raised as the usual `requests.HTTPError`) a delete by a filter with a condition that has no
+value, and its message names the condition. Two that a script meets when a variable came out empty:
+
+```python
+view.match(F("score") < threshold).delete_samples()     # threshold is None or ''
+view.exclude(F("id").is_in(keep)).delete_samples()      # keep is []
+```
+
+- No value is `None`, also inside a list (use `exists()` or `~F("label").exists()` to ask whether a sample has a value),
+  the empty text for `<`, `<=`, `>`, `>=` and `contains`, a threshold that is not a finite number (`NaN`, infinity), an
+  empty group of conditions, an empty filter inside a condition on an image's objects or an object's image, a place or a
+  lasso with no outline, and `geo_near` without its distance (a query by such a filter reads it as 1,000 km).
+- `F("label") == ""` is a comparison like any other, and so is `""` inside a list.
+- `is_in([])` by itself selects nothing: the delete goes ahead and deletes 0 samples. Turned around (`not_in([])`,
+  `exclude(F("id").is_in([]))`) it leaves nothing out, so it is refused.
+- A filter that is complete is never refused for what it selects, also when that is every sample.
+
+A selection the filter names (`in_selection`, made in the app) is looked up when the delete is asked for, wherever it
+stands in the filter: one that has expired is refused with 410, and one that is live is kept until the job is done with
+it. The same holds for a bulk tag or metadata edit of a dataset's own samples and for deleting a field's vectors.
+
 ### Deleting a field's vectors
 
 `delete_embeddings(field, sample_ids, *, wait=True, timeout=1800)` removes one embedding field's
@@ -2947,7 +2976,8 @@ class Dataset:
     def set_values(sample_ids: list[int], field: str, value: Any, *, wait=True, timeout=1800) -> int | Job
     # needs edit. Deleting an image deletes its object samples: the result's deleted_count counts the samples
     # targeted, objects_deleted the objects that went with their images. A bulk delete deletes an image's objects
-    # even when its filter or excluded_ids left them out, and counts them in objects_deleted.
+    # even when its filter or excluded_ids left them out, and counts them in objects_deleted. A view whose filter has
+    # a condition without a value is refused (400); see "Deleting samples by a view".
     def delete_samples(sample_ids, *, wait=True, timeout=1800) -> dict | Job
     # Objects with no image (docs/OBJECT_PATCH_VIEW.md): counts by kind, a view of them, and deleting the kinds named
     # (edit; by default only those whose image is gone; refused on a mirror)
