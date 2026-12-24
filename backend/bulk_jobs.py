@@ -1,6 +1,7 @@
 """Finite view mutations. A cancelled job retains its committed prefix and frozen target."""
 
 import re
+import time
 from contextlib import suppress
 from datetime import datetime
 
@@ -26,6 +27,8 @@ from .job_runner import StepResult
 from .label_fields import append_discovery, copy_discovery
 
 KIND = 'bulk_mutation'
+# The most rows of samples a unit writes (a delete's with the objects of its images), and the most candidates it looks
+# at. After failures a job works with less (_sizes).
 BATCH_SIZE = 1000
 # Explicit targets are inserted after the lifecycle gate, this many per transaction.
 STAGE_BATCH_SIZE = 50000
@@ -513,11 +516,13 @@ async def resume(pool, job_id):
                 "This bulk job stopped because a field's type changed after it was asked for: discard it, and ask "
                 'for the operation again, which is judged by the type the field has now',
             )
+        size, window = _sizes(job)
         await connection.execute(
-            """UPDATE jobs SET state='queued',error=NULL,failures=0,contentions=0,
+            """UPDATE jobs SET state='queued',error=NULL,failures=0,contentions=0,checkpoint=checkpoint||$2::jsonb,
                lease_token=NULL,lease_expires_at=NULL,finished_at=NULL,
                available_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1""",
             job_id,
+            {'size': size, 'window': window},  # what its failures came down to: from the top it would fail the same way
         )
         await connection.execute('UPDATE job_controls SET cancel_requested=FALSE WHERE job_id=$1', job_id)
         return {'job_id': str(job_id), 'state': 'queued'}
@@ -630,11 +635,24 @@ async def _mutate_local(connection, job, ids):
     return count
 
 
-async def _delete(connection, job, ids, removed_fields, targeted):
+def _over_a_unit(dataset_id, sample_id, objects):
+    """What ends a job whose last try deleted one sample, an image with its objects perhaps, and ran out of time: there
+    is no smaller unit. The single delete (routers/datasets.py, delete_sample) has the request's time, not a unit's."""
+    plural = '' if objects == 1 else 's'
+    what = f'image {sample_id} with its {objects} object{plural}' if objects else f'sample {sample_id}'
+    return (
+        f'The last try held only {what} and still ran out of its {job_queue.PUBLISH_TIMEOUT_SECONDS:g} seconds. '
+        f'Delete it by itself with dataset.delete_sample({sample_id}) '
+        f'(DELETE /api/datasets/{dataset_id}/samples/{sample_id}), then resume this job.'
+    )
+
+
+async def _delete(connection, job, ids, removed_fields, targeted, held):
     """Delete these samples and the objects of the images among them (0030), whose key would delete them with their
     images anyway: here they are counted, and their fields reach the caches. An object the job deletes itself, in this
     unit or a later one, counts as a deleted sample, one it doesn't as an object deleted with its image: each row once.
-    Returns (deleted samples, objects deleted with their images)."""
+    `held` is told which sample this is, when it is one, and how many objects it has (_over_a_unit). Returns (deleted
+    samples, objects deleted with their images)."""
     dataset_id = job['dataset_id']
     children = [
         row['id']
@@ -645,6 +663,8 @@ async def _delete(connection, job, ids, removed_fields, targeted):
             ids,
         )
     ]
+    if len(ids) == 1:
+        held.update(sample_id=ids[0], objects=len(children))
     own = await targeted(children) if children else set()
     removed = await connection.fetch(
         'DELETE FROM samples WHERE dataset_id=$1 AND id=ANY($2::int[]) RETURNING id, metadata',
@@ -658,7 +678,7 @@ async def _delete(connection, job, ids, removed_fields, targeted):
     return len(removed) - objects, objects
 
 
-async def _mutate(connection, job, ids, removed_fields, targeted=None):
+async def _mutate(connection, job, ids, removed_fields, targeted=None, held=None):
     from .routers import datasets
 
     request = job['args']
@@ -667,7 +687,8 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None):
     if request.get('local'):
         return await _mutate_local(connection, job, ids)
     if operation == 'delete':
-        return await _delete(connection, job, ids, removed_fields, targeted)  # (samples, objects with their images)
+        # (samples, objects with their images)
+        return await _delete(connection, job, ids, removed_fields, targeted, held)
     if operation == 'delete_embeddings':
         # Cascades remove the vectors' coordinates and queued projections; triggers keep map rank rows and counts.
         status = await connection.execute(
@@ -833,6 +854,78 @@ def _unit_variants(request):
     return [(request['kinds_predicate'], _restore_value(request['typed_kinds_predicate_args'])), full]
 
 
+def _halved(rows, job):
+    return max(1, rows // 2 ** min(job['failures'], 10))
+
+
+def _sizes(job):
+    """(the most rows of samples the job's next unit writes, the most candidates it looks at): what the checkpoint keeps
+    from the last committed unit, halved for each failure since. A job from before they were kept has BATCH_SIZE."""
+    kept = job['checkpoint']
+    return _halved(kept.get('size', BATCH_SIZE), job), _halved(kept.get('window', BATCH_SIZE), job)
+
+
+def _targets(job, variant, ids):
+    """The samples among `ids` that one of the job's predicates (_unit_variants) selects: the WHERE clause, its
+    parameters, and where among them the ids are."""
+    request = job['args']
+    where, args = variant
+    args = [*args, job['dataset_id'], ids, request.get('excluded_ids', [])]
+    n = len(args)
+    where += f' AND dataset_id=${n - 2} AND id=ANY(${n - 1}::int[]) AND NOT(id=ANY(${n}::int[]))'
+    if request.get('selection_token'):
+        args.append(request['selection_token'])
+        where += f' AND id IN (SELECT sample_id FROM region_selections WHERE token=${len(args)})'
+    if job['checkpoint'].get('spared'):  # images an earlier unit judged and left to stay (publish)
+        args.append(job['id'])
+        where += (
+            f' AND NOT EXISTS (SELECT 1 FROM bulk_job_targets t WHERE t.job_id=${len(args)} AND t.sample_id=samples.id)'
+        )
+    return where, args, n - 2
+
+
+async def _fitting(connection, job, ids, size):
+    """How many of these candidates, in id order, the unit takes: the samples the job selects among them are at most
+    `size` rows, a delete's counted with the objects of its images (selected or not, they go too), or they are one
+    sample. Read before the unit and without locks: what changes in between makes the unit longer or shorter, never
+    wrong."""
+
+    async def objects_of(images):
+        found: dict = {}
+        for row in await connection.fetch(
+            'SELECT parent_id,id FROM samples WHERE dataset_id=$1 AND parent_id=ANY($2::int[]) '
+            'ORDER BY parent_id,id LIMIT $3',
+            job['dataset_id'],
+            images,
+            size + 1,
+        ):
+            found.setdefault(row['parent_id'], set()).add(row['id'])
+        return found
+
+    async def selected(variant):
+        where, args, _ = _targets(job, variant, ids)
+        return {row['id'] for row in await connection.fetch(f'SELECT id FROM samples WHERE {where}', *args)}
+
+    deletes = job['args']['operation'] == 'delete'
+    objects = await objects_of(ids) if deletes else {}
+    if len(set(ids).union(*objects.values())) <= size:
+        return len(ids)
+    # Not all of them fit: those the job doesn't select take no room.
+    variants = _unit_variants(job['args'])
+    chosen = await field_kinds.retrying(variants, selected, savepoint=connection if len(variants) > 1 else None)
+    if deletes and len(chosen) < len(ids):
+        objects = await objects_of(sorted(chosen))
+    taken: set = set()
+    for position, sample_id in enumerate(ids):
+        if sample_id in chosen:
+            # Images and their objects are both in id order, so the unit is full before objects_of's limit cuts one off.
+            rows = ({sample_id} | objects.get(sample_id, set())) - taken
+            if taken and len(taken) + len(rows) > size:
+                return position
+            taken |= rows
+    return len(ids)
+
+
 def handler(pool):
     async def measure(job):
         if job['kind'] != KIND or job['lane'] != 'user':
@@ -840,7 +933,8 @@ def handler(pool):
         request = job['args']
         checkpoint = dict(job['checkpoint'])
         cursor = checkpoint.get('cursor', 0)
-        size = max(1, BATCH_SIZE // (2 ** min(job['failures'], 10)))
+        began = time.monotonic()
+        size, window = _sizes(job)
         async with job_queue._transaction(pool) as connection:
             if request['explicit']:
                 rows = await connection.fetch(
@@ -849,7 +943,7 @@ def handler(pool):
                     job['id'],
                     cursor,
                     job['barrier']['max_id'],
-                    size,
+                    window,
                 )
             else:
                 rows = await connection.fetch(
@@ -857,8 +951,10 @@ def handler(pool):
                     job['dataset_id'],
                     cursor,
                     job['barrier']['max_id'],
-                    size,
+                    window,
                 )
+            if len(rows) > size or (rows and request['operation'] == 'delete'):
+                rows = rows[: await _fitting(connection, job, [row['id'] for row in rows], size)]
         if not rows:
             # With the fields the job's request registered (_judge_set): one no sample holds goes again.
             names = list(
@@ -953,7 +1049,7 @@ def handler(pool):
                 targets = await connection.fetch(
                     'SELECT sample_id FROM bulk_job_targets WHERE job_id=$1 ORDER BY sample_id LIMIT $2',
                     job['id'],
-                    size,
+                    _halved(BATCH_SIZE, job),
                 )
 
             async def cleanup(connection):
@@ -991,9 +1087,16 @@ def handler(pool):
                     len(ids) * INGEST_ROW_BYTES,
                     f'setting metadata on {len(ids)} samples',
                 )
-        checkpoint.update(cursor=ids[-1], examined=checkpoint.get('examined', 0) + len(ids), last_unit_rows=len(ids))
+        checkpoint.update(
+            cursor=ids[-1],
+            examined=checkpoint.get('examined', 0) + len(ids),
+            last_unit_rows=len(ids),
+            size=size,
+            window=window,
+        )
 
         progress = {_count_key(request['operation']): checkpoint.get('affected', 0)}
+        held: dict = {}  # the one sample a delete's unit is at work on (_delete), until that work is done
 
         async def publish(connection):
             if not await connection.fetchval('SELECT pg_try_advisory_xact_lock_shared(20261016,$1)', job['dataset_id']):
@@ -1013,27 +1116,22 @@ def handler(pool):
             async def attempt(variant):
                 """The unit with one of the job's predicates (_unit_variants); a refused one (require_field_kinds) left
                 nothing behind (its savepoint), and the next is run."""
-                where, args = variant
-                args.extend([job['dataset_id'], ids, request.get('excluded_ids', [])])
-                n = len(args)
-                where += f' AND dataset_id=${n - 2} AND id=ANY(${n - 1}::int[]) AND NOT(id=ANY(${n}::int[]))'
-                if request.get('selection_token'):
-                    args.append(request['selection_token'])
-                    where += f' AND id IN (SELECT sample_id FROM region_selections WHERE token=${len(args)})'
+                where, args, at = _targets(job, variant, ids)
                 # PostgreSQL rechecks row predicates after waiting for a concurrent updater.
                 # Nonmatches never get row locks (and never dirty their heap pages). Only delete changes
                 # a key: edits leave FK writers (embeddings, hashes, scores) for matching rows unblocked.
                 lock = 'FOR UPDATE' if request['operation'] == 'delete' else 'FOR NO KEY UPDATE'  # vectors keep keys
                 selected = await connection.fetch(f'SELECT id FROM samples WHERE {where} ORDER BY id {lock}', *args)
                 # Re-evaluate subqueries in a fresh snapshot too, retaining only locked rows.
-                args[n - 2] = [row['id'] for row in selected]
-                selected = await connection.fetch(f'SELECT id FROM samples WHERE {where}', *args) if selected else []
+                args[at] = [row['id'] for row in selected]
+                recheck = f'SELECT id,parent_id FROM samples WHERE {where}'
+                selected = await connection.fetch(recheck, *args) if selected else []
                 removed = set(checkpoint.get('removed_fields', []))
 
                 async def targeted(candidates):
                     """Those of these samples the job deletes itself, in this unit or a later one."""
                     test = list(args)
-                    test[n - 2] = candidates
+                    test[at] = candidates
                     extra = f" AND id <= {int(job['barrier']['max_id'])}"
                     if request['explicit']:
                         test.append(job['id'])
@@ -1041,9 +1139,25 @@ def handler(pool):
                     rows = await connection.fetch(f'SELECT id FROM samples WHERE {where}{extra}', *test)
                     return {row['id'] for row in rows}
 
+                images = {row['parent_id'] for row in selected if (row['parent_id'] or 0) > ids[-1]}
+                if images and request['operation'] == 'delete':
+                    # Objects whose image comes in a later unit. The filter may look at the image's objects, so the
+                    # image is judged now, while it has them. If the job deletes it, they go with it. If not, they go
+                    # now, and the image is written down, so that no later unit judges it without them.
+                    going = await targeted(sorted(images))
+                    selected = [row for row in selected if row['parent_id'] not in going]
+                    if images - going and not request['explicit']:  # a list of ids has its targets in this table
+                        await connection.execute(
+                            'INSERT INTO bulk_job_targets(job_id,sample_id) SELECT $1,unnest($2::int[]) '
+                            'ON CONFLICT DO NOTHING',
+                            job['id'],
+                            sorted(images - going),
+                        )
+                        checkpoint['spared'] = True
                 if not selected:
                     return None, removed
-                return await _mutate(connection, job, [row['id'] for row in selected], removed, targeted), removed
+                ids_now = [row['id'] for row in selected]
+                return await _mutate(connection, job, ids_now, removed, targeted, held), removed
 
             variants = _unit_variants(request)
             outcome, removed_fields = await field_kinds.retrying(
@@ -1051,7 +1165,7 @@ def handler(pool):
                 attempt,
                 savepoint=connection if len(variants) > 1 else None,
             )
-            affected = 0
+            affected = objects = 0
             if outcome is not None:
                 if request['operation'] == 'delete':
                     affected, objects = outcome
@@ -1077,6 +1191,14 @@ def handler(pool):
             progress[_count_key(request['operation'])] = checkpoint['affected']
             if request['operation'] == 'delete':
                 progress['objects_deleted'] = checkpoint.get('objects', 0)
+            if time.monotonic() - began < job_queue.PUBLISH_TIMEOUT_SECONDS / 4:
+                # Quick, its reading included: twice as long is still under half its time. A unit that wrote less than
+                # half its size (the filter left the rest out) doesn't say how long a full one takes: only how many
+                # candidates the next one looks at grows, so such a stretch is crossed in large steps.
+                checkpoint['window'] = min(BATCH_SIZE, window * 2)
+                if (affected + objects) * 2 >= size:
+                    checkpoint['size'] = min(BATCH_SIZE, size * 2)
+            held.clear()
 
         return StepResult(
             checkpoint=checkpoint,
@@ -1084,6 +1206,7 @@ def handler(pool):
             result=progress,
             message=f"{request['operation'].capitalize()}: examining captured samples",
             publish=publish,
+            out_of_time=lambda: _over_a_unit(job['dataset_id'], **held) if held else None,
         )
 
     return measure

@@ -167,7 +167,10 @@ browsing. It is read-only: it does not convert synchronous operations or change 
    - Database lock contention defers the unit without increasing `failures`. Statement timeouts and
      resource/connection failures still consume the bounded failure budget; a slow unit must not
      retry forever just because lock contention is harmless.
-   - Any other error, or reaching `max_failures`, fails it with the last error.
+   - Any other error, or reaching `max_failures`, fails it with the last error. A step may word that error for one
+     case (`StepResult.out_of_time`): its publication ran out of time, and that failure ends the job. The words come
+     from memory; the error's type, the counting and the waits are the same, and an earlier failed try, a busy lock
+     or another cause keeps its own error. Only a bulk delete sets it, for one image too large for a unit.
    - A queued owner whose kind/placement has no worker still retains its lane. Restore a compatible
      worker or explicitly cancel it; silently allowing a conflicting operation to overtake its partial
      effects would be unsafe. Other datasets, the other lane, reads and ordinary edits remain available.
@@ -1649,7 +1652,25 @@ rather than scanning every pinned sample on every cleanup pass. Token creation n
 longer performs synchronous global expiry sweeps. Dataset deletion drains these
 job-owned targets and pins in bounded units too.
 
-Each unit seeks at most 1,000 candidate IDs, evaluates the frozen filter, and locks
+**How a unit is sized** (`_sizes` and `_fitting` in `backend/bulk_jobs.py`). A unit writes at most 1,000 rows of
+samples. An edit writes one row a sample. A delete counts the objects of its images too, since they go with them
+whether the job selected them or not, and a delete's time grows with the rows, not with the images. Before the unit,
+without locks, the handler reads the next candidates, at most 1,000, and takes them in ID order until the next one the
+filter selects would pass the size, and at least one sample; one the filter leaves out takes no room. For a delete of
+images without objects that is one more statement a unit (the candidates' objects). Where not all of them fit it is
+two (the filter's choice among them), or three when the filter leaves some out (the objects of those it chose). An edit
+reads nothing more at the full size. Vectors, map points and hashes that go
+with a sample are not counted: the halving below answers for them.
+
+The checkpoint keeps two numbers: `size`, the rows a unit writes, and `window`, the candidates it looks at. A failed
+unit halves both, down to one, and what then worked is kept: the next unit, a resume and a restarted runner go on from
+there, not from 1,000. After a unit that took under a quarter of its five seconds, its reading included, the window
+doubles, and the size too if the unit wrote at least half of it, never above 1,000. So a slowdown that has passed
+doesn't stay with the job, and a stretch the filter leaves out is crossed in large steps without raising the size for
+the dense stretch after it. A job checkpointed before the numbers were kept goes on at 1,000. A release from before
+that, after a rollback, ignores them and goes on as it always did: from 1,000 samples, halved for each failure in a row.
+
+Each unit evaluates the frozen filter on its candidates and locks
 only matching rows in ID order. PostgreSQL rechecks concurrently updated rows when
 acquiring their locks; a fresh statement then rechecks the filter and its subqueries
 under those locks. Nonmatches do not acquire row locks or dirty heap pages. It atomically commits
@@ -1690,7 +1711,7 @@ in the coordinate triggers, and a full rank rebuild holds 20261016 shared then 2
 exclusive, so taking it inside the cascade could deadlock.
 
 Filter views apply to samples that existed at submission (ID at or below the captured
-cutoff) and match the filter when their 1,000-ID unit runs; this is by design. New arrivals are never included, but an existing sample
+cutoff) and match the filter when their unit runs; this is by design. New arrivals are never included, but an existing sample
 that is edited or re-ingested with `on_duplicate='update'` (same ID) before its unit runs
 is judged by its values at that time. Explicit IDs, pure ID views and Select-All tokens
 (everything the UI sends) are exact.
@@ -1700,8 +1721,32 @@ failed/cancelled bulk job and cursor under a row lock. Only an administrator or 
 submitting power user may resume; deletion still requires an administrator.
 Resuming a job whose dataset is gone returns 404. Expired leases recover the last committed unit; stale publishers cannot commit. Per-sample
 target cleanup is itself bounded and restartable. Ordinary writes remain available
-between units. Pathological per-sample cascade fan-out is subject to the runner's
-five-second publication deadline and adaptive subdivision, and may fail resumably.
+between units.
+
+**A delete judges each image once.** Its filter may look at an image's objects, and an object can have a lower ID than
+its image. So the unit that selects an object whose image comes in a later unit judges the image then, while it still
+has its objects. If the job deletes the image, the object is left to go with it. If not, the object goes now and the
+image's ID is written to `bulk_job_targets` in the unit's transaction, with a mark in the checkpoint (`spared`): from
+then on the job leaves the image out. The IDs stay as long as the job can be resumed and go like a list's targets, at
+its end or after a discard. That is one or two statements more in a unit with such objects, and none where images have
+the lower IDs. A release from before that, after a rollback, ignores the mark and judges each image in its own unit
+again; it removes the IDs at the job's end.
+
+Two filters are still judged unit by unit. One is a filter sent together with a list of IDs: the list's targets are in
+that table, so the job writes no image down. The app and the SDK's views send one or the other; only a direct call of
+the endpoint or of `client.bulk_delete_samples` can send both. The other is a filter on objects that looks through
+their image at its other objects, which may have gone in an earlier unit.
+
+**One image too large for a unit.** A bulk delete never splits an image over two units, so at every point, a cancel's
+included, each image is whole or gone with all its objects. On the test machine where it was measured (a database in
+memory) a unit deleted about 2,600 rows a second, 2,000 when each had a vector and a map point: a full unit takes about
+0.4 s, and the five seconds a unit has are about 13,000 rows. An image that holds more, or very many vectors, runs out
+of them alone and stops its job after five failures in a row. If the try that ended the job held only that image, the
+error names it, how many objects it has, and the way out: the single delete, `DELETE /datasets/{id}/samples/{sample_id}`
+(`dataset.delete_sample(id)`), which has the request's time, not a unit's, and takes the image's objects and vectors
+with it. A stopped bulk job doesn't hold it up. Resume then finishes the job, which counts only what it deleted itself.
+Five failures can also end a job before its units are down to one image (1,000, 500, 250, 125 and 62 rows): the error
+is then the queue's general one, and Resume goes on at 31.
 
 Per-sample patch requests of up to 5,000 samples (the SDK's batch size) stay synchronous;
 larger ones, or `background: true`, become jobs. Same-value requests keep the

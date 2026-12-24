@@ -2961,6 +2961,9 @@ class Dataset:
     # (a single Job for one batch). Completed batches stay applied if a later one fails.
     def set_values_per_sample(field: str, values_by_id: dict[int, Any], batch_size=5000, *, wait=True,
                               timeout=1800) -> int | Job | list[Job]
+    # A bulk delete never splits an image over two of its steps. One image that alone takes longer than a step stops
+    # the job, whose error names it: delete it with the single delete_sample(id) above, then resume the job
+    # (delete_samples([id]) is a bulk delete again and stops the same way).
     # A stopped (cancelled/failed) bulk job: client.resume_bulk_job(job_id) runs the rest;
     # client.discard_bulk_job(job_id) keeps completed chunks, never runs the rest and stops blocking revert.
 

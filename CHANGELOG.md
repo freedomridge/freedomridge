@@ -62,6 +62,27 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ### Fixed
 
+- **Deleting many images that hold many objects no longer loses most of its time or fails.** A bulk delete
+  (`Dataset.delete_samples`, `POST /api/datasets/{id}/samples/bulk-delete`) went in steps of 1,000 images, each step
+  with all the objects of its images and five seconds to finish. From about a dozen objects an image, steps ran out of
+  time, were undone and tried again with fewer images, and every step that worked sent the next one back to 1,000. From
+  about 200 objects an image the job could fail for good, and resuming it failed the same way. A step is now sized by the
+  rows it deletes, objects included; the size that works is kept for the rest of the job and when it is resumed, and
+  grows again once steps are quick. On a test machine, deleting 2,000 images with 60 objects each took 494 s and now
+  takes 46 s; 100 images with 600 objects each failed after 57 s with nothing deleted and now takes 25 s. A job that an
+  earlier release left failed for this reason finishes when you resume it. Bulk tagging, setting values,
+  renaming, cloning and clearing a field, and deleting its vectors keep the size that works too.
+  One image that alone takes longer than a step (about 13,000 objects on that machine) still stops the job. Its error
+  now names the image and the call that deletes it by itself, `dataset.delete_sample(id)`; then resume the job
+  ([Bulk view mutations](docs/architecture/JOBS.md#bulk-view-mutations)).
+- **A bulk delete by a filter that looks at an image's objects no longer deletes images it had not matched, nor leaves
+  some behind.** It could where objects were added before their images. With "images that have no object
+  like this, or the objects like this", the objects went in an earlier step; their image then had none, matched, and was
+  deleted too. With "images that have an object like this, or those objects", such an image no longer matched and
+  stayed. An image is now judged once, before any of its objects goes. Where every image was added before its objects,
+  nothing was wrong. Not covered: a list of ids sent together with such a filter, which only a direct call of the
+  endpoint or of `client.bulk_delete_samples` can do, and a filter on objects that looks at the other objects of their
+  image ([Bulk view mutations](docs/architecture/JOBS.md#bulk-view-mutations)).
 - **A lasso on the embeddings map that crosses itself selects the same points on the page and on the server.** The
   panel counted how often the outline is crossed (odd meant inside) and the server how often it goes around a point,
   so for the middle of a star drawn in one stroke, or any loop gone around twice, the panel left the points out and
