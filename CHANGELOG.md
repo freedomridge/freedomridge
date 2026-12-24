@@ -47,6 +47,15 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ### Fixed
 
+- **A lasso on the embeddings map that crosses itself selects the same points on the page and on the server.** The
+  panel counted how often the outline is crossed (odd meant inside) and the server how often it goes around a point,
+  so for the middle of a star drawn in one stroke, or any loop gone around twice, the panel left the points out and
+  the applied filter took them; on a patch map the count shown differed from the filter too. All three now read an
+  outline as the server's filter always did: inside is what the stroke goes around.
+- **A Shift+Click on the embeddings map that slips by a pixel no longer makes a lasso.** The slip left an outline of
+  three points that is back where it began; on a sampled map applying it failed with a server error ("geometry
+  requires more points"). The panel now takes an outline of fewer than three different points as the click it is,
+  and the server reads such an outline in a stored filter as one that selects nothing.
 - **Asking for every point of a very large map as JSON no longer stops its server process from serving anyone
   else.** `POST /api/datasets/{id}/embeddings/query` without `?format=bin` (what `client.query_embeddings` reads, with
   its default of every point) built its answer in one go on the process's event loop: for a map of 3.7 million

@@ -1766,18 +1766,19 @@ async def select_region(id: int, request: RegionSelectRequest):
         *args,
     )
 
-    # Point-in-polygon test (ray casting)
+    # Inside is what the outline goes around, however often (the winding number is not 0): how the database's
+    # ST_Contains reads a ring that crosses itself, so this count and the `embedding_polygon` filter agree on the
+    # middle of a star drawn in one stroke. (Counting crossings, odd meaning inside, left it out.)
     def point_in_polygon(px: float, py: float) -> bool:
-        n = len(poly)
-        inside = False
-        j = n - 1
-        for i in range(n):
-            xi, yi = poly[i]
-            xj, yj = poly[j]
-            if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi) + xi):
-                inside = not inside
-            j = i
-        return inside
+        winding = 0
+        for i in range(len(poly)):
+            (xj, yj), (xi, yi) = poly[i - 1][:2], poly[i][:2]  # the edge from j to i
+            side = (xi - xj) * (py - yj) - (px - xj) * (yi - yj)
+            if yj <= py < yi and side > 0:
+                winding += 1
+            elif yi <= py < yj and side < 0:
+                winding -= 1
+        return winding != 0
 
     selected = [r for r in rows if point_in_polygon(r['x'], r['y'])]
     sample_ids = list(set(r['sample_id'] for r in selected))

@@ -18,6 +18,7 @@ import {
     turnedAround, wholeCamera, zoomedToward,
     type RegionCut, type ScatterCamera,
 } from '@/lib/scatter-camera';
+import { goesAround, insideOutline } from '@/lib/lasso-outline';
 
 interface Props {
     datasetId: number;
@@ -482,20 +483,6 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const colours = useMemo(() => valueColours(colorStats), [colorStats]);
     const getColorForValue = colours.css;
 
-    // Point in Polygon (Ray Casting)
-    const isPointInPolygon = (x: number, y: number, poly: { x: number, y: number }[]) => {
-        let inside = false;
-        for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-            const xi = poly[i].x, yi = poly[i].y;
-            const xj = poly[j].x, yj = poly[j].y;
-
-            const intersect = ((yi > y) !== (yj > y))
-                && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
-            if (intersect) inside = !inside;
-        }
-        return inside;
-    };
-
     // Canvas backing-store size tracked in state so BOTH the layer precompute and the
     // draw can use it (a canvas doesn't reflow like the DOM grid — it needs an explicit
     // resize + redraw). ResizeObserver is rAF-coalesced and skips no-op size changes.
@@ -949,7 +936,8 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             setIsSelecting(false);
             return;
         }
-        if (isSelecting && selectionPolygon.length > 2 && containerRef.current) {
+        // A lasso on the 2D map: an outline that goes around something (lib/lasso-outline.ts). Anything less is a click.
+        if (isSelecting && goesAround(selectionPolygon) && containerRef.current) {
             const { width, height } = containerRef.current.getBoundingClientRect();
             const drawW = width - 40;
             const drawH = height - 40;
@@ -961,7 +949,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             for (let i = 0; i < points.count; i++) {
                 const px = (nx[i] * drawW + 20) * transform.k + transform.x;
                 const py = (ny[i] * drawH + 20) * transform.k + transform.y;
-                if (isPointInPolygon(px, py, selectionPolygon)) {
+                if (insideOutline(px, py, selectionPolygon)) {
                     visibleSelectedIds.push(points.ids[i]);
                     const fieldName = points.fieldNames?.[i];
                     if (fieldName) patchKeys.add(`${points.ids[i]}_${fieldName}`);
@@ -1042,7 +1030,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             setSelectionPolygon([]);
         } else if (isSelecting) {
             setSelectionPolygon([]);
-            if (selectionPolygon.length < 3) {
+            if (!goesAround(selectionPolygon)) {
                 onSelection([], null);  // cancelled lasso → clear the region filter too
                 setSelectedPatchKeys(new Set());
                 onPatchSelection?.(new Map<number, Array<{ row: number; col: number; scale: string }>>());

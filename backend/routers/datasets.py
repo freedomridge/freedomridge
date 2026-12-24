@@ -7057,6 +7057,11 @@ def _compile_filter_node(
                 raise HTTPException(status_code=400, detail="embedding_polygon coords must be [x, y] numbers")
             if pts[0] != pts[-1]:
                 pts.append(pts[0])  # close the ring
+            # The database reads a ring of four points or more. An outline back at its start after two points (a
+            # Shift+Click that slipped by a pixel makes one) is a ring of three: with its second point given twice it
+            # is the same outline, which goes around nothing and so takes nothing.
+            while len(pts) < 4:
+                pts.insert(1, pts[1])
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
             # bbox + WKT are built from float-validated coords → safe to inline.
