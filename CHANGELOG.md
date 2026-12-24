@@ -4,6 +4,21 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## Unreleased
+
+### Fixed
+
+- **With a database login that is not a superuser, five operations no longer fail with an internal error**
+  ([Docker deployment](docs/DOCKER_DEPLOYMENT.md#the-free-space-check-and-the-database-login)): restoring a removed
+  index, syncing a mirror's vectors, importing patches, reducing a layout, and uploading one (what the SDK's
+  `upload_coordinates` sends). The check of the database's free disk that runs before them may not be run by such a
+  login and is meant to be skipped for it, but the server's refusal broke the write it was guarding: the request
+  failed with an internal error, the patch import job failed, and a mirror stayed at "copying" with "current
+  transaction is aborted" as its error and never got its vectors. Now the check is skipped without breaking the
+  write, and such a mirror copies its vectors at its next try. A superuser login, which the Docker and AWS
+  deployments use, measures and refuses as before. This mends these five operations; it does not make a login that
+  is not a superuser a supported setup in general.
+
 ## 3.3.0 (2026-12-22)
 
 The embeddings map is drawn on the graphics card, so moving around a large one is smooth, and it stays on screen while a

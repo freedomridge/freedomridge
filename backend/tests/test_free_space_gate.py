@@ -48,6 +48,9 @@ class FakeConn:
         if "COPY" in query and self.fail_copy:
             raise RuntimeError("must be superuser or have privileges of the pg_execute_server_program role")
 
+    def is_in_transaction(self):
+        return False
+
 
 def test_free_bytes_reads_df_of_the_servers_data_directory():
     conn = FakeConn(data_dir="/pgdata", df_line=" 987654321   123456789 ")

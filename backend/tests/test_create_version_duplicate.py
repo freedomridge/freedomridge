@@ -54,6 +54,9 @@ class _Conn:
     async def execute(self, query, *args, **kwargs):
         self.executed.append(query)
 
+    def is_in_transaction(self):
+        return False
+
 
 class _DB:
     def __init__(self, conn):

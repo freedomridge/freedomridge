@@ -33,24 +33,57 @@ INGEST_ROW_BYTES = 16 * 1024
 # Narrow coordinates and their rank-cache/index writes; no vector/HNSW copy.
 COORDINATE_ROW_BYTES = 1024
 
+_SAVEPOINT = "fridge_free_space_probe"
+
 
 async def db_volume_bytes(conn) -> Optional[Tuple[int, int]]:
-    """(total, free) bytes of the database's data volume, or None when it cannot be determined."""
+    """(total, free) bytes of the database's data volume, or None when it cannot be determined.
+
+    Inside a transaction of the caller's, the probe runs in a savepoint of its own: a statement of it that fails (a
+    read-only transaction, a timeout while df hangs) rolls back only the probe, and the caller's transaction goes on.
+    The savepoint is plain SQL because asyncpg's transaction() refuses to nest in a transaction begun by a raw BEGIN.
+    Outside a transaction each statement is its own already, and nothing is added."""
+    # asyncpg's connection knows from the server whether a transaction is open (no query). Read before the try, so
+    # that a connection without it fails at the caller instead of passing for "skipping the gate".
+    in_transaction = conn.is_in_transaction()
     try:
-        data_dir = await conn.fetchval("SELECT current_setting('data_directory')")
-        if not data_dir or "'" in data_dir:
-            return None
-        await conn.execute("CREATE TEMP TABLE IF NOT EXISTS _fridge_df (line TEXT)")
-        await conn.execute("DELETE FROM _fridge_df")
-        await conn.execute(f"COPY _fridge_df FROM PROGRAM 'df -B1 --output=size,avail {data_dir} | tail -n 1'")
-        raw = await conn.fetchval("SELECT trim(line) FROM _fridge_df LIMIT 1")
-        parts = raw.split() if raw else []
-        if len(parts) != 2 or not all(p.isdigit() for p in parts):
-            return None
-        return int(parts[0]), int(parts[1])
-    except Exception as e:  # not superuser, no df in the image, managed Postgres, ...
+        if not in_transaction:
+            return await _probe(conn)
+        await conn.execute(f"SAVEPOINT {_SAVEPOINT}")
+        try:
+            volume = await _probe(conn)
+        except Exception:
+            await conn.execute(f"ROLLBACK TO SAVEPOINT {_SAVEPOINT}")
+            await conn.execute(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+            raise
+        await conn.execute(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+        return volume
+    except Exception as e:  # no df in the image, a read-only transaction, a timeout, ...
         logger.info("free-space check unavailable (%s); skipping the gate", e)
         return None
+
+
+async def _probe(conn) -> Optional[Tuple[int, int]]:
+    # The data directory only for a login that may run every statement below (read the setting, run a program on the
+    # server, make a temp table); any other gets no row, from a statement the server answers without an error.
+    data_dir = await conn.fetchval(
+        "SELECT setting FROM pg_settings WHERE name = 'data_directory' "
+        "AND pg_has_role(current_user, 'pg_execute_server_program', 'USAGE') "
+        "AND has_database_privilege(current_database(), 'TEMP')",
+    )
+    if not data_dir:
+        logger.info("free-space check unavailable (%s); skipping the gate", "this database login may not run it")
+        return None
+    if "'" in data_dir:
+        return None
+    await conn.execute("CREATE TEMP TABLE IF NOT EXISTS _fridge_df (line TEXT)")
+    await conn.execute("DELETE FROM _fridge_df")
+    await conn.execute(f"COPY _fridge_df FROM PROGRAM 'df -B1 --output=size,avail {data_dir} | tail -n 1'")
+    raw = await conn.fetchval("SELECT trim(line) FROM _fridge_df LIMIT 1")
+    parts = raw.split() if raw else []
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return None
+    return int(parts[0]), int(parts[1])
 
 
 async def db_free_bytes(conn) -> Optional[int]:
