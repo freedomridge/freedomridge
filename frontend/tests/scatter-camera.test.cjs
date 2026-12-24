@@ -15,7 +15,7 @@ require.extensions['.ts'] = (module, filename) => {
 
 const {
     cameraMatrix, toScreen, flatCamera, placeAt, turnedAround, zoomedToward, moved, seenFrom, depthUnder, sceneFrame,
-    mixedCamera, wholeCamera, cameraForSize,
+    mixedCamera, wholeCamera, cameraForSize, regionCut, insideCuts,
 } = require('../lib/scatter-camera.ts');
 
 const WIDTH = 913.5, HEIGHT = 640;  // a panel's size is often a fraction
@@ -196,4 +196,110 @@ test('a camera keeps its look at the layout when the panel changes size', () => 
     }
     const opened = cameraForSize(wholeCamera(600, 602, 0.5), 600, 602, 600, 900);
     near(opened.distance, wholeCamera(600, 900, 0.5).distance, 1e-9 * opened.distance, 'opened again');
+});
+
+// ---- a lasso drawn on the 3D view, as the cut the server is given ----
+// The layout as the server stores it, and as the panel frames it for drawing: each axis about its middle, to the scale
+// of the longest one (lib/scatter-points.ts framedPlaces3).
+const STORED = { middle: [10, -4, 2], scale: 1 / 20 };
+const stored = (x, y, z) => [x, y, z];
+const sceneOf = (place, frame) => [
+    frame.x + (place[0] - STORED.middle[0]) * STORED.scale * frame.size,
+    frame.y + (place[1] - STORED.middle[1]) * STORED.scale * frame.size,
+    (place[2] - STORED.middle[2]) * STORED.scale * frame.size,
+];
+
+test('a lasso becomes a cut that takes the stored places the view draws inside its outline', () => {
+    const frame = sceneFrame(WIDTH, HEIGHT);
+    const camera = { ...wholeCamera(WIDTH, HEIGHT, 0.6), yaw: 0.9, pitch: -0.3 };
+    const matrix = cameraMatrix(camera, WIDTH, HEIGHT);
+    // A lasso in canvas pixels: the left half of the canvas, top to bottom.
+    const outline = [{ x: 0, y: 0 }, { x: WIDTH / 2, y: 0 }, { x: WIDTH / 2, y: HEIGHT }, { x: 0, y: HEIGHT }];
+    const cut = regionCut(camera, WIDTH, HEIGHT, frame, STORED, outline);
+    assert.equal(cut.matrix.length, 16);
+    assert.ok(cut.matrix.every(Number.isFinite));
+    // The outline on a screen from -1 to 1, y up: the left half is x from -1 to 0.
+    assert.deepEqual(cut.polygon, [[-1, 1], [0, 1], [0, -1], [-1, -1]]);
+
+    // Stored places all over the layout: each is taken exactly when the camera draws it left of the middle.
+    let taken = 0;
+    for (let i = 0; i < 400; i++) {
+        const place = stored(10 + Math.sin(i) * 9, -4 + Math.cos(i * 1.3) * 9, 2 + Math.sin(i * 0.7) * 9);
+        const [sx, sy, depth] = toScreen(sceneOf(place, frame), matrix, WIDTH, HEIGHT);
+        const expected = depth > 0 && sx > 0 && sx < WIDTH / 2 && sy > 0 && sy < HEIGHT;
+        // On the outline: either way.
+        if ([sx, sx - WIDTH / 2, sy, sy - HEIGHT].some(gap => Math.abs(gap) < 0.01)) continue;
+        assert.equal(insideCuts([cut], place[0], place[1], place[2]), expected, `place ${i} at x ${sx}`);
+        if (expected) taken++;
+    }
+    assert.ok(taken > 50 && taken < 350, `${taken} taken`);
+});
+
+test('several cuts take only what is inside all of them, and a place the view does not draw is in none', () => {
+    const frame = sceneFrame(WIDTH, HEIGHT);
+    const front = { yaw: 0, pitch: 0, distance: wholeCamera(WIDTH, HEIGHT, 0.6).distance, target: [frame.x, frame.y, 0] };
+    const side = { ...front, yaw: Math.PI / 2 };
+    const whole = [{ x: 0, y: 0 }, { x: WIDTH, y: 0 }, { x: WIDTH, y: HEIGHT }, { x: 0, y: HEIGHT }];
+    const right = [{ x: WIDTH / 2, y: 0 }, { x: WIDTH, y: 0 }, { x: WIDTH, y: HEIGHT }, { x: WIDTH / 2, y: HEIGHT }];
+    const fromFront = regionCut(front, WIDTH, HEIGHT, frame, STORED, right);
+    const fromSide = regionCut(side, WIDTH, HEIGHT, frame, STORED, right);
+    // Right of the middle from the front is a larger stored x; from the side (turned a quarter) it is a larger or a
+    // smaller stored z, whichever way the turn goes: found here, then used.
+    const deep = insideCuts([fromSide], 10, -4, 2 + 5) ? 1 : -1;
+    assert.equal(insideCuts([fromSide], 10, -4, 2 - 5 * deep), false);
+    assert.equal(insideCuts([fromFront], 10 + 5, -4, 2), true);
+    assert.equal(insideCuts([fromFront], 10 - 5, -4, 2), false);
+    // Both: a larger x and the z that the side view has on its right.
+    assert.equal(insideCuts([fromFront, fromSide], 10 + 5, -4, 2 + 5 * deep), true);
+    assert.equal(insideCuts([fromFront, fromSide], 10 + 5, -4, 2 - 5 * deep), false);
+    assert.equal(insideCuts([fromFront, fromSide], 10 - 5, -4, 2 + 5 * deep), false);
+    // No cut takes nothing; a place with no place is in none.
+    assert.equal(insideCuts([], 10, -4, 2), false);
+    assert.equal(insideCuts([regionCut(front, WIDTH, HEIGHT, frame, STORED, whole)], NaN, NaN, NaN), false);
+    // Behind the camera: the division would put it on the screen, mirrored. It is not taken.
+    const behind = [10, -4, 2 + (front.distance * 1.5) / (STORED.scale * frame.size)];
+    assert.equal(insideCuts([regionCut(front, WIDTH, HEIGHT, frame, STORED, whole)], behind[0], behind[1], behind[2]), false);
+});
+
+test('a lasso that crosses itself takes everything its stroke goes around', () => {
+    // A five-pointed star drawn in one stroke, on a screen from -1 to 1, seen through a matrix that leaves a place
+    // where it is. The stroke goes around the star's middle twice: counting crossings (odd means inside) would leave
+    // the middle out. The server counts windings (backend/tests/test_region_3d.py has this star), and so does this.
+    const star = [0, 1, 2, 3, 4].map(i => {
+        const angle = (90 + 144 * i) * Math.PI / 180;
+        return [0.9 * Math.cos(angle), 0.9 * Math.sin(angle)];
+    });
+    const cut = { matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], polygon: star };
+    const at = (radius, degrees) => [radius * Math.cos(degrees * Math.PI / 180), radius * Math.sin(degrees * Math.PI / 180)];
+    assert.equal(insideCuts([cut], 0, 0, 0), true, 'the middle');
+    for (const tip of [90, 162, 234, 306, 18]) assert.equal(insideCuts([cut], ...at(0.6, tip), 0), true, `the tip at ${tip}`);
+    for (const notch of [54, 126, 198, 270, 342]) assert.equal(insideCuts([cut], ...at(0.6, notch), 0), false, `between the tips at ${notch}`);
+    assert.equal(insideCuts([cut], 0.95, 0.95, 0), false, 'outside the star');
+    // Drawn the other way round it takes the same.
+    const reversed = { ...cut, polygon: [...star].reverse() };
+    assert.equal(insideCuts([reversed], 0, 0, 0), true);
+    assert.equal(insideCuts([reversed], ...at(0.6, 54), 0), false);
+});
+
+test('a cut keeps its numbers short, and an outline that goes around nothing makes no cut', () => {
+    const frame = sceneFrame(WIDTH, HEIGHT);
+    const camera = { ...wholeCamera(WIDTH, HEIGHT, 0.6), yaw: 0.9, pitch: -0.3 };
+    // 250 mouse moves around the canvas's middle, at pixel fractions.
+    const moves = Array.from({ length: 250 }, (_, i) => ({
+        x: WIDTH / 2 + 200.37 * Math.cos(i * 2 * Math.PI / 250), y: HEIGHT / 2 + 150.91 * Math.sin(i * 2 * Math.PI / 250),
+    }));
+    const cut = regionCut(camera, WIDTH, HEIGHT, frame, STORED, moves);
+    // The outline to 4 decimals of the screen (a twentieth of a pixel here) and the matrix to 9 digits: what the page
+    // tests with is what the link holds and the server tests with.
+    assert.ok(cut.polygon.every(corner => corner.every(n => Number(n.toFixed(4)) === n)), 'the outline');
+    assert.ok(cut.matrix.every(n => Number(n.toPrecision(9)) === n), 'the matrix');
+    // A point given twice in a row, and the first point given again at the end, are kept once.
+    const square = [{ x: 10, y: 10 }, { x: 300, y: 10 }, { x: 300, y: 10 }, { x: 300, y: 300 }, { x: 10, y: 300 }, { x: 10, y: 10 }];
+    assert.equal(regionCut(camera, WIDTH, HEIGHT, frame, STORED, square).polygon.length, 4);
+    // Back at its start after one other point, or fewer than three different points: a click that slipped, no lasso.
+    const p = { x: 100, y: 100 }, q = { x: 101, y: 100 };
+    assert.equal(regionCut(camera, WIDTH, HEIGHT, frame, STORED, [p, q, p]), null);
+    assert.equal(regionCut(camera, WIDTH, HEIGHT, frame, STORED, [p, q, p, q, p]), null);
+    assert.equal(regionCut(camera, WIDTH, HEIGHT, frame, STORED, [p, p, p]), null);
+    assert.equal(regionCut(camera, WIDTH, HEIGHT, frame, STORED, [p, q]), null);
 });

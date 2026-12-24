@@ -38,7 +38,7 @@ test('every frozen f= link still opens on its stages', async () => {
 
 test('the frozen links cover each kind of chip', () => {
     const operators = JSON.stringify(FIXTURES.f.map((fixture) => fixture.stages));
-    for (const operator of ['geo_polygon', 'embedding_polygon', 'concept_exclude', '"in"']) assert.ok(operators.includes(operator), operator);
+    for (const operator of ['geo_polygon', 'embedding_polygon', 'embedding_region_3d', 'concept_exclude', '"in"']) assert.ok(operators.includes(operator), operator);
     assert.ok(FIXTURES.f.some((fixture) => fixture.stages.some((stage) => stage.type === 'similarity')));
     assert.ok(FIXTURES.f.some((fixture) => fixture.stages.some((stage) => stage.type === 'selection')));
 });

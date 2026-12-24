@@ -515,6 +515,95 @@
           }
         }
       ]
+    },
+    {
+      "name": "region of a 3D layout",
+      "f": "1.XZDBioQwEER_ZehzJyRqdCbn2R_YqwSJppWAM4pmlhXx35e4ugxLDqlqqnlFrzAH29EMulwhLCOBhtb3gSZAcDQ3kx-DH56g4eNRk3P-2c2X9H75pC6O8UzrFVpPvQMNlFDV9H4EhGGkyYZhitNzvZr21Sp1gPBl-xft8IcNk_8GXUquUBwv4clhomCCK2SSizwaiSzFjCsseKHwahDGoV-62LUsf6OCK4Pl3-6pBS-i3jO7Nhu-FYi8AyLfOxzFuNw9S3Z4jsU_skQmI-n8pDGbQejtMrxCWvl4IlHfGmFVyvJGEcvaK7GbSywTVtZJk7qMVAvbZrYf",
+      "stages": [
+        {
+          "type": "filter",
+          "description": "Embeddings 3D Region",
+          "filter": {
+            "field": "e2e_clip",
+            "operator": "embedding_region_3d",
+            "value": [
+              {
+                "matrix": [
+                  1.5,
+                  0,
+                  0,
+                  0,
+                  0,
+                  2.25,
+                  0,
+                  0,
+                  0.25,
+                  -0.5,
+                  -1.0625,
+                  -1,
+                  -3,
+                  4.5,
+                  7.75,
+                  8
+                ],
+                "polygon": [
+                  [
+                    -0.5,
+                    -0.5
+                  ],
+                  [
+                    0.25,
+                    -0.5
+                  ],
+                  [
+                    0.25,
+                    0.75
+                  ],
+                  [
+                    -0.5,
+                    0.75
+                  ]
+                ]
+              },
+              {
+                "matrix": [
+                  0,
+                  0,
+                  1.0625,
+                  1,
+                  0,
+                  2.25,
+                  0,
+                  0,
+                  1.5,
+                  0,
+                  0.125,
+                  0,
+                  -2,
+                  4.5,
+                  6,
+                  7
+                ],
+                "polygon": [
+                  [
+                    -1,
+                    -1
+                  ],
+                  [
+                    0,
+                    -1
+                  ],
+                  [
+                    0,
+                    1
+                  ]
+                ]
+              }
+            ],
+            "layout3_id": "0b9c0a53-6c5e-4f8e-9d2a-0a1b2c3d4e5f"
+          }
+        }
+      ]
     }
   ]
 }

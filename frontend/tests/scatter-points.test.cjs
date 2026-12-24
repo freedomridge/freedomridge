@@ -217,6 +217,8 @@ test('3D places are set into one frame: the longest axis from -0.5 to 0.5, the o
     assert.deepEqual([...framed.ys], [-0.125, 0.125, NaN, 0]);
     assert.deepEqual([...framed.zs], [-0.125, 0.125, NaN, 0]);
     assert.equal(framed.missing, 1);
+    // The frame itself, for what must go from a stored place to the drawing (a lasso's cut): framed = (stored - middle) * scale.
+    assert.deepEqual([[...framed.middle], framed.scale], [[4, 11, 0], 1 / 8]);
     // How far the farthest loaded point is from the middle: here the two ends of the long axis.
     assert.ok(Math.abs(framed.reach - Math.hypot(0.5, 0.125, 0.125)) < 1e-6);
     // Points that came without 3D places: nothing to frame.

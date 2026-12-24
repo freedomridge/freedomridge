@@ -461,18 +461,24 @@ async def get_dataset(id: int, request: Request, brief: bool = False):
         'sidebar_expand_all': await _sidebar_expands_all(id),
         'default_view': await _default_view(row['default_view_id']),
         'map_layouts': await _map_layouts(id),
+        'map_layouts3': await _map_layouts(id, 'layout3_id'),
     }
 
 
-async def _map_layouts(dataset_id: int) -> Dict[str, str]:
+async def _map_layouts(dataset_id: int, column: str = 'layout_id') -> Dict[str, str]:
     """Each embeddings map's current layout id (embedding_layouts), by map: a whole-image field, or a patch scale. A
     map not listed has not been laid out again since the upgrade that added layout ids: its layout id is null, and a
-    lasso saved without one was drawn on that layout, so it is stale only once the map is listed here with an id."""
+    lasso saved without one was drawn on that layout, so it is stale only once the map is listed here with an id.
+
+    With `column` 'layout3_id': each map's 3D layout, for the maps that have one (a region drawn on the 3D view
+    records it)."""
+    assert column in ('layout_id', 'layout3_id')
     rows = await db.fetch(
-        'SELECT field_name, layout_id::text FROM embedding_layouts WHERE dataset_id = $1 AND layout_id IS NOT NULL',
+        f'SELECT field_name, {column}::text AS id FROM embedding_layouts '
+        f'WHERE dataset_id = $1 AND {column} IS NOT NULL',
         dataset_id,
     )
-    return {row['field_name']: row['layout_id'] for row in rows}
+    return {row['field_name']: row['id'] for row in rows}
 
 
 async def _default_view(view_id: Optional[int]) -> Optional[Dict[str, Any]]:
@@ -5247,6 +5253,89 @@ def _points_sql(field: str, id_col: str, args: List[Any], arg_idx: int) -> tuple
     return f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {id_col} AND {match})", arg_idx
 
 
+def _places3_sql(field: str, id_col: str, args: List[Any], arg_idx: int) -> tuple[str, int]:
+    """The row (its id column `id_col`) has a place in the field's 3D layout: what a NOT around a region of that layout
+    needs (backend/negation.py)."""
+    args.append(field)
+    return (
+        f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {id_col} "
+        f"AND ep.field_name = ${arg_idx} AND ep.x3 IS NOT NULL)"
+    ), arg_idx + 1
+
+
+_REGION_3D_SHAPE = (
+    "embedding_region_3d takes a list of cuts, each {'matrix': 16 numbers, 'polygon': at least 3 [x, y] points}"
+)
+
+
+def _region_3d_cuts(value: Any) -> list[tuple[list[float], list[tuple[float, float]]]]:
+    """The cuts of an `embedding_region_3d` value, each (matrix, outline) as floats; none for a value that is no cut at
+    all (None, an empty list), which compares nothing. Anything else that is not a list of whole cuts is refused: a
+    region is never read as something wider than what was drawn."""
+    if value is None or value == []:
+        return []
+
+    def number(item: Any) -> bool:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return False
+        try:
+            return math.isfinite(float(item))
+        except OverflowError:  # a whole number too large to be a float
+            return False
+
+    refused = HTTPException(status_code=400, detail=_REGION_3D_SHAPE)
+    if not isinstance(value, list):
+        raise refused
+    cuts = []
+    for cut in value:
+        matrix = cut.get('matrix') if isinstance(cut, dict) else None
+        outline = cut.get('polygon') if isinstance(cut, dict) else None
+        if not (isinstance(matrix, list) and len(matrix) == 16 and all(number(item) for item in matrix)):
+            raise refused
+        if not (
+            isinstance(outline, list)
+            and len(outline) >= 3
+            and all(isinstance(p, (list, tuple)) and len(p) >= 2 and number(p[0]) and number(p[1]) for p in outline)
+        ):
+            raise refused
+        corners = [(float(p[0]), float(p[1])) for p in outline]
+        # An outline may come closed (its last point the first again). What is left must still be three points:
+        # back at the start after two, it goes around nothing, and the database takes no ring of three points.
+        if corners[-1] == corners[0]:
+            corners.pop()
+        if len(corners) < 3:
+            raise refused
+        cuts.append(([float(item) for item in matrix], corners))
+    return cuts
+
+
+def _cut_3d_sql(matrix: list[float], outline: list[tuple[float, float]]) -> str:
+    """The test of an embedding_coordinates row (`ep`, with a 3D place) for one cut of a 3D region: the view draws the
+    point (in front of the camera, between its near and far planes) and its place on the screen is inside the lasso.
+
+    `matrix` takes the stored place (x3, y3, z3, 1) to the view's clip space, column after column as WebGL has it;
+    `outline` is the lasso on a screen that runs from -1 to 1 both ways. The numbers are float-validated, so they are
+    written into the statement as they are. The screen box is tested before the outline, without a division; the
+    division for the outline's own test is by a distance the first test found above 0 (NULLIF, as SQL promises no
+    order of evaluation)."""
+
+    def clip(row: int) -> str:
+        m = matrix
+        return f"(({m[row]!r}) * ep.x3 + ({m[4 + row]!r}) * ep.y3 + ({m[8 + row]!r}) * ep.z3 + ({m[12 + row]!r}))"
+
+    cx, cy, cz, cw = clip(0), clip(1), clip(2), clip(3)
+    ring = outline if outline[0] == outline[-1] else [*outline, outline[0]]
+    us, vs = [u for u, _ in ring], [v for _, v in ring]
+    wkt = "POLYGON((" + ", ".join(f"{u!r} {v!r}" for u, v in ring) + "))"
+    return (
+        f"({cw} > 0 AND {cz} BETWEEN -{cw} AND {cw} "
+        f"AND {cx} BETWEEN ({min(us)!r}) * {cw} AND ({max(us)!r}) * {cw} "
+        f"AND {cy} BETWEEN ({min(vs)!r}) * {cw} AND ({max(vs)!r}) * {cw} "
+        f"AND ST_Contains(ST_GeomFromText('{wkt}', 0), "
+        f"ST_SetSRID(ST_MakePoint({cx} / NULLIF({cw}, 0), {cy} / NULLIF({cw}, 0)), 0)))"
+    )
+
+
 class _GrainRows:
     """The compiler's side of backend/grain_reading.py: the SQL for a row's tests, its objects and an object's image.
     The partners' subqueries are the lone operators' (has_matching_object, parent_matches, below): each an EXISTS
@@ -5406,6 +5495,9 @@ class _GrainRows:
         if kind == 'points':
             sql, self.arg_idx = _points_sql(need[1], row.id_col, self.args, self.arg_idx)
             return sql
+        if kind == 'places3':
+            sql, self.arg_idx = _places3_sql(need[1], row.id_col, self.args, self.arg_idx)
+            return sql
         if kind == 'elements':
             return 'FALSE' if self._skip(self.record_name(need[1]), row) else _elements_sql(need[1])
         return self.test(_scored(need[1]), row)
@@ -5428,6 +5520,8 @@ class _GrainRows:
             return not (isinstance(point, (list, tuple)) and len(point) >= 2)
         if operator in ('embedding_polygon', 'embedding_polygon_exclude'):
             return not isinstance(value, list) or len(value) < 3
+        if operator == 'embedding_region_3d':
+            return value is None or value == []
         return False
 
     def keyed(self, node: Any, row: _GrainRow) -> str:
@@ -7005,6 +7099,35 @@ def _compile_filter_node(
                 has_point, arg_idx = _points_sql(field, outer_id, args, arg_idx)
                 return f"({has_point} AND NOT {inside})", arg_idx
             return inside, arg_idx
+
+        elif op == 'embedding_region_3d':
+            # A region of the field's 3D layout, cut out by lassos drawn on the embeddings panel's 3D view: value =
+            # [{'matrix': [16 numbers], 'polygon': [[x, y], ...]}, ...], one cut a lasso (_cut_3d_sql). A sample is in
+            # it when its point on the map has a 3D place that every cut's view draws inside that cut's outline: a
+            # lasso goes through the whole depth of the cloud, and each further one, drawn from another side, narrows
+            # the region. Applied here, on every point of the map, so a region drawn on a sampled scatter takes the
+            # points that were not drawn too. One read of the map's rows whatever the number of cuts: a row is given
+            # to a cut only when the cuts before it took it.
+            if _PATCH_FIELD.search(field):
+                raise HTTPException(
+                    status_code=400,
+                    detail="embedding_region_3d is for a whole-image map: a patch scale has no 3D layout",
+                )
+            # The 3D layout it was drawn on (`layout3_id`, from the scatter) is the app's to compare with the map's
+            # current one, to warn when the 3D layout was made again since: it never changes what is selected.
+            layout3 = node.get('layout3_id')
+            if layout3 is not None and (not isinstance(layout3, str) or len(layout3) > 64):
+                raise HTTPException(status_code=400, detail="embedding_region_3d layout3_id must be a string or null")
+            cuts = _region_3d_cuts(val)
+            if not cuts:
+                return "FALSE", arg_idx
+            outer_id = field_mapping['id'] if (field_mapping and 'id' in field_mapping) else 'samples.id'
+            args.append(field)
+            inside = " AND ".join(_cut_3d_sql(matrix, outline) for matrix, outline in cuts)
+            return (
+                f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {outer_id} "
+                f"AND ep.field_name = ${arg_idx} AND ep.x3 IS NOT NULL AND {inside})"
+            ), arg_idx + 1
 
         else:
             # A field leaf with an unrecognized operator must not silently match

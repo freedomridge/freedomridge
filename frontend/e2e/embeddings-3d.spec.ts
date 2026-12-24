@@ -1,10 +1,11 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
-import { AUTH_STATE } from './helpers';
+import { AUTH_STATE, expectTotal } from './helpers';
 import { adminLogin, apiFetch, deleteDatasetAndWait } from './api';
 import { scatterColours } from './scatter-picture';
 import {
-    cameraForSize, cameraMatrix, depthUnder, placeAt, sceneFrame, seenFrom, toScreen, turnedAround, wholeCamera, zoomedToward,
-    type ScatterCamera,
+    cameraForSize, cameraMatrix, depthUnder, insideCuts, placeAt, regionCut, sceneFrame, seenFrom, toScreen, turnedAround, wholeCamera,
+    zoomedToward,
+    type RegionCut, type ScatterCamera,
 } from '../lib/scatter-camera';
 
 // The embeddings panel's 3D view: the map's second layout, the same points in three dimensions, drawn through a
@@ -297,4 +298,227 @@ test('a filter that shows only points with no 3D place says that, and not that t
     await expect(page.getByTestId('embeddings-make-3d')).toHaveText('Make the 3D layout again');
     await expect(canvas).toHaveAttribute('data-view', '2d');
     await expect(page.getByTestId('embeddings-point-count')).toHaveText(/^2 points/);
+});
+
+test('lassos on the 3D view: each narrows the selection to what is inside all of them, and Shift+Click clears it', async ({ page }) => {
+    await page.goto(`/datasets/${spaceId}`);
+    const canvas = page.getByTestId('embeddings-canvas');
+    await expect(page.getByTestId('embeddings-point-count')).toHaveText(/^8 points/, { timeout: 30_000 });
+    await page.getByTestId('embeddings-view-3d').click();
+    await expect(canvas).toHaveAttribute('data-view', '3d', { timeout: 15_000 });
+    await expect(page.getByTestId('embeddings-hint')).toContainText('Shift+Drag to lasso, again to narrow');
+    let { width, height } = await size(canvas);
+    let camera = wholeCamera(width, height, REACH);
+    // The layout as it is stored, for the cuts: each axis from 0 to 10, framed about 5 to a tenth.
+    const STORED = { middle: [5, 5, 5], scale: 1 / 10 };
+    const selected = page.getByTestId('embeddings-selected-text');
+
+    // A lasso around everything left of `split` (canvas px), top to bottom, with Shift held; the outline it makes.
+    const lassoLeftOf = async (split: number) => {
+        const box = (await canvas.boundingBox())!;
+        const corners = [[2, 2], [split, 2], [split, height - 2], [2, height - 2]].map(([x, y]) => [Math.round(box.x + x), Math.round(box.y + y)]);
+        await page.keyboard.down('Shift');
+        await page.mouse.move(corners[0][0], corners[0][1]);
+        await page.mouse.down();
+        for (const [x, y] of [...corners.slice(1), corners[0]]) await page.mouse.move(x, y, { steps: 8 });
+        await page.mouse.up();
+        await page.keyboard.up('Shift');
+        return corners.map(([x, y]) => ({ x: x - box.x, y: y - box.y }));
+    };
+    // Where to split so that the lasso takes `keep` of the points in `among`, well clear of every point.
+    const splitFor = (among: number[], keep: number) => {
+        const xs = among.map(i => drawnAt(camera, width, height)[i][0]).sort((a, b) => a - b);
+        expect(xs[keep] - xs[keep - 1]).toBeGreaterThan(16);
+        return (xs[keep - 1] + xs[keep]) / 2;
+    };
+    const inside = (cuts: RegionCut[]) => SPACE.map((_, i) => i).filter(i => insideCuts(cuts, SPACE[i][0], SPACE[i][1], SPACE[i][2]));
+    // The page around the canvas changes when a selection is shown, and the canvas with it: the camera follows.
+    const settled = async () => {
+        await page.waitForTimeout(400);
+        const now = await size(canvas);
+        camera = cameraForSize(camera, width, height, now.width, now.height);
+        ({ width, height } = now);
+    };
+
+    // The first lasso: the three points drawn farthest left, whatever their depth.
+    const all = SPACE.map((_, i) => i);
+    const first = regionCut(camera, width, height, sceneFrame(width, height), STORED, await lassoLeftOf(splitFor(all, 3)))!;
+    const afterFirst = inside([first]);
+    expect(afterFirst).toHaveLength(3);
+    await expect(selected).toHaveText('3 selected');
+    await settled();
+
+    // The view turned, and a second lasso from that side around two of the three: only what both took stays.
+    const box = (await canvas.boundingBox())!;
+    const start = [Math.round(box.x + width / 2), Math.round(box.y + height / 2)];
+    const depth = depthUnder(cameraMatrix(camera, width, height), FRAMED, sceneFrame(width, height), start[0] - box.x, start[1] - box.y, width, height);
+    const pivot = placeAt(camera, start[0] - box.x, start[1] - box.y, depth ?? camera.distance, width, height);
+    const seen = seenFrom(camera, pivot);
+    await page.mouse.move(start[0], start[1]);
+    await page.mouse.down();
+    await page.mouse.move(start[0] + 150, start[1] + 30, { steps: 6 });
+    await page.mouse.up();
+    camera = turnedAround(camera, pivot, seen, 150, 30);
+    await expect(selected).toHaveText('3 selected');  // turning the view selects nothing
+    const second = regionCut(camera, width, height, sceneFrame(width, height), STORED, await lassoLeftOf(splitFor(afterFirst, 2)))!;
+    const afterSecond = inside([first, second]);
+    expect(afterSecond.length).toBeGreaterThan(0);
+    expect(afterSecond.length).toBeLessThan(3);
+    expect(afterSecond.every(i => afterFirst.includes(i))).toBe(true);
+    await expect(selected).toHaveText(`${afterSecond.length} selected · 2 lassos`);
+
+    // Shift+Click clears the selection and its lassos; the next lasso starts anew.
+    await settled();
+    const again = (await canvas.boundingBox())!;
+    await page.keyboard.down('Shift');
+    await page.mouse.click(Math.round(again.x + width / 2), Math.round(again.y + 10));
+    await page.keyboard.up('Shift');
+    await expect(page.getByTestId('embeddings-selected-count')).toHaveCount(0);
+    await settled();
+    const fresh = regionCut(camera, width, height, sceneFrame(width, height), STORED, await lassoLeftOf(splitFor(all, 4)))!;
+    await expect(selected).toHaveText(`${inside([fresh]).length} selected`);
+    expect(inside([fresh])).toHaveLength(4);
+});
+
+// On a sampled map the page draws some of the points and the lassos are applied by the server to all of them. The
+// server samples a map of more than 100,000 points, so here the page is given a sampled answer of a small one: of the
+// map's 300 points it gets the eight corners of the layout's cube (which set the frame) and a third of the rest, with
+// the header's `sampled` set. Everything else is the real thing: the cuts the page makes, the filter it sends, and
+// the server's test of all 300 stored places.
+test('on a sampled map two lassos are applied to every point of the map, and a click that slips makes no lasso', async ({ page }) => {
+    const CLOUD: number[][] = [
+        ...[0, 1, 2, 3, 4, 5, 6, 7].map(corner => [corner & 1 ? 10 : 0, corner & 2 ? 10 : 0, corner & 4 ? 10 : 0]),
+        ...Array.from({ length: 292 }, (_, i) => [1 + (i * 37 % 81) / 10, 1 + (i * 53 % 79) / 9.875, 1 + (i * 71 % 83) / 10.375]),
+    ];
+    const drawn = (i: number) => i < 8 || i % 3 === 0;
+    const id = (await apiFetch(cookie, '/datasets', { method: 'POST', body: JSON.stringify({ name: `e2e-3d-cloud-${Date.now()}` }) })).id;
+    try {
+        const { ids } = await apiFetch(cookie, `/datasets/${id}/samples`, {
+            method: 'POST',
+            body: JSON.stringify({ samples: CLOUD.map((_, i) => ({
+                filepath: `s3://e2e-3d-cloud/s${i}.jpg`, embeddings: { [FIELD]: Array.from({ length: 4 }, (_, d) => Math.sin(i + d)) },
+            })) }),
+        });
+        const samples = ids as number[];
+        await apiFetch(cookie, `/datasets/${id}/embeddings/coordinates?field_name=${FIELD}`, {
+            method: 'POST', body: JSON.stringify(samples.map((sampleId, i) => ({ sample_id: sampleId, x: i % 20, y: Math.floor(i / 20) }))),
+        });
+        await apiFetch(cookie, `/datasets/${id}/embeddings/recompute-viz-rank?field_name=${FIELD}&full=true`, { method: 'POST' });
+        await apiFetch(cookie, `/datasets/${id}/embeddings/coordinates3?field_name=${FIELD}`, {
+            method: 'POST', body: JSON.stringify(samples.map((sampleId, i) => ({ sample_id: sampleId, x3: CLOUD[i][0], y3: CLOUD[i][1], z3: CLOUD[i][2] }))),
+        });
+        const kept = new Set(samples.filter((_, i) => drawn(i)));
+
+        // The map's answer with only the kept points in it, said to be a sample.
+        await page.route('**/embeddings/query?format=bin', async route => {
+            const answer = await route.fetch();
+            const body = await answer.body();
+            const headerLength = body.readUInt32LE(0);
+            const header = JSON.parse(body.subarray(4, 4 + headerLength).toString());
+            expect(header.fields).not.toContain('value');
+            const columns = body.subarray(4 + headerLength);
+            const rows = Array.from({ length: header.count }, (_, row) => row).filter(row => kept.has(columns.readInt32LE(row * 4)));
+            const sampled = Buffer.alloc(header.fields.length * rows.length * 4);
+            for (let column = 0; column < header.fields.length; column++) {
+                rows.forEach((row, at) => columns.copy(sampled, (column * rows.length + at) * 4, (column * header.count + row) * 4, (column * header.count + row + 1) * 4));
+            }
+            let described = JSON.stringify({ ...header, count: rows.length, sampled: true });
+            described += ' '.repeat((4 - Buffer.byteLength(described) % 4) % 4);
+            const length = Buffer.alloc(4);
+            length.writeUInt32LE(Buffer.byteLength(described));
+            await route.fulfill({ response: answer, body: Buffer.concat([length, Buffer.from(described), sampled]) });
+        });
+        const failures: string[] = [];
+        page.on('response', response => { if (response.status() >= 500) failures.push(`${response.status()} ${response.url()}`); });
+
+        await page.goto(`/datasets/${id}`);
+        const canvas = page.getByTestId('embeddings-canvas');
+        await expect(page.getByTestId('embeddings-point-count')).toHaveText(`${kept.size} / 300 points`, { timeout: 30_000 });
+        await page.getByTestId('embeddings-view-3d').click();
+        await expect(canvas).toHaveAttribute('data-view', '3d', { timeout: 15_000 });
+        let { width, height } = await size(canvas);
+        let camera = wholeCamera(width, height, REACH);
+        const STORED = { middle: [5, 5, 5], scale: 1 / 10 };
+        const selected = page.getByTestId('embeddings-selected-text');
+        const draft = page.getByTestId('draft-filters');
+
+        // Where the camera draws every point of the map, the ones the page was not given too.
+        const screen = () => {
+            const matrix = cameraMatrix(camera, width, height), frame = sceneFrame(width, height);
+            return CLOUD.map(place => toScreen(
+                [frame.x + (place[0] / 10 - 0.5) * frame.size, frame.y + (place[1] / 10 - 0.5) * frame.size, (place[2] / 10 - 0.5) * frame.size],
+                matrix, width, height,
+            ));
+        };
+        // A place for a lasso's edge near `wanted` with no point of the map within 3 px of it, along x or along y.
+        const clear = (axis: 0 | 1, wanted: number) => {
+            const taken = screen().map(point => point[axis]);
+            for (let step = 0; step < 200; step++) {
+                for (const at of [wanted + step, wanted - step]) if (taken.every(value => Math.abs(value - at) > 3)) return Math.round(at);
+            }
+            throw new Error('no clear place for the lasso');
+        };
+        // A lasso around a box of the canvas (px), with Shift held; the outline it makes.
+        const lassoBox = async (left: number, top: number, right: number, bottom: number) => {
+            const box = (await canvas.boundingBox())!;
+            const corners = [[left, top], [right, top], [right, bottom], [left, bottom]].map(([x, y]) => [Math.round(box.x + x), Math.round(box.y + y)]);
+            await page.keyboard.down('Shift');
+            await page.mouse.move(corners[0][0], corners[0][1]);
+            await page.mouse.down();
+            for (const [x, y] of [...corners.slice(1), corners[0]]) await page.mouse.move(x, y, { steps: 8 });
+            await page.mouse.up();
+            await page.keyboard.up('Shift');
+            return corners.map(([x, y]) => ({ x: x - box.x, y: y - box.y }));
+        };
+        const settled = async () => {
+            await page.waitForTimeout(400);
+            const now = await size(canvas);
+            camera = cameraForSize(camera, width, height, now.width, now.height);
+            ({ width, height } = now);
+        };
+        const inside = (cuts: RegionCut[], among: (i: number) => boolean) =>
+            CLOUD.filter((place, i) => among(i) && insideCuts(cuts, place[0], place[1], place[2])).length;
+
+        // The first lasso: the left part of the view. The panel counts the points it drew; the page's chip for what
+        // is not yet applied names the selection as the applied filter will be named.
+        const first = regionCut(camera, width, height, sceneFrame(width, height), STORED, await lassoBox(2, 2, clear(0, width * 0.55), height - 2))!;
+        await expect(selected).toHaveText(`${inside([first], drawn)} selected`);
+        await expect(draft.getByText('Embeddings 3D region')).toBeVisible();
+        await settled();
+
+        // A Shift+Click that slips by a pixel and comes back is a click: it clears, and asks the server for nothing
+        // it would refuse.
+        const box = (await canvas.boundingBox())!;
+        const spot = [Math.round(box.x + width / 2), Math.round(box.y + 10)];
+        await page.keyboard.down('Shift');
+        await page.mouse.move(spot[0], spot[1]);
+        await page.mouse.down();
+        await page.mouse.move(spot[0] + 1, spot[1]);
+        await page.mouse.move(spot[0], spot[1]);
+        await page.mouse.up();
+        await page.keyboard.up('Shift');
+        await expect(page.getByTestId('embeddings-selected-count')).toHaveCount(0);
+        await expect(draft).toHaveCount(0);
+        await settled();
+
+        // Two lassos again: the left part, then of that the upper part.
+        const left = regionCut(camera, width, height, sceneFrame(width, height), STORED, await lassoBox(2, 2, clear(0, width * 0.55), height - 2))!;
+        await expect(selected).toHaveText(`${inside([left], drawn)} selected`);
+        await settled();
+        const upper = regionCut(camera, width, height, sceneFrame(width, height), STORED, await lassoBox(2, 2, width - 2, clear(1, height * 0.55)))!;
+        const cuts = [left, upper];
+        await expect(selected).toHaveText(`${inside(cuts, drawn)} selected · 2 lassos`);
+
+        // Applied, the region is the filter: the server takes every point of the map inside both lassos, more than
+        // the page drew.
+        const all = inside(cuts, () => true);
+        expect(all).toBeGreaterThan(inside(cuts, drawn));
+        expect(all).toBeLessThan(inside([left], () => true));
+        await page.getByTestId('apply-filters').click();
+        await expect(page.getByTestId('query-stage-chip')).toContainText(`Embeddings 3D region · ${FIELD} map · 2 lassos`);
+        await expectTotal(page, all);
+        expect(failures).toEqual([]);
+    } finally {
+        await deleteDatasetAndWait(cookie, id, 120_000);
+    }
 });

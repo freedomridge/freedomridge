@@ -14,9 +14,9 @@ import {
     type ScatterRow,
 } from '@/lib/scatter-points';
 import {
-    cameraForSize, cameraMatrix, depthUnder, flatCamera, mixedCamera, moved, placeAt, sceneFrame, seenFrom, turnedAround, wholeCamera,
-    zoomedToward,
-    type ScatterCamera,
+    cameraForSize, cameraMatrix, depthUnder, flatCamera, insideCuts, mixedCamera, moved, placeAt, regionCut, sceneFrame, seenFrom,
+    turnedAround, wholeCamera, zoomedToward,
+    type RegionCut, type ScatterCamera,
 } from '@/lib/scatter-camera';
 
 interface Props {
@@ -25,7 +25,12 @@ interface Props {
     // ids = visible points for immediate highlight; region = the FULL lasso as a
     // server-side filter (object to set, null to clear, omitted = highlight only), with the layout of the map it was
     // drawn on (layoutId: the scatter's layout_id) and, until 2.12, its model (lib/stale-lasso.ts lassoFilter).
-    onSelection: (ids: number[], region?: { field: string; polygon: number[][]; token: string; total: number; layoutId?: string | null; modelId?: string | null } | null) => void;
+    // A lasso drawn on the 3D view sends `cuts` (every lasso of the selection so far, each with its view) and
+    // `layout3Id`, the 3D layout they were drawn on, in place of a polygon (lib/stale-lasso.ts lassoFilter).
+    onSelection: (ids: number[], region?: {
+        field: string; polygon: number[][]; token: string; total: number; layoutId?: string | null; modelId?: string | null;
+        cuts?: RegionCut[]; layout3Id?: string | null;
+    } | null) => void;
     selectedIds: number[];
     filters?: ComplexFilter;
     hasObjects?: boolean;  // dataset has object rows -> cross-grain link applies to the scatter
@@ -36,6 +41,7 @@ interface Props {
 }
 
 const NO_PATCH_KEYS: ReadonlySet<string> = new Set();
+const NO_CUTS: RegionCut[] = [];
 const NO_BYTES = new Uint8Array(0);
 // PLAIN_COLOUR (#3b82f6) as bytes: every point when the map is not coloured by a field.
 const PLAIN_BYTES = [59, 130, 246] as const;
@@ -126,7 +132,15 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     // A turn or a move of the 3D camera under way, and where the wheel is zooming toward.
     const drag3 = useRef<{ x: number; y: number; turn?: { pivot: [number, number, number]; seen: [number, number, number] } } | null>(null);
     const zoomAnchor = useRef<{ x: number; y: number; at: number; place: [number, number, number] } | null>(null);
+    // Whether the lasso being drawn was begun on the 3D view: it ends as a lasso of that view or as nothing.
+    const lassoOn3d = useRef(false);
     const [pivotAt, setPivotAt] = useState<{ x: number; y: number } | null>(null);
+    // The lassos drawn on the 3D view that make the selection so far, each with the view it was drawn through, and
+    // the selection they made. A lasso goes through the whole depth of the cloud, so in 3D each further one narrows
+    // the selection to what is inside all of them: drawn from another side, it cuts the depth the first went through.
+    // They count only while the page's selection is still the one they made (cuts3, below): cleared, or replaced by
+    // anything else on the page, the next lasso starts anew.
+    const [selection3, setSelection3] = useState<{ cuts: RegionCut[]; ids: number[]; field: string; layout3: string | null } | null>(null);
 
     // Selection state
     const [isSelecting, setIsSelecting] = useState(false);
@@ -283,6 +297,10 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const mapLayout = embeddingsData?.layout_id ?? null;
     // The map's 3D layout, when it has one: every answer names it, asked with the 3D places or not.
     const mapLayout3 = embeddingsData?.layout3_id ?? null;
+    // The lassos of the 3D selection, while it is the page's selection and of this map's 3D layout as it is now.
+    const cuts3 = selection3 && selection3.ids === selectedIds && selection3.field === embeddingField && selection3.layout3 === mapLayout3
+        ? selection3.cuts
+        : NO_CUTS;
 
     // Extra points fetched for IDs not in the base sample (e.g., grid selections)
     const [extraPoints, setExtraPoints] = useState<ScatterRow[]>([]);
@@ -842,9 +860,9 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         // The camera as it is now (spaceRef), not as it was at the last render: several pointer events may come
         // between two renders, and each must go on from where the one before left the camera.
         const now3 = spaceRef.current;
-        if (now3) {
-            // On the way between the views nothing is moved. Shift is the lasso's, which the 3D view does not have yet.
-            if (now3.blend < 1 || e.shiftKey) return;
+        if (now3 && !(e.shiftKey && now3.blend === 1)) {
+            // On the way between the views nothing is moved. (Shift in the 3D view is the lasso's, below, as in 2D.)
+            if (now3.blend < 1) return;
             const sx = e.nativeEvent.offsetX, sy = e.nativeEvent.offsetY;
             if (e.button === 2) {
                 drag3.current = { x: e.clientX, y: e.clientY };
@@ -856,6 +874,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             return;
         }
         if (e.shiftKey) {
+            lassoOn3d.current = !!now3;
             setIsSelecting(true);
             setSelectionPolygon([{ x: e.nativeEvent.offsetX, y: e.nativeEvent.offsetY }]);
         } else {
@@ -895,6 +914,40 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         if (drag3.current) {
             drag3.current = null;
             setPivotAt(null);
+        }
+        const now3 = spaceRef.current;
+        if (isSelecting && lassoOn3d.current) {
+            // A lasso begun on the 3D view is a lasso of that view or nothing: it is never read as one on the 2D map,
+            // whatever the view has become while it was drawn (then it is dropped, and the selection stays).
+            lassoOn3d.current = false;
+            const { w, h } = canvasSize;
+            const on3d = now3 && now3.blend === 1 && framed3 && points.places3 ? { camera: now3.camera, places: points.places3, framed: framed3 } : null;
+            // No cut: the outline goes around nothing, which is a Shift+Click (also one that slipped by a pixel).
+            const cut = on3d && regionCut(on3d.camera, w, h, sceneFrame(w, h), on3d.framed, selectionPolygon);
+            if (on3d && cut) {
+                // Every point the view draws inside the outline, whatever its depth, and of those only the ones the
+                // lassos before it took too. The same test the server applies to every point of the map
+                // (lib/scatter-camera.ts), here on the points the page holds, so the selection shows at once.
+                const cuts = [...cuts3, cut];
+                const { xs, ys, zs } = on3d.places;
+                const taken: number[] = [];
+                for (let i = 0; i < points.count; i++) {
+                    if (insideCuts(cuts, xs[i], ys[i], zs[i])) taken.push(points.ids[i]);
+                }
+                setSelection3({ cuts, ids: taken, field: embeddingField, layout3: mapLayout3 });
+                onSelection(taken);
+                // A sampled scatter shows some of the map's points: the region itself is the selection then, applied
+                // by the server to all of them, with the 3D layout it was drawn on.
+                if (isSampled) {
+                    onSelection(taken, { field: embeddingField, polygon: [], token: '', total: 0, cuts, layout3Id: mapLayout3 });
+                }
+            } else if (on3d) {
+                onSelection([], null);  // Shift+Click clears the selection and its lassos, as on the 2D map
+            }
+            setSelectionPolygon([]);
+            setIsDragging(false);
+            setIsSelecting(false);
+            return;
         }
         if (isSelecting && selectionPolygon.length > 2 && containerRef.current) {
             const { width, height } = containerRef.current.getBoundingClientRect();
@@ -1188,7 +1241,9 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                             className="bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-400 hover:text-cyan-300 border border-cyan-500/50 text-xs px-2 py-0.5 rounded flex items-center gap-1 transition-colors"
                             title="Click to clear selection"
                         >
-                            <span>{selectedIds.length.toLocaleString()} selected</span>
+                            <span data-testid="embeddings-selected-text">
+                                {selectedIds.length.toLocaleString()} selected{cuts3.length > 1 ? ` · ${cuts3.length} lassos` : ''}
+                            </span>
                             <span>✕</span>
                         </button>
                     )}
@@ -1213,7 +1268,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                     <span className="flex-1" />
                     <span data-testid="embeddings-hint" className="text-[10px] text-zinc-600 whitespace-nowrap">
                         {in3d
-                            ? 'Scroll to zoom • Drag to turn • Right-drag to move'
+                            ? 'Shift+Drag to lasso, again to narrow • Shift+Click to clear • Scroll to zoom • Drag to turn • Right-drag to move'
                             : 'Shift+Drag to lasso • Scroll to zoom • Drag to pan'}
                     </span>
                 </div>

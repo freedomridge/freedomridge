@@ -19,8 +19,13 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   points, laid out in three dimensions. Choosing 3D flies the points from the map to their 3D places, and
   choosing 2D flies them back to the map as you left it. In 3D, scroll to zoom in on what is under the pointer, drag
   to turn the view around it, and right-drag to move; nearer points cover farther ones and far ones are dimmed, so
-  you can go into a part of the cloud. Colours, ticked samples and the selection show as on the map. Lassos are
-  drawn on the 2D map.
+  you can go into a part of the cloud. Colours, ticked samples and the selection show as on the map.
+  Shift+Drag draws a lasso in 3D as on the map. A lasso takes everything inside its outline, whatever its depth, so
+  in 3D each further lasso narrows the selection to what is inside all of them: turn the view and draw again to cut
+  the depth the first one went through. The panel says how many lassos are in play, and Shift+Click clears them. On
+  a sampled map the selection is the region itself, applied to every point of the map: a filter chip "Embeddings 3D
+  region", kept in links and saved views, which warns once the 3D layout was made again, as a lasso's chip does
+  for its map. It has no excluded form.
   A map gets its 3D layout from "Make 3D layout" in the 3D view (the server fits it, up to 200,000 points, edit
   level) or from the SDK for a larger one, as below. A point that reached the map after the 3D layout was made has no
   place in it: it is not drawn in 3D, the count beside the map is of the points drawn, and "N not in the 3D layout"

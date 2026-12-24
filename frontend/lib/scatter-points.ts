@@ -204,8 +204,12 @@ export function appendPoints(base: ScatterPoints, extra: ScatterPoints): Scatter
  * scale that makes the longest one run from -0.5 to 0.5 (a 3D layout keeps its proportions; the 2D drawing stretches
  * each axis to the panel). The extent is that of `base`, the loaded points, so points looked up later do not move the
  * others; NaN stays where a point has no place, and `missing` counts those. `reach` is how far the farthest loaded
- * point is from the frame's middle, for a first look that fits the layout. Null when the points came without. */
-export function framedPlaces3(points: ScatterPoints, base: ScatterPoints): (ScatterPlaces3 & { missing: number; reach: number }) | null {
+ * point is from the frame's middle, for a first look that fits the layout. `middle` and `scale` are the frame itself:
+ * framed = (stored - middle) * scale, for what must go from a stored place to the drawing (a lasso's cut for the
+ * server, lib/scatter-camera.ts regionCut). Null when the points came without. */
+export function framedPlaces3(
+    points: ScatterPoints, base: ScatterPoints,
+): (ScatterPlaces3 & { missing: number; reach: number; middle: [number, number, number]; scale: number }) | null {
     const places = points.places3;
     if (!places) return null;
     const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
@@ -236,7 +240,10 @@ export function framedPlaces3(points: ScatterPoints, base: ScatterPoints): (Scat
             if (squared > farthest) farthest = squared;  // NaN is not more
         }
     }
-    return { xs: framed(places.xs, 0), ys: framed(places.ys, 1), zs: framed(places.zs, 2), missing, reach: Math.sqrt(farthest) * scale };
+    return {
+        xs: framed(places.xs, 0), ys: framed(places.ys, 1), zs: framed(places.zs, 2), missing, reach: Math.sqrt(farthest) * scale,
+        middle: [middle[0], middle[1], middle[2]], scale,
+    };
 }
 
 export interface ColourStats {

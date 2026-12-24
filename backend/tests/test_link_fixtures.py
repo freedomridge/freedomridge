@@ -69,6 +69,7 @@ def test_the_fixtures_cover_every_operator_family_and_chip_kind():
         '"OR"',
         '"geo_polygon"',
         '"embedding_polygon"',
+        '"embedding_region_3d"',
         '"concept_exclude"',
     ):
         assert operator in operators, operator

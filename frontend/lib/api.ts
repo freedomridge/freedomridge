@@ -53,6 +53,8 @@ export interface Dataset {
     // GET /datasets/{id} only: each embeddings map's current layout id, by map (a whole-image field or a patch
     // scale). A map not listed has layout id null: not laid out again since the upgrade that added layout ids.
     map_layouts?: Record<string, string> | null;
+    /** The 3D layout's id of each map that has one (a region drawn on the 3D view records it). */
+    map_layouts3?: Record<string, string> | null;
     // Set when the dataset is a read-only mirror of one on a primary instance (docs/FOLLOWERS.md).
     mirror?: DatasetMirror | null;
     // The assistant may not read it (docs/ASSISTANT.md): this server's own, a mirror's too. Set at manage.
@@ -551,7 +553,7 @@ export interface ComplexFilter {
 
     // Leaf Node
     field?: string;
-    operator?: '=' | '!=' | '>' | '<' | '>=' | '<=' | 'in' | 'not in' | 'contains' | 'geo_polygon' | 'geo_polygon_exclude' | 'geo_region' | 'geo_region_exclude' | 'embedding_polygon' | 'embedding_polygon_exclude' | 'in_selection' | 'is_null' | 'is_not_null' | 'is_empty' | 'is_not_empty' | 'exists' | 'not_exists' | 'concept_select' | 'concept_exclude' | 'parent_matches' | 'has_matching_object' | 'cg_self' | 'unlinked_object';
+    operator?: '=' | '!=' | '>' | '<' | '>=' | '<=' | 'in' | 'not in' | 'contains' | 'geo_polygon' | 'geo_polygon_exclude' | 'geo_region' | 'geo_region_exclude' | 'embedding_polygon' | 'embedding_polygon_exclude' | 'embedding_region_3d' | 'in_selection' | 'is_null' | 'is_not_null' | 'is_empty' | 'is_not_empty' | 'exists' | 'not_exists' | 'concept_select' | 'concept_exclude' | 'parent_matches' | 'has_matching_object' | 'cg_self' | 'unlinked_object';
     // Leaf value shape depends on the operator: scalar for comparisons, an array
     // for in/not-in, a ring of [lon,lat]/[x,y] points for geo_/embedding_polygon, a
     // string token for in_selection, an object {concept_id, op, threshold} for
@@ -567,6 +569,9 @@ export interface ComplexFilter {
     // embedding_polygon: the re-fitted map's model the polygon was drawn on. 2.11 ignores it, and writes it beside
     // layout_id until 2.12, for followers on 2.10 or earlier (lib/stale-lasso.ts lassoFilter).
     model_id?: string | null;
+    // embedding_region_3d (lassos drawn on the 3D view; its value is their cuts, lib/scatter-camera.ts RegionCut): the
+    // 3D layout they were drawn on, compared with the map's current one as layout_id is.
+    layout3_id?: string | null;
 }
 
 export type DeclaredFieldType = 'unknown' | 'boolean' | 'number' | 'string' | 'datetime' | 'list' | 'object';

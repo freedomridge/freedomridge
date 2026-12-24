@@ -92,6 +92,34 @@ places are given on a map where no point has one: that is asked of the points, n
 carries after every place was lost (its vectors replaced). A layout is of every point on the map or of none, so the
 server's own fit takes no limit on how many it fits.
 
+### A Selection in 3D Is a Region Cut Out by Lassos
+**Decision:** A lasso drawn on the 3D view takes every point the view draws inside its outline, whatever its depth.
+One lasso therefore goes through the whole cloud, and a part of it is selected by several: in 3D each further lasso
+narrows the selection to what is inside all of them. The filter (`embedding_region_3d`) is the list of those cuts,
+each a lasso with the view it was drawn through: the matrix that takes a point's stored 3D place to that view's clip
+space, and the outline on a screen from -1 to 1. Nothing of the panel's size or its framing of the layout is in it:
+the page multiplies them into the matrix (`regionCut`), so the server tests the stored places themselves.
+
+**Why cuts and not a shape in space:** the product of screen lassos is what was drawn, exactly, and its test is the
+drawing's own arithmetic: a point is taken when the view draws it (in front of the camera, between the near and far
+planes) inside the outline. The page applies the same test to the points it holds (`insideCuts`), so a lasso shows
+what it took at once, and on a sampled scatter the server applies it to every point of the map in one read of the
+map's rows, a row going to a cut only when the cuts before took it.
+
+**The same test on both sides, to the same numbers:** inside an outline is what its stroke goes around, however
+often (the winding number is not 0), which is how the database's `ST_Contains` reads a ring that crosses itself:
+the middle of a star drawn in one stroke is inside, on the page and on the server. `regionCut` keeps the outline to
+4 decimals of the screen and the matrix to 9 digits, and the page tests with that cut, so the page, the link and
+the server hold the same numbers, and a link holds several lassos. An outline of fewer than three different points
+goes around nothing: the page takes it as a click (a Shift+Click that slipped by a pixel), and the server refuses
+it (400) rather than hand the database a ring it cannot read.
+
+**Why a new operator:** a server without it answers 400 for it, as for any operator it does not know. Had the cuts
+been folded into `embedding_polygon`, an older server would have selected by the 2D map. A NOT around a region
+follows the one rule (a row with a place in the 3D layout that the region does not take); there is no excluded
+form of its own. It records the 3D layout it was drawn on (`layout3_id`) and is stale once that layout was made
+again, as a lasso is for the 2D layout.
+
 ### Sample Percentage (Not Fixed Point Count)
 **Decision:** Embeddings sampling uses a percentage (5%-100%) not a fixed number.
 

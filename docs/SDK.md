@@ -2073,6 +2073,16 @@ through unchanged, and:
 Redraw the lasso in the app (and save the view again), or remove it. To make the warning an error:
 `warnings.simplefilter("error", fridge.StaleLassoWarning)`.
 
+A region of a map's 3D layout, cut out by lassos drawn on the embeddings panel's 3D view (`embedding_region_3d`), is
+the same with the map's other layout: it records `layout3_id`, the 3D layout it was drawn on, and is stale once
+that layout was made again (`compute_visualization(field, dims=3)`, or an upload that moves 3D places). The two
+layouts are made apart, so a new 2D layout leaves a 3D region as it was drawn, and a new 3D layout a lasso. Its
+value is a list of cuts, each `{"matrix": [16 numbers], "polygon": [[x, y], ...]}`: a lasso's outline on a screen
+from -1 to 1, with the matrix that takes a point's stored `x3, y3, z3` to that view's clip space. A sample is in the
+region when every cut's view draws its point inside that cut's outline: inside is what the outline goes around,
+however often, and an outline needs three different points (fewer is refused, 400). The app writes these; a server
+older than 3D layouts answers 400 for the operator.
+
 ### Deleting a field's vectors
 
 `delete_embeddings(field, sample_ids, *, wait=True, timeout=1800)` removes one embedding field's

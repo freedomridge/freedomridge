@@ -13,7 +13,7 @@ require.extensions['.ts'] = (module, filename) => {
     module._compile(source, filename);
 };
 
-const { lassoIsStale, staleLasso, lassoKey, lassoFilter, STALE_LASSO_WARNING } = require('../lib/stale-lasso.ts');
+const { lassoIsStale, staleLasso, lassoKey, lassoFilter, lassoCount, STALE_LASSO_WARNING } = require('../lib/stale-lasso.ts');
 
 const POLYGON = [[0, 0], [1, 0], [1, 1]];
 const lasso = (layoutId, extra = {}) => ({
@@ -73,4 +73,33 @@ test('a new lasso records its layout and, until 2.12, the map model beside it', 
     assert.equal(plain.layout_id, null);
     assert.equal(plain.model_id, null);
     assert.equal(staleLasso(plain, {}), null);
+});
+
+test('a region of the 3D layout records that layout, and is stale once it was made again', () => {
+    const cuts = [{ matrix: Array.from({ length: 16 }, (_, i) => i), polygon: [[0, 0], [1, 0], [1, 1]] }];
+    const region = lassoFilter({ field: 'clip', polygon: [], cuts, layout3Id: 'S1', layoutId: 'L1' });
+    // The lassos drawn on the 3D view, each with its view, and the 3D layout's id: nothing of the 2D map.
+    assert.deepEqual(region, { field: 'clip', operator: 'embedding_region_3d', value: cuts, layout3_id: 'S1' });
+    assert.equal(lassoCount(region), 1);
+    assert.equal(lassoCount({ ...region, value: [...cuts, ...cuts, ...cuts] }), 3);
+
+    // Stale by the map's 3D layout (the dataset's map_layouts3), wherever it sits in the filter. The two layouts
+    // are made apart: a new 2D layout leaves a region as it was drawn, and a new 3D layout a lasso.
+    assert.equal(staleLasso(region, { clip: 'L2' }, { clip: 'S1' }), null);
+    assert.equal(staleLasso(region, { clip: 'L1' }, { clip: 'S2' }), region);
+    assert.equal(staleLasso({ logic: 'NOT', filters: [region] }, {}, { clip: 'S2' }), region);
+    assert.equal(staleLasso(lasso('L1'), { clip: 'L1' }, { clip: 'S2' }), null);
+    // A map that has no 3D layout now, and a dataset answer from a server without 3D ids: nothing to tell.
+    assert.equal(staleLasso(region, { clip: 'L1' }, {}), null);
+    assert.equal(staleLasso(region, { clip: 'L1' }, undefined), null);
+    // Announced once: by its field, the layout it was drawn on and its cuts.
+    assert.equal(lassoKey(1, region), lassoKey(1, { ...region }));
+    assert.notEqual(lassoKey(1, region), lassoKey(1, { ...region, layout3_id: 'S2' }));
+    assert.notEqual(lassoKey(1, region), lassoKey(1, lasso('L1')));
+});
+
+test('a region with no cut is no 3D region: the lasso of the 2D map is made as before', () => {
+    const flat = lassoFilter({ field: 'clip', polygon: POLYGON, layoutId: 'L1', modelId: null, cuts: [] });
+    assert.equal(flat.operator, 'embedding_polygon');
+    assert.equal(lassoCount(flat), 1);
 });

@@ -1492,6 +1492,7 @@ DATASET_KEYS = {
     'default_view_id',
     'default_view',
     'map_layouts',
+    'map_layouts3',
     'mirror',
 }
 

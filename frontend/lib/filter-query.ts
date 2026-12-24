@@ -30,9 +30,11 @@ export function expiredSelection(stage: ViewStage): ExpiredSelection {
     return { expired: true, description: stage.description, count: typeof count === 'number' ? count : null };
 }
 
-/** An embeddings lasso, included or excluded: a polygon on one field's map, with no form to edit it in. */
+/** An embeddings lasso, included or excluded: a polygon on one field's map, with no form to edit it in. A region of
+ * the map's 3D layout (lassos drawn on the 3D view) is one too. */
 export function isLassoStage(stage: ViewStage): boolean {
-    return stage.filter?.operator === 'embedding_polygon' || stage.filter?.operator === 'embedding_polygon_exclude';
+    const operator = stage.filter?.operator;
+    return operator === 'embedding_polygon' || operator === 'embedding_polygon_exclude' || operator === 'embedding_region_3d';
 }
 
 /** A named region test (docs/REGIONS.md): keep (geo_region) or remove (geo_region_exclude) the samples located in `key`. */

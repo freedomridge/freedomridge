@@ -1773,5 +1773,112 @@
         }
       ]
     }
+  },
+  {
+    "name": "a region of the 3D layout of the objects' map",
+    "has_objects": true,
+    "stages": [
+      {
+        "field": "clip_obj",
+        "operator": "embedding_region_3d",
+        "value": [
+          {
+            "matrix": [
+              1,
+              0,
+              0,
+              0,
+              0,
+              1,
+              0,
+              0,
+              0,
+              0,
+              1,
+              0,
+              0,
+              0,
+              0,
+              1
+            ],
+            "polygon": [
+              [
+                0,
+                0
+              ],
+              [
+                1,
+                0
+              ],
+              [
+                1,
+                1
+              ]
+            ]
+          }
+        ],
+        "layout3_id": "0b9c0a53-6c5e-4f8e-9d2a-0a1b2c3d4e5f"
+      }
+    ],
+    "filter": {
+      "logic": "AND",
+      "filters": [
+        {
+          "field": "media_type",
+          "operator": "!=",
+          "value": "object"
+        },
+        {
+          "field": "_crossemb",
+          "operator": "has_matching_object",
+          "value": {
+            "logic": "AND",
+            "filters": [
+              {
+                "field": "clip_obj",
+                "operator": "embedding_region_3d",
+                "value": [
+                  {
+                    "matrix": [
+                      1,
+                      0,
+                      0,
+                      0,
+                      0,
+                      1,
+                      0,
+                      0,
+                      0,
+                      0,
+                      1,
+                      0,
+                      0,
+                      0,
+                      0,
+                      1
+                    ],
+                    "polygon": [
+                      [
+                        0,
+                        0
+                      ],
+                      [
+                        1,
+                        0
+                      ],
+                      [
+                        1,
+                        1
+                      ]
+                    ]
+                  }
+                ],
+                "layout3_id": "0b9c0a53-6c5e-4f8e-9d2a-0a1b2c3d4e5f"
+              }
+            ]
+          }
+        }
+      ]
+    }
   }
 ]

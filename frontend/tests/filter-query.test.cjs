@@ -39,6 +39,10 @@ test('a lasso, included or excluded, has no card to edit; a plain filter does', 
     const excluded = { ...LASSO, filter: { ...LASSO.filter, operator: 'embedding_polygon_exclude' } };
     assert.equal(isLassoStage(LASSO), true);
     assert.equal(isLassoStage(excluded), true);
+    // A region of the 3D layout is one too: lassos with their views, and no form to edit it in.
+    const region3d = { type: 'filter', description: 'Embeddings 3D Region', filter: { field: 'clip', operator: 'embedding_region_3d', value: [] } };
+    assert.equal(isLassoStage(region3d), true);
+    assert.equal(isReadOnlyStage(region3d), true);
     assert.equal(isLassoStage(REGION), false);
     for (const stage of [LASSO, excluded, REGION, CONCEPT]) assert.equal(isReadOnlyStage(stage), true);
     assert.equal(isReadOnlyStage(SPLIT), false);

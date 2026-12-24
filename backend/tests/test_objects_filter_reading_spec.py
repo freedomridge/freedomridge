@@ -294,7 +294,8 @@ def page_filter(stages: list[dict[str, Any]], grain: str, has_objects: bool = Tr
 
     def off_grain_lasso(node: dict[str, Any]) -> bool:
         lasso_grain = 'object' if node.get('field') == 'clip_obj' else 'image'
-        return node.get('operator') == 'embedding_polygon' and lasso_grain != grain
+        # A lasso on a map, or a region of its 3D layout (frontend/lib/filter-query.ts isLassoStage).
+        return node.get('operator') in ('embedding_polygon', 'embedding_region_3d') and lasso_grain != grain
 
     def coupled(node: dict[str, Any]) -> list[dict[str, Any]]:
         return [

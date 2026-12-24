@@ -218,3 +218,90 @@ export function cameraForSize(camera: ScatterCamera, fromWidth: number, fromHeig
         target: [to.x + (camera.target[0] - from.x) * scale, to.y + (camera.target[1] - from.y) * scale, camera.target[2] * scale],
     };
 }
+
+// ---- a lasso drawn on the 3D view ----
+
+/** One lasso with the view it was drawn through, as the server takes it (operator `embedding_region_3d`,
+ * backend/routers/datasets.py): `matrix` takes a point's stored 3D place (x3, y3, z3, 1) to the view's clip space,
+ * column after column, and `polygon` is the outline on a screen that runs from -1 to 1 both ways, y up. A point is
+ * inside when the view draws it (in front of the camera, between its near and far planes) inside the outline,
+ * whatever its depth. */
+export interface RegionCut {
+    matrix: number[];
+    polygon: [number, number][];
+}
+
+/** How the panel frames the stored 3D places for drawing (lib/scatter-points.ts framedPlaces3): each axis about its
+ * middle, all to one scale. */
+export interface StoredFrame {
+    middle: ArrayLike<number>;
+    scale: number;
+}
+
+/** The cut of a lasso drawn on the canvas (`outline`, in canvas px) through `camera`. The matrix is the camera's own
+ * (the one the picture was drawn with) after the step from a stored place to the scene, so the server tests the
+ * stored places themselves and needs to know nothing of the panel's size or its frame.
+ *
+ * The numbers are kept short: the outline to 4 decimals of the screen's -1 to 1 (a twentieth of a pixel on a canvas
+ * 1,000 px wide) and the matrix to 9 digits. A link then holds several lassos, and since the page tests with the cut
+ * it returns here, the page and the server test the same numbers.
+ *
+ * None for an outline that goes around nothing: fewer than three different points, as a Shift+Click that slipped by
+ * a pixel makes. */
+export function regionCut(
+    camera: ScatterCamera, width: number, height: number, frame: SceneFrame, stored: StoredFrame, outline: ReadonlyArray<{ x: number; y: number }>,
+): RegionCut | null {
+    const view = cameraMatrix(camera, width, height);
+    // From a stored place to the scene: scene = frame's middle + (place - middle) * scale * size, z from 0.
+    const k = stored.scale * frame.size;
+    const offset = [frame.x - stored.middle[0] * k, frame.y - stored.middle[1] * k, -stored.middle[2] * k];
+    const matrix = new Array<number>(16);
+    for (let row = 0; row < 4; row++) {
+        for (let axis = 0; axis < 3; axis++) matrix[axis * 4 + row] = view[axis * 4 + row] * k;
+        matrix[12 + row] = view[row] * offset[0] + view[4 + row] * offset[1] + view[8 + row] * offset[2] + view[12 + row];
+    }
+    // `|| 0`: a rounded-away negative is -0, which is 0.
+    const kept = (value: number) => Number(value.toFixed(4)) || 0;
+    const polygon: Array<[number, number]> = [];
+    const different = new Set<string>();
+    for (const { x, y } of outline) {
+        const u = kept(2 * x / width - 1), v = kept(1 - 2 * y / height);
+        const last = polygon[polygon.length - 1];
+        if (last && last[0] === u && last[1] === v) continue;  // the pointer had not moved
+        polygon.push([u, v]);
+        different.add(`${u},${v}`);
+    }
+    if (different.size < 3) return null;
+    // An outline is closed by its nature: its first point given again at the end says nothing.
+    const first = polygon[0], end = polygon[polygon.length - 1];
+    if (end[0] === first[0] && end[1] === first[1]) polygon.pop();
+    return { matrix: matrix.map(value => Number(value.toPrecision(9)) || 0), polygon };
+}
+
+/** Whether a stored 3D place is inside every cut: the test the server applies to every point of the map, here for the
+ * points the page holds, so a lasso shows what it took at once. No cut takes nothing, and neither does a point with no
+ * place (NaN).
+ *
+ * Inside an outline is what its stroke goes around, however often (the winding number is not 0), which is how the
+ * database's ST_Contains reads a ring that crosses itself: the middle of a star drawn in one stroke is inside. */
+export function insideCuts(cuts: ReadonlyArray<RegionCut>, x: number, y: number, z: number): boolean {
+    if (cuts.length === 0) return false;
+    for (const { matrix: m, polygon } of cuts) {
+        const w = m[3] * x + m[7] * y + m[11] * z + m[15];
+        if (!(w > 0)) return false;
+        const depth = m[2] * x + m[6] * y + m[10] * z + m[14];
+        if (depth < -w || depth > w) return false;
+        const u = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w, v = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w;
+        let winding = 0;
+        for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+            // The edge from j to i: counted when it passes the point's height with the point on its left going up
+            // (once around, counter-clockwise) or on its right going down (once back).
+            const [uj, vj] = polygon[j], [ui, vi] = polygon[i];
+            const side = (ui - uj) * (v - vj) - (u - uj) * (vi - vj);
+            if (vj <= v && v < vi && side > 0) winding++;
+            else if (vi <= v && v < vj && side < 0) winding--;
+        }
+        if (winding === 0) return false;
+    }
+    return true;
+}

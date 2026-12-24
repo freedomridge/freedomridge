@@ -49,8 +49,8 @@ def image_grain(stages: list[dict[str, Any]], has_objects: bool) -> dict[str, An
     def region_exclude(node: dict[str, Any]) -> bool:  # wrapped or not: the same filter and the same chip
         return _sole_rule(node).get('operator') in _REGION_EXCLUDES
 
-    def off_grain_lasso(node: dict[str, Any]) -> bool:  # a lasso on the objects' map (clip_obj)
-        return node.get('operator') == 'embedding_polygon' and node.get('field') == 'clip_obj'
+    def off_grain_lasso(node: dict[str, Any]) -> bool:  # a lasso, or a region of the 3D layout, on the objects' map
+        return node.get('operator') in ('embedding_polygon', 'embedding_region_3d') and node.get('field') == 'clip_obj'
 
     # A polygon of fewer than 3 points is no polygon and excludes nothing; a named region's value is its key.
     excluded = [

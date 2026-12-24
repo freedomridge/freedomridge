@@ -1217,6 +1217,12 @@ each scatter query is one snapshot, and the response's `map_state` (`{model_id, 
 and binary header) is read before and after the points, which are read again if a swap landed between.
 The map panel shows "Map re-fitted on <date>".
 
+**Regions of a 3D layout** (`embedding_region_3d`: lassos drawn on the embeddings panel's 3D view, each with the view
+it was drawn through) follow everything below with the map's other layout: they record `layout3_id`, the app
+compares it with `GET /datasets/{id}`'s `map_layouts3`, and `backend/stale_lassos.py` with
+`embedding_layouts.layout3_id`. The two layouts are made apart, so a new 2D layout leaves a 3D region as it was
+drawn, and a new 3D layout a lasso. A region has no excluded form and its chip is not a toggle.
+
 **Lasso selections** (`embedding_polygon`) are coordinates on one map, and record the layout of the map they were
 drawn on (`layout_id`, from the scatter; see Layout ids below). When the map is laid out again (a re-fit, a reduce,
 an upload that moved its points), the same polygon may select other samples. The lasso keeps filtering, on the
