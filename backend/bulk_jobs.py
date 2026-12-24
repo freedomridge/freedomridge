@@ -228,9 +228,11 @@ async def submit(pool, dataset_id, user_id, operation, payload):
             await connection.execute('SELECT require_writable_dataset($1)', dataset_id)
             # A lasso drawn on an earlier layout of its map may select other samples now: a delete is refused (and
             # checked again in every unit), another edit goes ahead and says so.
+            # So is one by a region of a 3D layout on a map that has none: the region selects no samples.
             stale = await stale_lassos.stale_maps(connection, dataset_id, payload.get('filters'))
-            if stale and operation in stale_lassos.DESTRUCTIVE:
-                raise CodedHTTPException(409, stale_lassos.refusal(stale), 'stale_lasso')
+            without_3d = await stale_lassos.maps_without_3d_layout(connection, dataset_id, payload.get('filters'))
+            if (stale or without_3d) and operation in stale_lassos.DESTRUCTIVE:
+                raise CodedHTTPException(409, stale_lassos.refusal(stale, without_3d), 'stale_lasso')
             # Cleanup and pin admission serialize; no unbounded token copy is needed.
             if tokens:
                 await connection.execute('LOCK TABLE bulk_selection_pins IN SHARE ROW EXCLUSIVE MODE')
@@ -344,6 +346,7 @@ async def submit(pool, dataset_id, user_id, operation, payload):
                     # Every vector of the field (Dataset.delete_embedding_field): each unit gives its map a new
                     # layout id with the delete, so a lasso drawn on it warns, whatever lays it out again after.
                     'stale_lassos': stale,
+                    'maps_without_3d_layout': without_3d,
                     'whole_field': operation == 'delete_embeddings'
                     and payload.get('filters') == {}
                     and not ids
@@ -366,7 +369,7 @@ async def submit(pool, dataset_id, user_id, operation, payload):
         raise HTTPException(409, 'Dataset has an active operation; retry', headers={'Retry-After': '1'}) from error
     if ids:
         await _stage_targets(pool, dataset_id, job['id'], ids, patches)
-    return {'job_id': str(job['id']), 'state': job['state'], **({'stale_lassos': stale} if stale else {})}
+    return {'job_id': str(job['id']), 'state': job['state'], **stale_lassos.named(stale, without_3d)}
 
 
 async def _judge_set(connection, dataset_id, payload, ids, patches, named):
@@ -972,8 +975,7 @@ def handler(pool):
                 result['message'] = f"Updated {request.get('field_name', 'metadata')} for {count} samples"
             if operation == 'rename':
                 result['promoted'] = False
-            if request.get('stale_lassos'):
-                result['stale_lassos'] = request['stale_lassos']
+            result.update(stale_lassos.named(request.get('stale_lassos'), request.get('maps_without_3d_layout')))
             return StepResult(
                 checkpoint=checkpoint,
                 finished=not targets,
@@ -1060,9 +1062,15 @@ def handler(pool):
                 # After the delete, in its transaction: a new layout committed before this read is seen, and the unit
                 # rolls back; one committed after it came after the delete's own reads. Jobs submitted before 2.11
                 # are checked too: their lassos carry no id, so they stop once their map is laid out again.
+                # The same for a region of a 3D layout the map lost meanwhile (its whole field was deleted).
                 stale = await stale_lassos.stale_maps(connection, job['dataset_id'], request.get('filters'))
-                if stale:
-                    raise stale_lassos.StaleLassoRefused(stale_lassos.stopped(stale))
+                without_3d = await stale_lassos.maps_without_3d_layout(
+                    connection,
+                    job['dataset_id'],
+                    request.get('filters'),
+                )
+                if stale or without_3d:
+                    raise stale_lassos.StaleLassoRefused(stale_lassos.stopped(stale, without_3d))
             if removed_fields:
                 checkpoint['removed_fields'] = sorted(removed_fields)
             checkpoint['affected'] = checkpoint.get('affected', 0) + affected

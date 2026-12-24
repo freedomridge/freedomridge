@@ -2083,6 +2083,12 @@ region when every cut's view draws its point inside that cut's outline: inside i
 however often, and an outline needs three different points (fewer is refused, 400). The app writes these; a server
 older than 3D layouts answers 400 for the operator.
 
+On a map that has no 3D layout a region selects no samples, whatever it records: no point there has a 3D place. That
+is a map on a mirror (a mirror does not carry its primary's 3D layout) and a map whose field was deleted. The
+server's answer then names the map under `maps_without_3d_layout` and the SDK issues a `fridge.StaleLassoWarning`
+that says so; a bulk delete by such a filter is refused with the same 409. Remove the region from the view, or draw
+it again in the app once the map has a 3D layout.
+
 ### Deleting a field's vectors
 
 `delete_embeddings(field, sample_ids, *, wait=True, timeout=1800)` removes one embedding field's

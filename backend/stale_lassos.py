@@ -10,7 +10,13 @@ a new 2D layout leaves a 3D region as it was drawn, and a new 3D layout a lasso.
 The rule is the app's (frontend/lib/stale-lasso.ts), in one place here: a lasso is stale when its map has a layout id
 and the lasso's differs, a lasso without one counting as different. A map without an id is still in the layout every
 lasso without one was drawn on; a lasso with an id on a map without one can't be told apart (a mirror that hasn't taken
-its primary's id yet), so it isn't stale. On a mirror the map's id is the mirror's own (embedding_layouts)."""
+its primary's id yet), so it isn't stale. On a mirror the map's id is the mirror's own (embedding_layouts).
+
+A 3D region on a map that has no 3D layout is another case, and not one that can't be told: no point of the map has a
+3D place, so the region selects no samples whatever it records, and neither does everything outside it. That is a map
+a mirror has from its primary (a mirror does not carry the primary's 3D layout), and a map whose field was deleted
+as a whole. Its maps are named apart (`maps_without_3d_layout`), in words of their own: there is nothing to redraw
+the region on. A bulk delete by it is refused as one by a stale lasso is."""
 
 from typing import Any, Optional
 
@@ -76,6 +82,30 @@ async def stale_maps(source, dataset_id: int, node: Any) -> list[str]:
     )
 
 
+async def maps_without_3d_layout(source, dataset_id: int, node: Any) -> list[str]:
+    """The maps the filter's 3D regions are on that have no 3D layout, sorted: each such region selects no samples. No
+    query when the filter holds no 3D region."""
+    fields = sorted({field for field, _ in regions_3d(node)})
+    if not fields:
+        return []
+    rows = await source.fetch(
+        'SELECT field_name FROM embedding_layouts '
+        'WHERE dataset_id = $1 AND field_name = ANY($2::text[]) AND layout3_id IS NOT NULL',
+        dataset_id,
+        fields,
+    )
+    have = {row['field_name'] for row in rows}
+    return [field for field in fields if field not in have]
+
+
+def named(stale: list[str], without_3d: list[str]) -> dict[str, list[str]]:
+    """What an answer says of its filter's lassos: each list under its name, and only when it holds a map."""
+    return {
+        **({'stale_lassos': stale} if stale else {}),
+        **({'maps_without_3d_layout': without_3d} if without_3d else {}),
+    }
+
+
 def describe(maps: list[str]) -> str:
     """'the clip map', 'the clip and dino maps'."""
     if len(maps) == 1:
@@ -83,16 +113,41 @@ def describe(maps: list[str]) -> str:
     return f"the {', '.join(maps[:-1])} and {maps[-1]} maps"
 
 
-def refusal(maps: list[str]) -> str:
-    return (
-        f'The filter holds a lasso drawn on an earlier layout of {describe(maps)}: it may select different samples '
-        'now, so nothing is deleted. Redraw the lasso on the map as it is now, or remove it, then delete again.'
-    )
+def _has(maps: list[str]) -> str:
+    return f'{describe(maps)} {"has" if len(maps) == 1 else "have"} no 3D layout here'
 
 
-def stopped(maps: list[str]) -> str:
-    return (
-        f'T{describe(maps)[1:]} {"was" if len(maps) == 1 else "were"} laid out again after this delete was '
-        'submitted: its lasso may select different samples now, so the job stopped here and deleted nothing more. '
-        'Redraw the lasso on the map as it is now, or remove it, then delete again.'
-    )
+def refusal(maps: list[str], without_3d: list[str]) -> str:
+    """Why a delete is not started: lassos drawn on an earlier layout of `maps`, 3D regions on `without_3d`."""
+    said = []
+    if maps:
+        said.append(
+            f'The filter holds a lasso drawn on an earlier layout of {describe(maps)}: it may select different samples '
+            'now, so nothing is deleted. Redraw the lasso on the map as it is now, or remove it, then delete again.',
+        )
+    if without_3d:
+        said.append(
+            f'The filter holds a region of a 3D layout, and {_has(without_3d)}: the region selects no samples, so '
+            'nothing is deleted. Remove it from the filter, or draw it again once the map has a 3D layout, then delete '
+            'again.',
+        )
+    return ' '.join(said)
+
+
+def stopped(maps: list[str], without_3d: list[str]) -> str:
+    """Why a delete stopped part way: what happened to its filter's maps after it was submitted."""
+    said = []
+    if maps:
+        said.append(
+            f'T{describe(maps)[1:]} {"was" if len(maps) == 1 else "were"} laid out again after this delete was '
+            'submitted: its lasso may select different samples now, so the job stopped here and deleted nothing more. '
+            'Redraw the lasso on the map as it is now, or remove it, then delete again.',
+        )
+    if without_3d:
+        lost = "'s 3D layout was" if len(without_3d) == 1 else "' 3D layouts were"
+        said.append(
+            f'T{describe(without_3d)[1:]}{lost} removed after this delete was submitted: a region of one selects no '
+            'samples now, so the job stopped here and deleted nothing more. Remove the region from the filter, or draw '
+            'it again once the map has a 3D layout, then delete again.',
+        )
+    return ' '.join(said)

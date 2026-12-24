@@ -25,7 +25,9 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   the depth the first one went through. The panel says how many lassos are in play, and Shift+Click clears them. On
   a sampled map the selection is the region itself, applied to every point of the map: a filter chip "Embeddings 3D
   region", kept in links and saved views, which warns once the 3D layout was made again, as a lasso's chip does
-  for its map. It has no excluded form.
+  for its map. On a map that has no 3D layout (its field was deleted, or this is a mirror, which doesn't carry its
+  primary's 3D layouts) a region takes no samples, and its chip says that instead; a bulk delete by it is refused,
+  and the SDK warns (`fridge.StaleLassoWarning`). It has no excluded form.
   A map gets its 3D layout from "Make 3D layout" in the 3D view (the server fits it, up to 200,000 points, edit
   level) or from the SDK for a larger one, as below. New samples are placed in it as they are placed on the map. A
   point with no place in it (it reached the map before this release, or none of its neighbours had one) is not drawn

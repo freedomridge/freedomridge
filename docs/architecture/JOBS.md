@@ -1223,6 +1223,19 @@ compares it with `GET /datasets/{id}`'s `map_layouts3`, and `backend/stale_lasso
 `embedding_layouts.layout3_id`. The two layouts are made apart, so a new 2D layout leaves a 3D region as it was
 drawn, and a new 3D layout a lasso. A region has no excluded form and its chip is not a toggle.
 
+One case is the region's own. On a map that has no 3D layout (none was made here, as on a mirror, which does not
+carry its primary's; or its field was deleted as a whole, which clears `layout3_id`) no point has a 3D place, so the
+region selects no samples whatever id it records, and neither does everything outside it. Unlike a lasso with an id
+on a map without one, that can be told: `map_layouts3` names every map that has a 3D layout. The chip, the draft
+chip and the toast then say "This map has no 3D layout here, so this selection takes no samples. Remove it, or draw
+it again once the map has one." (the tag dialog's line, which is about a lasso that may hold other samples than it
+was drawn around, is not shown for it). The server names such maps apart from `stale_lassos`, as
+`maps_without_3d_layout`, in a samples query's answer and a bulk job's 202 answer and result; a delete by such a
+filter is refused with the same 409 `stale_lasso`, in those words, and a running delete whose map lost its 3D layout
+stops as one whose map was laid out again does. A field whose vectors were replaced keeps its `layout3_id` although
+its 3D places went, so a region on it is not told apart this way. The app asks `GET /datasets/{id}` again when the
+scatter reports another 3D layout than `map_layouts3` names (after "Make 3D layout"), as it does for the 2D layout.
+
 **Lasso selections** (`embedding_polygon`) are coordinates on one map, and record the layout of the map they were
 drawn on (`layout_id`, from the scatter; see Layout ids below). When the map is laid out again (a re-fit, a reduce,
 an upload that moved its points), the same polygon may select other samples. The lasso keeps filtering, on the

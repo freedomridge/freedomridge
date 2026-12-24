@@ -69,19 +69,34 @@ def _decode_vectors_binary(buf: bytes) -> Dict[str, Any]:
 
 class StaleLassoWarning(UserWarning):
     """A filter holds a lasso drawn on an earlier layout of its map: it may select different samples now. Redraw it in
-    the app, or remove it. A bulk delete by such a filter is refused instead (an ``HTTPError``)."""
+    the app, or remove it. Or it holds a region of a 3D layout on a map that has none here (a mirror does not carry
+    its primary's): the region selects no samples. A bulk delete by such a filter is refused instead (an
+    ``HTTPError``)."""
+
+
+def _maps(names) -> str:
+    return f"the {' and '.join(str(name) for name in names)} map{'s' if len(names) > 1 else ''}"
 
 
 def _warn_stale_lassos(answer, stacklevel=3):
     """The server names the maps of the request's filter that were laid out again after its lasso was drawn
-    (``stale_lassos``): say so, once per call."""
-    maps = answer.get("stale_lassos") if isinstance(answer, dict) else None
+    (``stale_lassos``), and those a 3D region of the filter is on that have no 3D layout
+    (``maps_without_3d_layout``): say each, once per call."""
+    named = answer if isinstance(answer, dict) else {}
+    maps = named.get("stale_lassos")
     if isinstance(maps, list) and maps:
-        names = " and ".join(str(name) for name in maps)
         warnings.warn(
-            f"The filter holds a lasso drawn on an earlier layout of the {names} map"
-            f"{'s' if len(maps) > 1 else ''}: it may select different samples now. Redraw it in the app, or remove "
-            "it from the view.",
+            f"The filter holds a lasso drawn on an earlier layout of {_maps(maps)}: it may select different samples "
+            "now. Redraw it in the app, or remove it from the view.",
+            StaleLassoWarning,
+            stacklevel=stacklevel,
+        )
+    maps = named.get("maps_without_3d_layout")
+    if isinstance(maps, list) and maps:
+        warnings.warn(
+            f"The filter holds a region of a 3D layout, and {_maps(maps)} {'has' if len(maps) == 1 else 'have'} no 3D "
+            "layout here: the region selects no samples. Remove it from the view, or draw it again in the app once "
+            "the map has a 3D layout.",
             StaleLassoWarning,
             stacklevel=stacklevel,
         )

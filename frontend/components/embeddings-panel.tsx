@@ -348,15 +348,21 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     // The scatter reads the map's layout with its points. When it isn't the one the dataset's answer gave
     // (map_layouts), that answer is asked again, so the chips of lassos drawn on an earlier layout warn. Once per
     // layout seen: a newer answer than the scatter's doesn't ask again.
+    // The same for the map's 3D layout (map_layouts3): a region's chip warns when the dataset names another 3D layout
+    // for its map, or none, so after "Make 3D layout" the answer must name the new one before a region is drawn.
     const askedForLayout = useRef<string | null>(null);
     useEffect(() => {
         if (!embeddingsData || isPlaceholderData) return;  // placeholder data may belong to another field
-        const known = queryClient.getQueryData<Dataset>(['dataset', datasetId])?.map_layouts;
-        const shown = JSON.stringify([datasetId, embeddingField, mapLayout]);
-        if (!known || (known[embeddingField] ?? null) === mapLayout || askedForLayout.current === shown) return;
+        const known = queryClient.getQueryData<Dataset>(['dataset', datasetId]);
+        const shown = JSON.stringify([datasetId, embeddingField, mapLayout, mapLayout3]);
+        if (!known?.map_layouts || askedForLayout.current === shown) return;
+        // A server that names no 3D layouts (no map_layouts3) has none to compare.
+        const same = (known.map_layouts[embeddingField] ?? null) === mapLayout
+            && (!known.map_layouts3 || (known.map_layouts3[embeddingField] ?? null) === mapLayout3);
+        if (same) return;
         askedForLayout.current = shown;
         queryClient.invalidateQueries({ queryKey: ['dataset', datasetId] });
-    }, [embeddingsData, isPlaceholderData, embeddingField, mapLayout, datasetId, queryClient]);
+    }, [embeddingsData, isPlaceholderData, embeddingField, mapLayout, mapLayout3, datasetId, queryClient]);
 
     // Fetch coordinates for selected/highlighted patches not in the base sample
     useEffect(() => {

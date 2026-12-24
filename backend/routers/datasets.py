@@ -7751,17 +7751,18 @@ _DATASET_OR_PARTNER = re.compile(rf'dataset_id = (?:\d+|\$\d+)|{_PARTNER_PROBE.p
 async def list_samples_post(id: int, request: SamplesRequest):
     """
     POST version of list_samples to handle large filter payloads. When the filters hold a lasso drawn on an earlier
-    layout of its map, the answer names those maps (`stale_lassos`): it may select different samples now. The SDK
-    warns; the app's chip already does.
+    layout of its map, the answer names those maps (`stale_lassos`): it may select different samples now. When they
+    hold a region of a 3D layout on a map that has none, it names those (`maps_without_3d_layout`): the region selects
+    no samples. The SDK warns; the app's chip already does.
     """
     assistant_guard.sort(request.sort_by)
     # Index advisor telemetry (backend/field_usage.py): an in-memory count, never a failure or a wait.
     with field_usage.measure(id, _grid_usage(request.filters, request.sort_by)):
         # On a dataset with objects, with the record of which kind of row has which field (backend/field_kinds.py).
         answer = await field_kinds.reading(db, id, request.filters, lambda: _list_samples_post(id, request))
-    stale = await stale_lassos.stale_maps(db, id, request.filters)
-    if stale and isinstance(answer, dict):
-        answer['stale_lassos'] = stale
+    if isinstance(answer, dict):
+        stale = await stale_lassos.stale_maps(db, id, request.filters)
+        answer.update(stale_lassos.named(stale, await stale_lassos.maps_without_3d_layout(db, id, request.filters)))
     return answer
 
 

@@ -1,7 +1,10 @@
 """Bulk jobs and the SDK's queries on a filter holding a lasso drawn on an earlier layout of its map (stale_lassos.py):
 a delete (of samples or of vectors) is refused when submitted, and fails at run time if the map is laid out again in
 between, deleting nothing more; a tag or a metadata edit goes ahead and names the maps (`stale_lassos`); so does a
-samples query, for the SDK to warn."""
+samples query, for the SDK to warn.
+
+A region of a 3D layout on a map that has none selects no samples: its maps are named apart
+(`maps_without_3d_layout`), in words of their own, and a delete by it is refused the same."""
 
 import json
 import os
@@ -180,6 +183,123 @@ def test_a_samples_query_names_the_maps_of_its_stale_lassos(registry_database, m
         assert answer['stale_lassos'] == ['clip'] and answer['total'] == 4
         assert 'stale_lassos' not in await query(lasso(layout_id=now))
         assert 'stale_lassos' not in await query({'field': 'id', 'operator': '>', 'value': 0})
+
+    registry_database(scenario)
+
+
+CUT = {'matrix': [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 'polygon': [[-1, -1], [1, -1], [1, 1], [-1, 1]]}
+
+
+def region(field='clip', **recorded):
+    """Everything a camera at the origin of the stored places sees: a region of the map's 3D layout."""
+    return {'field': field, 'operator': 'embedding_region_3d', 'value': [CUT], **recorded}
+
+
+async def layout3(db, field='clip'):
+    return await db.fetchval(
+        'SELECT layout3_id::text FROM embedding_layouts WHERE dataset_id = 1 AND field_name = $1',
+        field,
+    )
+
+
+def test_a_region_on_a_map_with_no_3d_layout_is_named_apart_and_a_delete_by_it_is_refused(
+    registry_database,
+    monkeypatch,
+):
+    """Such a region selects no samples whatever it records, and so does everything outside it: the map has no point
+    with a 3D place (it never had a 3D layout here, as a primary's map on a mirror, or its field was deleted). That is
+    not a map laid out again, so it is not among `stale_lassos`: it has its own list and its own words."""
+    monkeypatch.setattr(embeddings, 'require_free_space', AsyncMock())
+
+    async def scenario(db):
+        await mapped(db)
+        assert await layout3(db) is None
+        drawn_elsewhere = region(layout3_id='11111111-2222-3333-4444-555555555555')
+        for held in (drawn_elsewhere, region(), view({'logic': 'NOT', 'filters': [drawn_elsewhere]})):
+            assert await stale_lassos.maps_without_3d_layout(db, 1, held) == ['clip']
+            assert await stale_lassos.stale_maps(db, 1, held) == []
+        assert await stale_lassos.maps_without_3d_layout(db, 1, view(lasso(), lasso('dino'))) == []
+
+        before = await counts(db)
+        with pytest.raises(CodedHTTPException) as refused:
+            await datasets.bulk_delete_samples(1, datasets.BulkTargetRequest(filters=drawn_elsewhere), USER)
+        assert refused.value.status_code == 409 and refused.value.code == 'stale_lasso'
+        assert 'the clip map has no 3D layout here' in refused.value.detail
+        assert 'earlier layout' not in refused.value.detail and 'Redraw' not in refused.value.detail
+        # With a lasso drawn on an earlier layout beside it: each is said in its own words.
+        with pytest.raises(CodedHTTPException) as both:
+            await datasets.bulk_delete_samples(
+                1,
+                datasets.BulkTargetRequest(filters=view(lasso(), drawn_elsewhere)),
+                USER,
+            )
+        assert 'earlier layout of the clip map' in both.value.detail
+        assert 'the clip map has no 3D layout here' in both.value.detail
+        assert await counts(db) == before
+
+        # A tag goes ahead (it tags what the rest of the filter selects: here nothing) and names the map; so does a
+        # samples query.
+        tagged = await datasets.bulk_tag_samples(
+            1,
+            datasets.BulkTagRequest(filters=view(drawn_elsewhere), add_tags=['near']),
+            USER,
+        )
+        assert json.loads(tagged.body)['maps_without_3d_layout'] == ['clip']
+        assert 'stale_lassos' not in json.loads(tagged.body)
+        result = (await finish(db))['result']
+        assert result['maps_without_3d_layout'] == ['clip'] and result['updated_count'] == 0
+        answer = await datasets.list_samples_post(1, datasets.SamplesRequest(limit=10, filters=view(drawn_elsewhere)))
+        assert answer['maps_without_3d_layout'] == ['clip'] and answer['total'] == 0
+        assert 'stale_lassos' not in answer
+
+        # Once the map has a 3D layout the region is a region of it: drawn on it, nothing is said; drawn on another,
+        # it is stale as a lasso is.
+        places = [embeddings.Coordinate3Update(sample_id=i, x3=0, y3=0, z3=-i) for i in range(1, 9)]
+        await embeddings.upload_coordinates3(1, 'clip', places, USER)
+        now = await layout3(db)
+        assert now is not None
+        assert await stale_lassos.maps_without_3d_layout(db, 1, drawn_elsewhere) == []
+        assert await stale_lassos.stale_maps(db, 1, drawn_elsewhere) == ['clip']
+        held = await datasets.list_samples_post(1, datasets.SamplesRequest(limit=10, filters=region(layout3_id=now)))
+        assert 'maps_without_3d_layout' not in held and 'stale_lassos' not in held
+
+    registry_database(scenario)
+
+
+def test_a_delete_whose_map_loses_its_3d_layout_before_it_runs_fails_and_deletes_nothing(
+    registry_database,
+    monkeypatch,
+):
+    monkeypatch.setattr(embeddings, 'require_free_space', AsyncMock())
+
+    async def scenario(db):
+        await mapped(db)
+        places = [embeddings.Coordinate3Update(sample_id=i, x3=0, y3=0, z3=-i) for i in range(1, 9)]
+        await embeddings.upload_coordinates3(1, 'clip', places, USER)
+        submitted = await datasets.bulk_delete_samples(
+            1,
+            datasets.BulkTargetRequest(filters=region(layout3_id=await layout3(db))),
+            USER,
+        )
+        job_id = json.loads(submitted.body)['job_id']
+        # Between the submit and the job's units, what a delete of the whole field does (bulk_jobs.py): the vectors go,
+        # their places with them, and the map has no 3D layout.
+        await db.execute("DELETE FROM embeddings WHERE dataset_id = 1 AND field_name = 'clip'")
+        await db.execute("UPDATE embedding_layouts SET layout3_id = NULL WHERE dataset_id = 1 AND field_name = 'clip'")
+        before = await counts(db)
+        worker = await make_worker(
+            db,
+            {bulk_jobs.KIND: bulk_jobs.handler(db.pool)},
+            policies={bulk_jobs.KIND: bulk_jobs.POLICY},
+        )
+        for _ in range(20):
+            job = await db.fetchrow('SELECT state, error FROM jobs WHERE id = $1::uuid', job_id)
+            if job['state'] in ('succeeded', 'failed', 'cancelled'):
+                break
+            await worker.run_once()
+        assert job['state'] == 'failed'
+        assert "The clip map's 3D layout was removed after this delete was submitted" in job['error']['message']
+        assert await counts(db) == before
 
     registry_database(scenario)
 

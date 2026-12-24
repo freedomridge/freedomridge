@@ -245,13 +245,50 @@ test('a map with no 3D layout says so in the 3D view, and "Make 3D layout" asks 
         });
         await route.fulfill({ json: { dims: 3, total_embeddings: 8, reduced: 6, not_on_map: 0 } });
     });
+    // The page asks the dataset again too: its answer names each map's 3D layout (map_layouts3), which the chip of a
+    // region drawn on the 3D view is compared with. Kept from before, it would say this map has no 3D layout. The
+    // answer waited for is one that names the new layout: one asked for another reason meanwhile may come too early.
+    const namesTheLayout = page.waitForResponse(async response => {
+        if (response.request().method() !== 'GET' || !new URL(response.url()).pathname.endsWith(`/datasets/${flatId}`)) return false;
+        const answer = await response.json().catch(() => null);
+        return !!answer?.map_layouts3?.[FIELD];
+    }, { timeout: 15_000 });
     await page.getByTestId('embeddings-make-3d').click();
     await expect(canvas).toHaveAttribute('data-view', '3d', { timeout: 15_000 });
     expect(bodies).toEqual([{ field_name: FIELD, dims: 3 }]);
+    await namesTheLayout;
     await expect(none).toHaveCount(0);
     await expect(page.getByTestId('embeddings-point-count')).toHaveText(/^6 points/);
     const { width, height } = await size(canvas);
     await expect.poll(() => picture(page, canvas, wholeCamera(width, height, REACH))).toEqual(ALL_DRAWN);
+});
+
+// A region is drawn on a map's 3D layout. On a map that has none (a mirror's map, which does not carry its primary's
+// 3D layout, or a map whose field was deleted) no point has a 3D place, so the region takes no samples: its chip says
+// that, and not that the map was laid out again. Put in place as the app keeps an applied stage.
+test('a region of a 3D layout on a map that has none says it takes no samples, on its chip and in a toast', async ({ page }) => {
+    const { id } = await makeMap('e2e-3d-plain');
+    try {
+        const region = {
+            field: FIELD, operator: 'embedding_region_3d', layout3_id: '11111111-2222-3333-4444-555555555555',
+            value: [{ matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], polygon: [[-1, -1], [1, -1], [1, 1], [-1, 1]] }],
+        };
+        await page.goto('/');
+        await page.evaluate(({ key, stage }) => localStorage.setItem(key, JSON.stringify({
+            viewStages: [stage], filterMode: 'simple', simpleFilters: {}, advancedFilters: { logic: 'AND', filters: [] },
+            brushedIds: [], selectedIds: [], currentPolygon: null, selectionSource: 'Embeddings',
+        })), { key: `fridge-filters-${id}`, stage: { type: 'filter', description: 'Embeddings 3D Region', filter: region } });
+        await page.goto(`/datasets/${id}`);
+        const chip = page.getByTestId('query-stage-chip');
+        const words = 'This map has no 3D layout here, so this selection takes no samples. Remove it, or draw it again once the map has one.';
+        await expect(chip).toHaveAttribute('data-stale-lasso', 'true', { timeout: 30_000 });
+        await expect(chip).toContainText(`Embeddings 3D region · ${FIELD} map`);
+        await expect(chip.locator(`[title="${words}"]`)).toHaveCount(1);
+        await expect(page.getByText(`A lasso on the ${FIELD} map: ${words}`)).toBeVisible();
+        await expectTotal(page, 0);
+    } finally {
+        await deleteDatasetAndWait(cookie, id, 120_000);
+    }
 });
 
 test('without WebGL2 the 3D view cannot be chosen, and the switch says why', async ({ page }) => {
