@@ -140,6 +140,21 @@ A browser that gives no WebGL2 context (Chrome on a machine with no usable graph
 
 The WebGL points have hard edges. Canvas 2D blends a point's edge into the pixels next to it, so the fallback looks a little softer and, zoomed all the way out, a little more filled. The difference is kept on purpose: the crisp points were preferred to softening them in the shader.
 
+**The 3D view** (a map's 3D layout, "A Map's 3D Layout Is a Second Layout of the Same Points") is drawn by the same
+drawer on the same canvas: the positions, colours and layer bytes on the GPU are the 2D view's, and the points' 3D
+places are three more columns, uploaded the first time 3D is chosen. The points go through a camera
+(`frontend/lib/scatter-camera.ts`, plain arithmetic with unit tests). Its scene is measured in the 2D drawing's
+pixels at zoom 1, so a head-on camera can be put exactly where the 2D view has the map (`flatCamera`): switching
+views flies the points between their flat and their 3D places and the camera between the two views, and the map
+never jumps. The price of that measure is that a panel of another size has the layout elsewhere and of another
+size, so the 3D cameras are converted when the panel changes size (`cameraForSize`): the camera keeps looking at the
+same place of the layout from the same share of the distance that shows all of it. Zooming and turning go around the place under the pointer, taken at the depth of the nearest point
+drawn there (`depthUnder`, one pass over the points when a turn or a zoom begins, not a read of the picture), so one
+can go into a part of the cloud. The drawer shifts the camera's clip space to its own viewport, so a point is drawn at
+the canvas pixel that arithmetic gives: `frontend/e2e/embeddings-3d.spec.ts` checks the picture against it, and a
+selection drawn on the 3D view can be tested against the same numbers. There is no Canvas 2D fallback for 3D: without
+WebGL2 the 3D view cannot be chosen, and the switch says why.
+
 ### Scatter Data
 The scatter's points travel and are held as columns, never as an object a point. `POST /embeddings/query?format=bin` answers with a small JSON header and one typed column after another: sample ids, x, y, and, when the map is coloured by a field, that field's values (`_embeddings_binary_response`). The values are an index for each point into the header's list of the different values, each exactly as the JSON answer gives it; or, for a field the panel asks as numbers (`value_numbers`) whose every value is a number for certain, one float64 a point. One text that JavaScript and Python might read differently sends the whole column as the list again, so the panel's own rule for what counts as a number decides, as it does for a JSON answer. More than one include field and a patch map answer JSON.
 

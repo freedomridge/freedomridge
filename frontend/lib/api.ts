@@ -1538,6 +1538,9 @@ export interface EmbeddingsResponse {
     /** The map's current layout id; it changes each time the map is laid out again. Null: not laid out again since
      *  the upgrade that added layout ids (the layout a lasso saved without one was drawn on). */
     layout_id?: string | null;
+    /** The map's 3D layout, a second layout of the same points, when it has one: its id changes when it is made
+     *  again. Null: the map has no 3D layout (or the server is older than 3D layouts). */
+    layout3_id?: string | null;
 }
 
 /** Reads the scatter's columnar binary answer (backend/routers/embeddings.py, _embeddings_binary_response) into the
@@ -1547,7 +1550,9 @@ export interface EmbeddingsResponse {
  * When the request named one include field (the map's colour-by) a fourth column follows. Either a uint32 index for
  * each point into the header's `value.values`, which lists every different value once, exactly as the JSON answer
  * gives it under `value.key`. Or, for a field asked as numbers and with nothing but numbers (`value.numbers`), one
- * float64 for each point: its number, or NaN where it has none. */
+ * float64 for each point: its number, or NaN where it has none.
+ * When the request asked for 3D places, three float32 columns come after y and before any value column: each point's
+ * place in the map's 3D layout, NaN in all three where it has none. The header's `fields` names the columns. */
 export function parseEmbeddingsBinary(buf: ArrayBuffer): EmbeddingsResponse {
     const headerLen = new DataView(buf).getUint32(0, true);
     const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, headerLen)));
@@ -1559,12 +1564,21 @@ export function parseEmbeddingsBinary(buf: ArrayBuffer): EmbeddingsResponse {
         xs: new Float32Array(buf, at + count * 4, count),
         ys: new Float32Array(buf, at + count * 8, count),
     };
+    let valueAt = at + count * 12;
+    if (Array.isArray(header.fields) && header.fields.includes('x3')) {
+        points.places3 = {
+            xs: new Float32Array(buf, at + count * 12, count),
+            ys: new Float32Array(buf, at + count * 16, count),
+            zs: new Float32Array(buf, at + count * 20, count),
+        };
+        valueAt = at + count * 24;
+    }
     if (header.value?.numbers) {
-        // Copied out: after three 4-byte columns this one starts off an 8-byte boundary when the count is odd, where
-        // no Float64Array can look.
-        points.value = { key: header.value.key, numbers: new Float64Array(buf.slice(at + count * 12, at + count * 20)) };
+        // Copied out: after 4-byte columns this one starts off an 8-byte boundary when the count is odd, where no
+        // Float64Array can look.
+        points.value = { key: header.value.key, numbers: new Float64Array(buf.slice(valueAt, valueAt + count * 8)) };
     } else if (header.value) {
-        points.value = { key: header.value.key, codes: new Uint32Array(buf, at + count * 12, count), values: header.value.values };
+        points.value = { key: header.value.key, codes: new Uint32Array(buf, valueAt, count), values: header.value.values };
     }
     return {
         points,
@@ -1573,6 +1587,7 @@ export function parseEmbeddingsBinary(buf: ArrayBuffer): EmbeddingsResponse {
         rank_stale: header.rank_stale === true,
         map_state: header.map_state ?? null,
         layout_id: header.layout_id ?? null,
+        layout3_id: header.layout3_id ?? null,
     };
 }
 
@@ -1584,6 +1599,8 @@ export async function getEmbeddings(
     samplePct: number = 30,
     /** The one include field is a number field: its values may come as numbers (the binary answer's number column). */
     valueNumbers: boolean = false,
+    /** Also each point's place in the map's 3D layout (the panel's 3D view). */
+    include3d: boolean = false,
 ): Promise<EmbeddingsResponse> {
     // The points come back as binary, with one include field (the colour-by) as one more column. More fields stay
     // JSON; the server also answers JSON for a patch map, and an older server for any include field, so branch on
@@ -1599,6 +1616,7 @@ export async function getEmbeddings(
             include_fields: includeFields,
             sample_pct: samplePct,
             value_numbers: valueNumbers || undefined,
+            include_3d: include3d || undefined,
         })
     });
     await ensureOk(res, 'Failed to fetch embeddings');
@@ -1619,11 +1637,13 @@ export async function lookupEmbeddingCoordinates(
     sampleIds: number[],
     includeFields?: string[],
     again?: AskAgain,
+    /** Also each sample's place in the map's 3D layout (x3, y3, z3: null where it has none). */
+    include3d: boolean = false,
 ): Promise<{ points: Array<{ sample_id: number; x: number; y: number; [key: string]: unknown }> }> {
     const res = await readAgain('embeddings-lookup', `${API_BASE}/datasets/${datasetId}/embeddings/lookup`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ field, sample_ids: sampleIds, include_fields: includeFields || undefined }),
+        body: JSON.stringify({ field, sample_ids: sampleIds, include_fields: includeFields || undefined, include_3d: include3d || undefined }),
     }, again);
     await ensureOk(res, 'Failed to lookup coordinates');
     return res.json();
@@ -1940,11 +1960,13 @@ export async function getHistogramPreview(datasetId: number, field: string, filt
     return res.json();
 }
 
-export async function reduceEmbeddings(datasetId: number, field: string = "clip") {
+/** Lays the field's map out on the server: in 2D, or with `dims` 3 its 3D layout, a second layout of the points on
+ * the map. The server refuses a map too large for it (413) and names the SDK call that does it. */
+export async function reduceEmbeddings(datasetId: number, field: string = "clip", dims: 2 | 3 = 2) {
     const res = await fetch(`${API_BASE}/datasets/${datasetId}/embeddings/reduce`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ field_name: field }),
+        body: JSON.stringify({ field_name: field, dims: dims === 3 ? 3 : undefined }),
     });
     await ensureOk(res, 'Failed to reduce embeddings');
     return res.json();

@@ -15,6 +15,18 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ### Added
 
+- **The embeddings panel has a 3D view.** A 2D | 3D switch above the map shows the map's 3D layout: the same
+  points, laid out in three dimensions. Choosing 3D flies the points from the map to their 3D places, and
+  choosing 2D flies them back to the map as you left it. In 3D, scroll to zoom in on what is under the pointer, drag
+  to turn the view around it, and right-drag to move; nearer points cover farther ones and far ones are dimmed, so
+  you can go into a part of the cloud. Colours, ticked samples and the selection show as on the map. Lassos are
+  drawn on the 2D map.
+  A map gets its 3D layout from "Make 3D layout" in the 3D view (the server fits it, up to 200,000 points, edit
+  level) or from the SDK for a larger one, as below. A point that reached the map after the 3D layout was made has no
+  place in it: it is not drawn in 3D, the count beside the map is of the points drawn, and "N not in the 3D layout"
+  says how many are left out. The 3D view needs WebGL2 (the switch says so where the browser gives none) and is for
+  whole-image maps. A map nobody looks at in 3D loads as it did: the 3D places are asked for the first time 3D is
+  chosen.
 - **A map can have a 3D layout** ([SDK.md](docs/SDK.md#compute-visualization)).
   `dataset.compute_visualization(field, dims=3)` fits a second layout of a map's points in three dimensions and
   stores it beside the 2D one. It is a fit of its own from the same vectors: it does not move the 2D map, and laying

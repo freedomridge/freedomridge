@@ -9,9 +9,15 @@ import { refusal, type AccessLevel } from '@/lib/access-level';
 import { withGrain } from '@/contexts/FilterContext';
 import { createScatterGl, scatterLayers, LAYER_BACKGROUND, LAYER_HIGHLIGHT, LAYER_PATCH, LAYER_SELECTED, type ScatterGl } from '@/lib/scatter-gl';
 import {
-    NO_POINTS, NO_COLOUR_STATS, PLAIN_COLOUR, appendPoints, colourStats, hasId, pointColourBytes, pointsFromRows, sortedIds, valueAt, valueColours, valuesFor,
+    NO_POINTS, NO_COLOUR_STATS, PLAIN_COLOUR, appendPoints, colourStats, framedPlaces3, hasId, pointColourBytes, pointsFromRows, sortedIds, valueAt,
+    valueColours, valuesFor,
     type ScatterRow,
 } from '@/lib/scatter-points';
+import {
+    cameraForSize, cameraMatrix, depthUnder, flatCamera, mixedCamera, moved, placeAt, sceneFrame, seenFrom, turnedAround, wholeCamera,
+    zoomedToward,
+    type ScatterCamera,
+} from '@/lib/scatter-camera';
 
 interface Props {
     datasetId: number;
@@ -33,6 +39,9 @@ const NO_PATCH_KEYS: ReadonlySet<string> = new Set();
 const NO_BYTES = new Uint8Array(0);
 // PLAIN_COLOUR (#3b82f6) as bytes: every point when the map is not coloured by a field.
 const PLAIN_BYTES = [59, 130, 246] as const;
+// How long the points take between the flat map and the 3D layout, in ms.
+const FLIGHT_MS = 700;
+const ease = (t: number) => t * t * (3 - 2 * t);
 
 export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, filters, hasObjects = false, highlightedIds = [], patchHighlightKeys, onPatchSelection, level = null }: Props) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -94,6 +103,31 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const [isDragging, setIsDragging] = useState(false);
     const [lastPos, setLastPos] = useState({ x: 0, y: 0 });
 
+    // The 3D view: the map's second layout, the same points in three dimensions, drawn through a camera
+    // (lib/scatter-camera.ts). `view` is the one chosen. From the first time 3D is chosen the points are asked with
+    // their 3D places (a map nobody looks at in 3D is not asked for them). `space` is set while the camera draws: on
+    // the points' way between the two views (blend between 0 and 1) and in 3D (blend 1). spaceRef is the same value
+    // for what must read it without being run again by it (the flight, the wheel).
+    const [view, setView] = useState<'2d' | '3d'>('2d');
+    const [with3d, setWith3d] = useState(false);
+    const [space, setSpace] = useState<{ camera: ScatterCamera; blend: number } | null>(null);
+    const spaceRef = useRef<{ camera: ScatterCamera; blend: number } | null>(null);
+    const putSpace = useCallback((next: { camera: ScatterCamera; blend: number } | null) => {
+        spaceRef.current = next;
+        setSpace(next);
+    }, []);
+    // Where the 3D view was left: going back to it flies there. And how far the points are on their way between the
+    // views, 0 to 1 in time (what is drawn is eased): a flight turned round goes on from here.
+    const lastCamera3 = useRef<ScatterCamera | null>(null);
+    const flightAt = useRef(0);
+    // The canvas size the cameras above are for. The scene is measured in the canvas's pixels, so they are converted
+    // when the panel changes size (cameraForSize): left as they were, they would look past the layout.
+    const cameraSize = useRef({ w: 0, h: 0 });
+    // A turn or a move of the 3D camera under way, and where the wheel is zooming toward.
+    const drag3 = useRef<{ x: number; y: number; turn?: { pivot: [number, number, number]; seen: [number, number, number] } } | null>(null);
+    const zoomAnchor = useRef<{ x: number; y: number; at: number; place: [number, number, number] } | null>(null);
+    const [pivotAt, setPivotAt] = useState<{ x: number; y: number } | null>(null);
+
     // Selection state
     const [isSelecting, setIsSelecting] = useState(false);
     const [selectionPolygon, setSelectionPolygon] = useState<{ x: number, y: number }[]>([]);
@@ -132,6 +166,25 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         }
     }, [datasetId, embeddingField, queryClient]);
 
+    // "Make 3D layout": the same server fit in three dimensions, for a map that has none. The server refuses a map too
+    // large for it and names the SDK call that does it: shown as it says it.
+    // Both are kept with the field they are about: another field chosen meanwhile shows neither as its own.
+    const [making3d, setMaking3d] = useState<string | null>(null);
+    const [make3dError, setMake3dError] = useState<{ field: string; message: string } | null>(null);
+    const make3dLayout = useCallback(async () => {
+        const field = embeddingField;
+        setMaking3d(field);
+        setMake3dError(null);
+        try {
+            await reduceEmbeddings(datasetId, field, 3);
+            await queryClient.invalidateQueries({ queryKey: ['embeddings', datasetId] });
+        } catch (e) {
+            setMake3dError({ field, message: e instanceof Error ? e.message : String(e) });
+        } finally {
+            setMaking3d(null);
+        }
+    }, [datasetId, embeddingField, queryClient]);
+
     // Auto-select first field if current selection is invalid
     useEffect(() => {
         if (availableFields && availableFields.length > 0 && !availableFields.includes(embeddingField)) {
@@ -152,17 +205,19 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     // an invalid field wastes a request + flashes the empty state before the
     // auto-select effect switches to a real field.
     const mapEnabled = !!datasetId && !!availableFields && availableFields.includes(embeddingField);
+    // The points with their places in the map's 3D layout: once the 3D view was chosen, for a whole-image map.
+    const ask3d = with3d && !isPatchField;
     const askMap = (includeFields: string[] | undefined, asNumbers: boolean) => {
         // Mark this load in-progress; cleared on successful render / normal unmount. A
         // leftover marker on the next mount means the tab crashed mid-load (see init).
         try { sessionStorage.setItem(attemptKey, loadMarker(samplePct, currentPageLoad())); } catch { /* ignore */ }
-        return getEmbeddings(datasetId, embeddingField, scatterFilters, includeFields, samplePct, asNumbers);
+        return getEmbeddings(datasetId, embeddingField, scatterFilters, includeFields, samplePct, asNumbers, ask3d);
     };
     // The map itself: its points, with no field's values. It is on screen as soon as it has come, and it stays there
     // while a colour field's values are on their way: reading a value from every sample takes the server several
     // times as long as reading the points.
     const plainMap = useQuery({
-        queryKey: ['embeddings', datasetId, embeddingField, scatterFilters, '', samplePct, false],
+        queryKey: ['embeddings', datasetId, embeddingField, scatterFilters, '', samplePct, false, ask3d],
         queryFn: () => askMap(undefined, false),
         enabled: mapEnabled,
         staleTime: 60_000,
@@ -171,12 +226,21 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     });
     // The same points with the colour field's values. It has no placeholder: until its own answer has come there are
     // no values, and the plain map is what is shown.
+    const colouredKey = ['embeddings', datasetId, embeddingField, scatterFilters, colorField, samplePct, colorIsNumber, 'values', ask3d];
     const colouredMap = useQuery({
-        queryKey: ['embeddings', datasetId, embeddingField, scatterFilters, colorField, samplePct, colorIsNumber, 'values'],
+        queryKey: colouredKey,
         queryFn: () => askMap([colorField], colorIsNumber),
         enabled: mapEnabled && wantsValues,
         staleTime: 60_000,
         refetchOnWindowFocus: false,
+        // The first look at the 3D view asks the same points again, now with their 3D places: the values they came
+        // with before are theirs still, and stay on screen meanwhile. Only then: any other change of what is asked
+        // (another field, filter or sample) starts with no values, as above.
+        placeholderData: (previous: EmbeddingsResponse | undefined, before: { queryKey: readonly unknown[] } | undefined) => {
+            const was = before?.queryKey;
+            const same = !!was && was.length === colouredKey.length && colouredKey.slice(0, -1).every((part, i) => part === was[i]);
+            return same ? previous : undefined;
+        },
     });
     const coloured = wantsValues ? colouredMap.data : undefined;
     const embeddingsData = coloured ?? plainMap.data;
@@ -188,7 +252,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const isLoading = plainMap.isLoading;
     // Lays "Loading embeddings..." over the map: only while there is no map to show for this field, these filters and
     // this sample.
-    const isFetching = plainMap.isFetching && !coloured;
+    const isFetching = (plainMap.isFetching && !coloured) || (wantsValues && colouredMap.isPlaceholderData);
     const isPlaceholderData = !coloured && plainMap.isPlaceholderData;
     const status = plainMap.status;
     const refetch = () => { void plainMap.refetch(); if (wantsValues) void colouredMap.refetch(); };
@@ -217,7 +281,8 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const refittedAt = embeddingsData?.map_state?.refitted_at;
     const mapModel = embeddingsData?.map_state?.model_id;
     const mapLayout = embeddingsData?.layout_id ?? null;
-
+    // The map's 3D layout, when it has one: every answer names it, asked with the 3D places or not.
+    const mapLayout3 = embeddingsData?.layout3_id ?? null;
 
     // Extra points fetched for IDs not in the base sample (e.g., grid selections)
     const [extraPoints, setExtraPoints] = useState<ScatterRow[]>([]);
@@ -237,7 +302,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
 
         const lookupFields = colorField && colorField !== 'patch_position' ? [colorField] : undefined;
         // Asked again after a network error while these points are still wanted (readAgain, lib/api.ts).
-        lookupEmbeddingCoordinates(datasetId, embeddingField, uniqueMissing, lookupFields, { stillWanted: () => !cancelled })
+        lookupEmbeddingCoordinates(datasetId, embeddingField, uniqueMissing, lookupFields, { stillWanted: () => !cancelled }, ask3d)
             .then(data => {
                 if (cancelled) return;
                 if (data.points.length > 0) {
@@ -251,15 +316,16 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             .catch(() => {});
 
         return () => { cancelled = true; };
-    }, [highlightedIds, selectedIds, baseHas, datasetId, embeddingField, colorField]);
+    }, [highlightedIds, selectedIds, baseHas, datasetId, embeddingField, colorField, ask3d]);
 
     // Clear extra points and patch selection when embedding field changes
     // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronize existing per-view UI state after a prop or client-mount change
     useEffect(() => { setExtraPoints([]); setSelectedPatchKeys(new Set()); }, [embeddingField]);
     // A new layout of the map (a re-fit, a reduce, an upload) moves its points: drop extra points looked up on the
-    // previous one. A lasso drawn on it is kept: its chip warns (lib/stale-lasso.ts).
+    // previous one. A lasso drawn on it is kept: its chip warns (lib/stale-lasso.ts). So does a new 3D layout, and
+    // the first look at the 3D view: the points looked up before came without 3D places.
     // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronize existing per-view UI state after a prop or client-mount change
-    useEffect(() => { setExtraPoints([]); }, [mapModel, mapLayout]);
+    useEffect(() => { setExtraPoints([]); }, [mapModel, mapLayout, mapLayout3, ask3d]);
     // The scatter reads the map's layout with its points. When it isn't the one the dataset's answer gave
     // (map_layouts), that answer is asked again, so the chips of lassos drawn on an earlier layout warn. Once per
     // layout seen: a newer answer than the scatter's doesn't ask again.
@@ -370,6 +436,21 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         }
         return { nx, ny };
     }, [points, extent]);
+
+    // The points' places in the 3D layout, set into one frame for drawing (null: they came without). Its `missing`
+    // counts the points that have no place in it: they are not drawn in 3D, and the panel says how many.
+    const framed3 = useMemo(() => framedPlaces3(points, basePoints), [points, basePoints]);
+    // The 3D view needs the WebGL drawing and a whole-image map. `shownView` is the chosen view where it can be shown.
+    const no3dReason = drawing !== 'webgl'
+        ? 'The 3D view needs WebGL2, which this browser does not give this page'
+        : isPatchField ? 'A patch scale has no 3D layout' : undefined;
+    const shownView = view === '3d' && !no3dReason ? '3d' : '2d';
+    // The loaded points came with their 3D places, and none of them has one: the map has no 3D layout to show, though
+    // it may still carry the id of one (every place was lost when the field's vectors were replaced).
+    const noPlaces3 = !!basePoints.places3 && !!framed3 && framed3.missing >= points.count;
+    // The points are in 3D, or on their way there: the map has a 3D layout, the loaded points' places have come
+    // (a point looked up with its place may arrive before they do) and some point has one.
+    const in3d = shownView === '3d' && !!mapLayout3 && !!basePoints.places3 && !!framed3 && !noPlaces3;
 
     // The legend's data and each value's colour (lib/scatter-points.ts). Keyed on the coloured field's type
     // (colorFieldType, above), not the whole schema: the schema gets a new identity each time a sidebar field's stats
@@ -514,6 +595,58 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     useEffect(() => { scatterGl.current?.setPositions(norm.nx, norm.ny); }, [norm, drawing]);
     useEffect(() => { scatterGl.current?.setColors(pointColors); }, [pointColors, drawing]);
     useEffect(() => { scatterGl.current?.setLayers(pointLayers); }, [pointLayers, drawing]);
+    useEffect(() => { scatterGl.current?.setPlaces3(framed3); }, [framed3, drawing]);
+
+    // The 3D view's cameras follow the panel's size: the one on screen, and the one the 3D view was left with.
+    useEffect(() => {
+        const { w, h } = canvasSize;
+        const was = cameraSize.current;
+        // A panel squeezed so small that it has no room for the layout (sceneFrame) is not a size the cameras are for:
+        // taken as one, there would be nothing to convert from when the panel opens again.
+        if (sceneFrame(w, h).size <= 0 || (was.w === w && was.h === h)) return;
+        cameraSize.current = { w, h };
+        if (was.w <= 0 || was.h <= 0) return;
+        if (lastCamera3.current) lastCamera3.current = cameraForSize(lastCamera3.current, was.w, was.h, w, h);
+        const shown = spaceRef.current;
+        // On the way between the views the flight below makes the camera anew for the size now, frame by frame.
+        if (shown && shown.blend === 1) putSpace({ camera: cameraForSize(shown.camera, was.w, was.h, w, h), blend: 1 });
+    }, [canvasSize, putSpace]);
+
+    // The flight between the two views: the points go from the flat map to their 3D places (or back) while the camera
+    // goes from where the 2D view has it (flatCamera: the map does not jump) to where the 3D view was left, or to a
+    // first look at the whole layout. Run when the view to show changes; a flight under way turns round where it is.
+    useEffect(() => {
+        const { w, h } = canvasSize;
+        if (drawing !== 'webgl') {
+            // The Canvas 2D drawing has no camera: a context lost in the 3D view leaves the 2D map, as the 2D view has it.
+            flightAt.current = 0;
+            if (spaceRef.current) putSpace(null);
+            return;
+        }
+        if (w <= 0 || h <= 0) return;
+        const goal = in3d ? 1 : 0;
+        const from = flightAt.current;
+        if (from === goal) return;
+        const reach = framed3?.reach ?? 0;
+        const began = performance.now();
+        const lasts = FLIGHT_MS * Math.abs(goal - from);
+        let raf = 0;
+        const step = (now: number) => {
+            const done = Math.min(1, (now - began) / lasts);
+            const blend = from + (goal - from) * done;
+            flightAt.current = blend;
+            const eased = ease(blend);
+            // Both ends for the canvas as it is in this frame: the panel may change size during the flight.
+            const size = cameraSize.current.w > 0 ? cameraSize.current : { w, h };
+            const flat = flatCamera(transform, size.w, size.h);
+            const deep = lastCamera3.current ?? wholeCamera(size.w, size.h, reach);
+            putSpace(blend <= 0 ? null : { camera: mixedCamera(flat, deep, eased), blend: eased });
+            if (done < 1) raf = requestAnimationFrame(step);
+        };
+        raf = requestAnimationFrame(step);
+        return () => cancelAnimationFrame(raf);
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- a flight starts when the view to show changes; the canvas size and the 2D view are read where it starts and must not start it again
+    }, [in3d, drawing, canvasSize.w > 0 && canvasSize.h > 0, putSpace]);
 
     // Draw loop — replays the precomputed layers under the current transform. rAF-coalesced
     // so a burst of pan/zoom events (wheel, mousemove) collapses to one redraw per frame.
@@ -524,6 +657,9 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             // The points are on the GPU already: a frame is the view and one draw per layer in use.
             const raf = requestAnimationFrame(() => scatterGl.current?.draw({
                 width: w, height: h, zoom: transform.k, panX: transform.x, panY: transform.y, dimmed: selectedIdSet.size > 0,
+                space: space
+                    ? { matrix: cameraMatrix(space.camera, w, h), distance: space.camera.distance, blend: space.blend, frame: sceneFrame(w, h) }
+                    : undefined,
             }));
             return () => cancelAnimationFrame(raf);
         }
@@ -631,7 +767,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             ctx.restore();
         });
         return () => cancelAnimationFrame(raf);
-    }, [renderLayers, transform, selectedIdSet, canvasSize, drawing, norm, pointColors, pointLayers]);
+    }, [renderLayers, transform, selectedIdSet, canvasSize, drawing, norm, pointColors, pointLayers, space, framed3]);
 
     // Lasso outline (screen space) on the overlay canvas. Each mouse move during a shift-drag adds a
     // vertex; drawing it on the points canvas would repaint every point per move.
@@ -688,8 +824,37 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         return () => { window.removeEventListener('pagehide', clear); clear(); };
     }, [attemptKey]);
 
+    // The 3D view's camera, moved by the pointer.
+    const putCamera = (camera: ScatterCamera) => {
+        lastCamera3.current = camera;
+        putSpace({ camera, blend: 1 });
+    };
+    // The place of the scene under the pointer: at the depth of the nearest point drawn there, or over empty space at
+    // the depth of what the camera looks at. Turning and zooming go around it, so one can go into a part of the cloud.
+    const placeUnder = (camera: ScatterCamera, sx: number, sy: number) => {
+        const { w, h } = canvasSize;
+        const depth = (framed3 ? depthUnder(cameraMatrix(camera, w, h), framed3, sceneFrame(w, h), sx, sy, w, h) : null) ?? camera.distance;
+        return placeAt(camera, sx, sy, depth, w, h);
+    };
+
     // Interaction Handlers
     const handleMouseDown = (e: React.MouseEvent) => {
+        // The camera as it is now (spaceRef), not as it was at the last render: several pointer events may come
+        // between two renders, and each must go on from where the one before left the camera.
+        const now3 = spaceRef.current;
+        if (now3) {
+            // On the way between the views nothing is moved. Shift is the lasso's, which the 3D view does not have yet.
+            if (now3.blend < 1 || e.shiftKey) return;
+            const sx = e.nativeEvent.offsetX, sy = e.nativeEvent.offsetY;
+            if (e.button === 2) {
+                drag3.current = { x: e.clientX, y: e.clientY };
+            } else {
+                const pivot = placeUnder(now3.camera, sx, sy);
+                drag3.current = { x: e.clientX, y: e.clientY, turn: { pivot, seen: seenFrom(now3.camera, pivot) } };
+                setPivotAt({ x: sx, y: sy });
+            }
+            return;
+        }
         if (e.shiftKey) {
             setIsSelecting(true);
             setSelectionPolygon([{ x: e.nativeEvent.offsetX, y: e.nativeEvent.offsetY }]);
@@ -700,6 +865,15 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     };
 
     const handleMouseMove = (e: React.MouseEvent) => {
+        const held = drag3.current, now3 = spaceRef.current;
+        if (held && now3) {
+            const dx = e.clientX - held.x, dy = e.clientY - held.y;
+            drag3.current = { ...held, x: e.clientX, y: e.clientY };
+            putCamera(held.turn
+                ? turnedAround(now3.camera, held.turn.pivot, held.turn.seen, dx, dy)
+                : moved(now3.camera, dx, dy, canvasSize.h));
+            return;
+        }
         if (isDragging) {
             const dx = e.clientX - lastPos.x;
             const dy = e.clientY - lastPos.y;
@@ -718,6 +892,10 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     };
 
     const handleMouseUp = async () => {
+        if (drag3.current) {
+            drag3.current = null;
+            setPivotAt(null);
+        }
         if (isSelecting && selectionPolygon.length > 2 && containerRef.current) {
             const { width, height } = containerRef.current.getBoundingClientRect();
             const drawW = width - 40;
@@ -830,6 +1008,22 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         const onWheel = (e: WheelEvent) => {
             e.preventDefault();
 
+            const now3 = spaceRef.current;
+            if (now3) {
+                if (now3.blend < 1) return;  // on the way between the views
+                // Toward the place under the pointer, kept while the wheel keeps turning at one spot: looked for anew
+                // on every notch, it would be a farther point each time the nearer ones passed the camera.
+                const at = performance.now();
+                let anchor = zoomAnchor.current;
+                if (!anchor || at - anchor.at > 300 || anchor.x !== e.offsetX || anchor.y !== e.offsetY) {
+                    anchor = { x: e.offsetX, y: e.offsetY, at, place: placeUnder(now3.camera, e.offsetX, e.offsetY) };
+                }
+                anchor.at = at;
+                zoomAnchor.current = anchor;
+                putCamera(zoomedToward(now3.camera, anchor.place, Math.exp(e.deltaY * 0.0012), canvasSize.h));
+                return;
+            }
+
             // Reduced sensitivity for smoother zooming
             const scaleAmount = -e.deltaY * 0.0005;
 
@@ -850,11 +1044,22 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
 
         canvas.addEventListener('wheel', onWheel, { passive: false });
         return () => canvas.removeEventListener('wheel', onWheel);
-    }, [drawing]); // Each drawing has its own canvas element: the listener moves with it
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- placeUnder and putCamera are made anew each render from the two values named here
+    }, [drawing, framed3, canvasSize]); // Each drawing has its own canvas element: the listener moves with it
 
     const handleResetZoom = () => {
+        if (space) {
+            if (space.blend === 1) putCamera(wholeCamera(canvasSize.w, canvasSize.h, framed3?.reach ?? 0));
+            return;
+        }
         setTransform({ k: 1, x: 0, y: 0 });
     };
+    const chooseView = (chosen: '2d' | '3d') => {
+        if (chosen === '3d') setWith3d(true);
+        setView(chosen);
+    };
+    // How many of the points on screen the 3D view leaves out: those with no place in the 3D layout.
+    const missing3 = in3d ? framed3.missing : 0;
 
     return (
         <div className="h-full flex flex-col bg-zinc-900">
@@ -957,8 +1162,25 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                         </button>
                     </div>
                 </div>
-                {/* Row 2: Selection + point count + hint */}
-                <div className="flex items-center gap-2">
+                {/* Row 2: the view, selection + point count + hint. The first row has no room left in a panel a third of
+                    the page wide; this one wraps where a narrow panel cannot hold it on one line. */}
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    {/* The map, or its 3D layout: the same points in three dimensions */}
+                    <div className="flex shrink-0 rounded border border-zinc-700 overflow-hidden" role="group" aria-label="View">
+                        {(['2d', '3d'] as const).map(mode => (
+                            <button
+                                key={mode}
+                                onClick={() => chooseView(mode)}
+                                disabled={mode === '3d' && !!no3dReason}
+                                aria-pressed={shownView === mode}
+                                title={mode === '2d' ? 'The map' : no3dReason ?? "The map's 3D layout: the same points, laid out in three dimensions"}
+                                data-testid={`embeddings-view-${mode}`}
+                                className={`text-xs px-2 py-0.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${shownView === mode ? 'bg-cyan-600 text-white' : 'bg-zinc-800 text-zinc-400 hover:text-white'}`}
+                            >
+                                {mode.toUpperCase()}
+                            </button>
+                        ))}
+                    </div>
                     {selectedIds.length > 0 && (
                         <button
                             onClick={() => onSelection([], null)}
@@ -973,13 +1195,27 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                     {points.count > 0 && (
                         <span data-testid="embeddings-point-count" className="text-xs text-zinc-500 whitespace-nowrap">
                             {isSampled
-                                ? `${points.count.toLocaleString()} / ${totalPoints.toLocaleString()} points`
-                                : `${points.count.toLocaleString()} points`
+                                ? `${(points.count - missing3).toLocaleString()} / ${totalPoints.toLocaleString()} points`
+                                : `${(points.count - missing3).toLocaleString()} points`
                             }
                         </span>
                     )}
+                    {/* Points with no place in the 3D layout are not drawn in 3D: said, with how many */}
+                    {missing3 > 0 && (
+                        <span
+                            data-testid="embeddings-3d-missing"
+                            className="text-[10px] text-amber-400 whitespace-nowrap"
+                            title={`These points reached the map after its 3D layout was made, so they have no place in it and are not drawn in 3D. They are on the 2D map. Fitting the 3D layout again places them: Dataset.from_id(${datasetId}).compute_visualization(field_name="${embeddingField}", dims=3)`}
+                        >
+                            {missing3.toLocaleString()} not in the 3D layout
+                        </span>
+                    )}
                     <span className="flex-1" />
-                    <span className="text-[10px] text-zinc-600 whitespace-nowrap">Shift+Drag to lasso • Scroll to zoom • Drag to pan</span>
+                    <span data-testid="embeddings-hint" className="text-[10px] text-zinc-600 whitespace-nowrap">
+                        {in3d
+                            ? 'Scroll to zoom • Drag to turn • Right-drag to move'
+                            : 'Shift+Drag to lasso • Scroll to zoom • Drag to pan'}
+                    </span>
                 </div>
             </div>
             <div
@@ -991,7 +1227,9 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                     ref={canvasRef}
                     data-testid="embeddings-canvas"
                     data-drawing={drawing}
+                    data-view={space ? (space.blend === 1 ? '3d' : 'between') : '2d'}
                     onMouseDown={handleMouseDown}
+                    onContextMenu={(e) => { if (space) e.preventDefault(); }}
                     onMouseMove={handleMouseMove}
                     onMouseUp={handleMouseUp}
                     onMouseLeave={handleMouseUp}
@@ -1003,6 +1241,13 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                     data-testid="embeddings-lasso-overlay"
                     className="absolute inset-0 pointer-events-none"
                 />
+                {/* The 3D view turns around this place while the pointer is held */}
+                {pivotAt && (
+                    <div
+                        className="absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full border border-white/70 pointer-events-none"
+                        style={{ left: pivotAt.x, top: pivotAt.y }}
+                    />
+                )}
 
                 {/* Loading State */}
                 {(isLoading || isFetching) && (
@@ -1108,6 +1353,54 @@ ds.compute_visualization()   # UMAP → this scatter`}</pre>
                                     </div>
                                 </>
                             )}
+                        </div>
+                    </div>
+                )}
+
+                {/* The 3D view of a map that has no 3D layout: said, with how to make one. The 2D map stays beneath. */}
+                {shownView === '3d' && (!mapLayout3 || noPlaces3) && status === 'success' && !isFetching && points.count > 0 && (
+                    <div className="absolute inset-0 flex items-center justify-center bg-zinc-900/80 backdrop-blur-sm" data-testid="embeddings-3d-none">
+                        <div className="text-center text-zinc-500 max-w-md px-4">
+                            {/* What is known. No layout named: the map has none. One named and no point shown has a place
+                                in it: only that, as the points shown may be some of the map's (a filter), and the map's
+                                other points may have theirs. Fitting it again then replaces it for every point. */}
+                            {!mapLayout3 ? (
+                                <>
+                                    <div className="text-sm mb-2 text-zinc-400">
+                                        <span className="font-mono">{embeddingField}</span> has no 3D layout yet
+                                    </div>
+                                    <div className="text-xs mb-3">
+                                        A 3D layout is a second layout of the map&apos;s points, fitted in three dimensions. Making it leaves the 2D map as it is.
+                                    </div>
+                                </>
+                            ) : (
+                                <>
+                                    <div className="text-sm mb-2 text-zinc-400">
+                                        None of the points shown has a place in the 3D layout of <span className="font-mono">{embeddingField}</span>
+                                    </div>
+                                    <div className="text-xs mb-3">
+                                        They reached the map after its 3D layout was made, or the layout&apos;s places were lost. Fitting the 3D layout
+                                        again places every point of the map, and replaces the places the others have. The 2D map stays as it is.
+                                    </div>
+                                </>
+                            )}
+                            {/* The reduce endpoint needs edit in the dataset: below it the button is disabled and says why */}
+                            <button
+                                onClick={make3dLayout}
+                                disabled={making3d !== null || !!refusal(level, 'edit')}
+                                title={refusal(level, 'edit')}
+                                data-testid="embeddings-make-3d"
+                                className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
+                            >
+                                {making3d === embeddingField ? 'Fitting the 3D layout… (can take minutes)' : mapLayout3 ? 'Make the 3D layout again' : 'Make 3D layout'}
+                            </button>
+                            {make3dError?.field === embeddingField && (
+                                <div className="text-xs text-red-300 mt-3 whitespace-pre-wrap" data-testid="embeddings-make-3d-error">{make3dError.message}</div>
+                            )}
+                            <div className="text-xs mt-3">
+                                Large map? Fit it with the SDK instead:{' '}
+                                <code className="text-zinc-400">Dataset.from_id({datasetId}).compute_visualization(field_name=&quot;{embeddingField}&quot;, dims=3)</code>
+                            </div>
                         </div>
                     </div>
                 )}

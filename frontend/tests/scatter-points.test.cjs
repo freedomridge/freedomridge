@@ -15,6 +15,7 @@ require.extensions['.ts'] = (module, filename) => {
 
 const {
     pointsFromRows, appendPoints, valuesFor, colourStats, valueColours, pointColourBytes, valueAt, sortedIds, hasId, PALETTE,
+    framedPlaces3,
 } = require('../lib/scatter-points.ts');
 const { cssColorBytes } = require('../lib/scatter-gl.ts');
 
@@ -179,4 +180,50 @@ test('points asked with one field are not coloured by it once another field is c
     // The alias a dotted field's values come under is one of its keys.
     const aliased = { ...pointsFromRows(given), value: { key: 'detections_label', codes: new Uint32Array(6), values: ['leaf'] } };
     assert.equal(valuesFor(aliased, ['detections.label', 'detections_label']), aliased);
+});
+
+test('rows with 3D places give them as columns, and appended points keep theirs', () => {
+    const asked = pointsFromRows([
+        { sample_id: 1, x: 0, y: 0, x3: 1, y3: 2, z3: 3 },
+        { sample_id: 2, x: 1, y: 1, x3: null, y3: null, z3: null },
+    ]);
+    assert.deepEqual([[...asked.places3.xs], [...asked.places3.ys], [...asked.places3.zs]], [[1, NaN], [2, NaN], [3, NaN]]);
+    // Rows that were not asked with 3D places have no such columns.
+    const flat = pointsFromRows([{ sample_id: 3, x: 2, y: 2 }]);
+    assert.equal(flat.places3, undefined);
+
+    // Looked-up points follow the loaded ones with their places; a side without any has none for its points.
+    const both = appendPoints(asked, pointsFromRows([{ sample_id: 4, x: 3, y: 3, x3: 7, y3: 8, z3: 9 }]));
+    assert.deepEqual([...both.places3.xs], [1, NaN, 7]);
+    assert.deepEqual([...both.places3.zs], [3, NaN, 9]);
+    const mixed = appendPoints(asked, flat);
+    assert.deepEqual([[...mixed.ids], [...mixed.places3.ys]], [[1, 2, 3], [2, NaN, NaN]]);
+    assert.equal(appendPoints(flat, flat).places3, undefined);
+    // Dropping another field's values keeps the places.
+    assert.deepEqual([...valuesFor({ ...asked, value: { key: 'crop', codes: new Uint32Array(2), values: ['corn'] } }, ['lux']).places3.xs], [1, NaN]);
+});
+
+test('3D places are set into one frame: the longest axis from -0.5 to 0.5, the others to the same scale', () => {
+    const base = pointsFromRows([
+        { sample_id: 1, x: 0, y: 0, x3: 0, y3: 10, z3: -1 },
+        { sample_id: 2, x: 0, y: 0, x3: 8, y3: 12, z3: 1 },
+        { sample_id: 3, x: 0, y: 0, x3: null, y3: null, z3: null },
+    ]);
+    // A looked-up point outside the loaded points' extent is set by the same frame, and may lie outside it.
+    const all = appendPoints(base, pointsFromRows([{ sample_id: 4, x: 0, y: 0, x3: 12, y3: 11, z3: 0 }]));
+    const framed = framedPlaces3(all, base);
+    // x spans 8 (the longest), y 2, z 2: one scale, each axis about its own middle.
+    assert.deepEqual([...framed.xs], [-0.5, 0.5, NaN, 1]);
+    assert.deepEqual([...framed.ys], [-0.125, 0.125, NaN, 0]);
+    assert.deepEqual([...framed.zs], [-0.125, 0.125, NaN, 0]);
+    assert.equal(framed.missing, 1);
+    // How far the farthest loaded point is from the middle: here the two ends of the long axis.
+    assert.ok(Math.abs(framed.reach - Math.hypot(0.5, 0.125, 0.125)) < 1e-6);
+    // Points that came without 3D places: nothing to frame.
+    assert.equal(framedPlaces3(pointsFromRows([{ sample_id: 1, x: 0, y: 0 }]), base), null);
+    // No point has a place, or every place is the same one: in the middle, not divided by nothing.
+    const none = pointsFromRows([{ sample_id: 1, x: 0, y: 0, x3: null, y3: null, z3: null }]);
+    assert.deepEqual([[...framedPlaces3(none, none).xs], framedPlaces3(none, none).missing, framedPlaces3(none, none).reach], [[NaN], 1, 0]);
+    const one = pointsFromRows([{ sample_id: 1, x: 0, y: 0, x3: 5, y3: 5, z3: 5 }]);
+    assert.deepEqual([...framedPlaces3(one, one).xs, ...framedPlaces3(one, one).ys], [0, 0]);
 });
