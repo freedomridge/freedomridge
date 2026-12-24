@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from backend.routers import datasets, embeddings
 from backend.tests import test_field_registry_postgres
+from backend.tests.map_answers import json_answer
 from backend.tests.test_broad_scatter import TAG, populate
 from backend.tests.test_bulk_jobs import finish
 from backend.tests.test_layout_coordinates import USER, seed, upload
@@ -233,7 +234,7 @@ def test_the_scatter_answer_gives_3d_places_when_asked(registry_database, monkey
         await upload(range(1, 9))
         # No 3D layout yet: both forms of the answer say so.
         plain = embeddings.EmbeddingsRequest(sample_pct=100)
-        assert (await embeddings.get_embeddings_post(1, plain))['layout3_id'] is None
+        assert (json_answer(await embeddings.get_embeddings_post(1, plain)))['layout3_id'] is None
         assert unpacked(await embeddings.get_embeddings_post(1, plain, format='bin'))[0]['layout3_id'] is None
 
         await upload3({i: expected[i] for i in range(1, 6)})  # five of the eight points
@@ -244,13 +245,13 @@ def test_the_scatter_answer_gives_3d_places_when_asked(registry_database, monkey
             if ranked:
                 await db.execute("SELECT recompute_viz_rank(1,'clip',TRUE)")
             # Not asked: the answer is what it was, and names the map's 3D layout.
-            told = await embeddings.get_embeddings_post(1, plain)
+            told = json_answer(await embeddings.get_embeddings_post(1, plain))
             assert told['layout3_id'] == layout3 and told_places(told) == {}
             header, places, _ = unpacked(await embeddings.get_embeddings_post(1, plain, format='bin'))
             assert header['fields'] == ['sample_id', 'x', 'y'] and header['layout3_id'] == layout3 and places == {}
 
             # Asked: every point of the map, with its 3D place or none.
-            told = await embeddings.get_embeddings_post(1, asked)
+            told = json_answer(await embeddings.get_embeddings_post(1, asked))
             assert told_places(told) == expected and told['layout3_id'] == layout3, f'ranked={ranked}'
             header, places, _ = unpacked(await embeddings.get_embeddings_post(1, asked, format='bin'))
             assert header['fields'] == ['sample_id', 'x', 'y', 'x3', 'y3', 'z3'], f'ranked={ranked}'
@@ -269,14 +270,16 @@ def test_the_scatter_answer_gives_3d_places_when_asked(registry_database, monkey
                 filters={'field': 'id', 'operator': '>', 'value': 3},
             )
             wanted = {i: expected[i] for i in range(4, 9)}
-            assert told_places(await embeddings.get_embeddings_post(1, some)) == wanted, f'ranked={ranked}'
+            assert told_places(json_answer(await embeddings.get_embeddings_post(1, some))) == wanted, f'ranked={ranked}'
             assert unpacked(await embeddings.get_embeddings_post(1, some, format='bin'))[1] == wanted
 
         # A patch scale has no 3D layout to give.
         with pytest.raises(HTTPException) as refused:
-            await embeddings.get_embeddings_post(
-                1,
-                embeddings.EmbeddingsRequest(field='clip_patch_2x2', include_3d=True),
+            json_answer(
+                await embeddings.get_embeddings_post(
+                    1,
+                    embeddings.EmbeddingsRequest(field='clip_patch_2x2', include_3d=True),
+                ),
             )
         assert refused.value.status_code == 400
 
@@ -299,10 +302,10 @@ def test_a_broad_exclusion_reads_3d_places_as_the_general_path_does(registry_dat
             return result
 
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', optimized)
-        actual = await embeddings.get_embeddings_post(1, request)
+        actual = json_answer(await embeddings.get_embeddings_post(1, request))
         assert calls == [True], 'a 3D answer to a broad exclusion must not materialize the accepted ids'
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', AsyncMock(return_value=None))
-        general = await embeddings.get_embeddings_post(1, request)
+        general = json_answer(await embeddings.get_embeddings_post(1, request))
         by_id = {p['sample_id']: p for p in actual['points']}
         assert by_id == {p['sample_id']: p for p in general['points']}
         assert by_id[6]['x3'] == 6 and by_id[6]['z3'] == -6 and by_id[7]['x3'] is None and 2 not in by_id
@@ -417,7 +420,9 @@ def test_deleting_a_whole_field_leaves_its_map_no_3d_layout(registry_database, m
         # Embedded and laid out again in 2D, it still has none.
         await seed(db)
         await upload(range(1, 5))
-        answer = await embeddings.get_embeddings_post(1, embeddings.EmbeddingsRequest(sample_pct=100, include_3d=True))
+        answer = json_answer(
+            await embeddings.get_embeddings_post(1, embeddings.EmbeddingsRequest(sample_pct=100, include_3d=True)),
+        )
         assert answer['layout3_id'] is None and all(p['x3'] is None for p in answer['points'])
 
     registry_database(scenario)

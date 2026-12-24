@@ -7,6 +7,7 @@ import pytest
 
 from backend.routers import embeddings
 from backend.tests import test_field_registry_postgres
+from backend.tests.map_answers import json_answer
 from backend.tests.test_layout_coordinates import registry_database, seed
 
 __all__ = ['registry_database']
@@ -183,10 +184,10 @@ def test_broad_scatter_matches_all_ids_coordinates_and_headers(registry_database
             return result
 
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', optimized)
-        actual = await embeddings.get_embeddings_post(1, request)
+        actual = json_answer(await embeddings.get_embeddings_post(1, request))
         assert calls == [True], 'Supported broad filters must avoid materializing accepted IDs'
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', AsyncMock(return_value=None))
-        expected = await embeddings.get_embeddings_post(1, request)
+        expected = json_answer(await embeddings.get_embeddings_post(1, request))
         assert {tuple(sorted(p.items())) for p in actual.pop('points')} == {
             tuple(sorted(p.items())) for p in expected.pop('points')
         }
@@ -256,9 +257,9 @@ def test_large_probed_rejections_go_to_the_general_path(
         assert await db.fetchval("SELECT count(*) FROM sample_dup_secondary WHERE dataset_id=2 AND hash_config='_any'")
         request = embeddings.EmbeddingsRequest(filters=filters, sample_pct=30)
         assert (await embeddings._query_broad_exclusions(1, request) is not None) == fast
-        actual = await embeddings.get_embeddings_post(1, request)
+        actual = json_answer(await embeddings.get_embeddings_post(1, request))
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', AsyncMock(return_value=None))
-        expected = await embeddings.get_embeddings_post(1, request)
+        expected = json_answer(await embeddings.get_embeddings_post(1, request))
         assert sorted(actual.pop('points'), key=lambda p: p['sample_id']) == sorted(
             expected.pop('points'),
             key=lambda p: p['sample_id'],
@@ -336,9 +337,9 @@ def test_scatter_fallback_equivalence(registry_database, monkeypatch, case):
         elif case == 'crossgrain':
             request.filters = {'field': '_cg', 'operator': 'cg_self', 'value': TAG}
         assert await embeddings._query_broad_exclusions(1, request) is None
-        actual = await embeddings.get_embeddings_post(1, request)
+        actual = json_answer(await embeddings.get_embeddings_post(1, request))
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', AsyncMock(return_value=None))
-        expected = await embeddings.get_embeddings_post(1, request)
+        expected = json_answer(await embeddings.get_embeddings_post(1, request))
         assert sorted(actual.pop('points'), key=lambda p: p['sample_id']) == sorted(
             expected.pop('points'),
             key=lambda p: p['sample_id'],
@@ -403,10 +404,10 @@ def test_empty_rank_population_and_null_tag_elements(registry_database, monkeypa
         await populate(db)
         await db.execute('UPDATE samples SET tags=ARRAY[NULL]::text[] WHERE id=4')
         request = embeddings.EmbeddingsRequest(filters=TAG)
-        actual = await embeddings.get_embeddings_post(1, request)
+        actual = json_answer(await embeddings.get_embeddings_post(1, request))
         original = embeddings._query_broad_exclusions
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', AsyncMock(return_value=None))
-        expected = await embeddings.get_embeddings_post(1, request)
+        expected = json_answer(await embeddings.get_embeddings_post(1, request))
         assert sorted(actual['points'], key=lambda p: p['sample_id']) == sorted(
             expected['points'],
             key=lambda p: p['sample_id'],
@@ -417,7 +418,7 @@ def test_empty_rank_population_and_null_tag_elements(registry_database, monkeypa
         # counted first against 30% of the field's points (contract g7, one rule everywhere: the scatter's admission),
         # a cap of nought here, so the samples tagged 'bad' send the request to the general path: no points.
         assert await original(1, request) is None
-        answer = await embeddings.get_embeddings_post(1, request)
+        answer = json_answer(await embeddings.get_embeddings_post(1, request))
         assert answer['points'] == [] and answer['total'] == 0
         # The fast path's own arithmetic on that empty map, with a filter that has nothing counted first.
         found = await original(1, embeddings.EmbeddingsRequest(filters=GRAIN))

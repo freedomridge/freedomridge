@@ -5,6 +5,7 @@ import os
 import pytest
 
 from backend.routers import datasets, embeddings
+from backend.tests.map_answers import json_answer
 from backend.tests.test_field_registry_postgres import USER, registry_database
 
 __all__ = ['registry_database']
@@ -70,9 +71,11 @@ def test_coverage_presence_composes_with_scoped_array_filters(registry_database,
         expected = first if operator == 'exists' else second
         samples = await datasets.list_samples_post(1, datasets.SamplesRequest(filters=filters))
         assert [sample['id'] for sample in samples['items']] == [expected]
-        scatter = await embeddings.get_embeddings_post(
-            1,
-            embeddings.EmbeddingsRequest(field='view', filters=filters, sample_pct=100),
+        scatter = json_answer(
+            await embeddings.get_embeddings_post(
+                1,
+                embeddings.EmbeddingsRequest(field='view', filters=filters, sample_pct=100),
+            ),
         )
         assert scatter['total'] == 1
         assert [point['sample_id'] for point in scatter['points']] == [expected]

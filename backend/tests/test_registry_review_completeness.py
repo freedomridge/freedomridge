@@ -14,6 +14,7 @@ from backend.field_registry import invalidate_values, merge_annotation_values
 from backend.models import ObjectToPatchSearchRequest, PatchSearchRequest, SearchRequest
 from backend.routers import datasets, embeddings, search, versions
 from backend.tests import test_field_registry_postgres as registry_helpers
+from backend.tests.map_answers import json_answer
 from backend.tests.statistics_helpers import run_refresh
 from backend.tests.test_field_registry_postgres import USER, ingest
 
@@ -527,9 +528,11 @@ def test_promoted_numeric_enum_choices_match_across_query_surfaces(registry_data
             if surface == 'samples':
                 result = await datasets.list_samples_post(1, datasets.SamplesRequest(filters=filters))
             elif surface == 'embeddings':
-                result = await embeddings.get_embeddings_post(
-                    1,
-                    embeddings.EmbeddingsRequest(filters=filters, sample_pct=100),
+                result = json_answer(
+                    await embeddings.get_embeddings_post(
+                        1,
+                        embeddings.EmbeddingsRequest(filters=filters, sample_pct=100),
+                    ),
                 )
             elif surface == 'region':
                 result = await embeddings.select_region(

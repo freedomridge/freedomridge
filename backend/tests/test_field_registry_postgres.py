@@ -15,6 +15,7 @@ from fastapi import HTTPException
 
 from backend.database import PLANNING, Database, init_connection
 from backend.routers import datasets, embeddings, quality, versions
+from backend.tests.map_answers import json_answer
 from backend.tests.statistics_helpers import run_refresh
 
 pytestmark = pytest.mark.skipif(
@@ -155,9 +156,11 @@ def test_metadata_lists_do_not_join_native_catalog(registry_database):
             sample_id,
         )
         await database.execute("INSERT INTO embedding_coordinates VALUES ($1, 'clip', 0, 0)", sample_id)
-        result = await embeddings.get_embeddings_post(
-            1,
-            embeddings.EmbeddingsRequest(include_fields=['reviewed', 'kw'], sample_pct=100),
+        result = json_answer(
+            await embeddings.get_embeddings_post(
+                1,
+                embeddings.EmbeddingsRequest(include_fields=['reviewed', 'kw'], sample_pct=100),
+            ),
         )
         assert 'yes' in json.dumps(result) and 'leaf' in json.dumps(result)
         samples = await datasets.list_samples_post(

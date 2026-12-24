@@ -47,6 +47,18 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ### Fixed
 
+- **Asking for every point of a very large map as JSON no longer stops its server process from serving anyone
+  else.** `POST /api/datasets/{id}/embeddings/query` without `?format=bin` (what `client.query_embeddings` reads, with
+  its default of every point) built its answer in one go on the process's event loop: for a map of 3.7 million
+  points that took 21 seconds, 37 with 3D places, in which that process answered no other request, and a server
+  started with `uvicorn --workers` replaced it for not answering, dropping the request and every other one it was
+  serving. The answer is now built beside the event loop, a slice of points at a time, and sent as it was built. On
+  the same map it takes 4 seconds (9 with 3D places), other requests to the process are answered meanwhile (a
+  trivial one in 37 to 57 ms at the median), and the process needs no more memory for the answer than its rows
+  already took, where it needed five times the answer's size on top of them. The answer's `Content-Length` and its
+  bytes are unchanged, with one exception: inside an include field's value, a key beginning with `_sa` used to be
+  dropped by the encoder and is now kept. The web app reads the binary form, which was built in under two seconds
+  and is now built beside the loop too.
 - **With a database login that is not a superuser, five operations no longer fail with an internal error**
   ([Docker deployment](docs/DOCKER_DEPLOYMENT.md#the-free-space-check-and-the-database-login)): restoring a removed
   index, syncing a mirror's vectors, importing patches, reducing a layout, and uploading one (what the SDK's

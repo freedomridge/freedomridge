@@ -4,6 +4,7 @@ import logging
 import math
 import re
 import struct
+import threading
 import traceback
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Literal, Optional, Set
@@ -1463,6 +1464,116 @@ async def _map_status(dataset_id: int, field: str):
     )
 
 
+# How many points one json.dumps call encodes in the map query's JSON answer. The call holds the interpreter lock
+# from start to end, and nothing else in the worker runs meanwhile: a slice of this size takes a few milliseconds,
+# where the whole answer of a map of 3.7M points took 4 seconds, and 9 with 3D places. Measured on that map with 3D
+# places (2026-12-23), a trivial request to the same worker during the encoding took 119 ms at the median with slices
+# of 50,000 points, 54 ms with 10,000 and 37 ms with 2,000, and the encoding was no slower for the smaller slices.
+POINTS_PER_ENCODE = 2_000
+
+
+class RequestGone(Exception):
+    """Raised in the thread that encodes an answer when its request was cancelled meanwhile: a thread cannot be
+    cancelled, so it looks before every slice and ends there."""
+
+
+class PointsJSON(Response):
+    """The map query's JSON answer, sent as the pieces it was built in. They are never joined, so a body of a
+    gigabyte is held once; its length is known, so the client gets the Content-Length it always got."""
+
+    media_type = "application/json"
+
+    def __init__(self, pieces: List[bytes]):
+        super().__init__()
+        self.pieces = pieces
+        self.headers["content-length"] = str(sum(len(piece) for piece in pieces))
+
+    async def __call__(self, scope, receive, send) -> None:
+        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+        last = len(self.pieces) - 1
+        for at, piece in enumerate(self.pieces):
+            await send({"type": "http.response.body", "body": piece, "more_body": at < last})
+
+
+def points_json(
+    rows,
+    request: "EmbeddingsRequest",
+    is_patch: bool,
+    tail: Dict[str, Any],
+    gone: threading.Event,
+) -> List[bytes]:
+    """The map query's JSON answer, `{"points": [...], **tail}`, as pieces of bytes: the bytes FastAPI's own encoding
+    of that dict gives (JSONResponse after jsonable_encoder), made without either.
+
+    It runs in a thread (get_embeddings_post), so the event loop serves other requests meanwhile, and it builds and
+    encodes the points a slice at a time straight from the rows, so no encoding call holds the interpreter lock for
+    long and no list of every point's dict is ever held. jsonable_encoder is json.dumps' `default` here: it is called
+    for a value that is not JSON's own (an include field's date, decimal or id), not run over the whole answer, which
+    was three quarters of the time. A value JSON cannot hold (NaN) raises, before any byte is sent.
+
+    It takes the rows from the caller: each slice's rows are let go once they are encoded (the list keeps its length,
+    with None in their places). Released in one go when the handler returns, the rows of a map of 3.7M points held
+    the event loop for a quarter of a second; a slice's go in a few milliseconds, in this thread, and the memory
+    they held is free while the answer grows.
+
+    `gone` is set when the request was cancelled: the encoding ends before its next slice (RequestGone). The server
+    cancels a handler whose client left only for a guest on a public server (RequestLimitsMiddleware); for any other
+    caller the encoding runs to its end."""
+
+    def encode(value: Any) -> bytes:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            default=jsonable_encoder,
+        ).encode("utf-8")
+
+    pieces = [b'{"points":[']
+    for start in range(0, len(rows), POINTS_PER_ENCODE):
+        if gone.is_set():
+            raise RequestGone
+        points = []
+        for row in rows[start : start + POINTS_PER_ENCODE]:
+            r = {"sample_id": row['sample_id'], "x": row['x'], "y": row['y']}
+            if request.include_3d:
+                r.update(x3=row['x3'], y3=row['y3'], z3=row['z3'])
+            if is_patch and 'field_name' in row:
+                r['field_name'] = row['field_name']
+                # Extract position label for color-by (e.g. "r2c3" from "clip_patch_4x4_r2c3")
+                m = _PATCH_RC_RE.search(row['field_name'])
+                if m:
+                    r['patch_position'] = f"r{m.group(1)}c{m.group(2)}"
+            if request.include_fields:
+                for fn in request.include_fields:
+                    # Dotted fields are aliased: "detections.label" → "detections_label"
+                    alias = fn.replace('.', '_') if '.' in fn else fn
+                    if alias in row:
+                        r[alias] = row[alias]
+                    elif fn in row:
+                        r[fn] = row[fn]
+            points.append(r)
+        # Without its brackets, and after the first with the comma that joins it to the slice before.
+        pieces.append(b"," + encode(points)[1:-1] if start else encode(points)[1:-1])
+        _let_go(rows, start)
+    pieces.append(b"]," + encode(tail)[1:])
+    return pieces
+
+
+def _let_go(rows, start: int) -> None:
+    """Release one slice of an answer's rows, in the thread that built from them (points_json)."""
+    rows[start : start + POINTS_PER_ENCODE] = [None] * len(rows[start : start + POINTS_PER_ENCODE])
+
+
+def _binary_answer(rows, *described) -> Response:
+    """The binary answer (_embeddings_binary_response), built in a thread, which then lets the rows go a slice at a
+    time as points_json does, instead of leaving them to be released in one go on the event loop."""
+    response = _embeddings_binary_response(rows, *described)
+    for start in range(0, len(rows), POINTS_PER_ENCODE):
+        _let_go(rows, start)
+    return response
+
+
 @router.post("/query")
 @guest_heavy
 async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str = "json"):
@@ -1574,7 +1685,11 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
             fn = request.include_fields[0]
             alias = fn.replace('.', '_')
             value_key = alias if not rows or alias in rows[0] else fn
-        return _embeddings_binary_response(
+        # Built in a thread, as the JSON answer below is: 0.6 s for a map of 3.7M points, 1.5 s with their 3D places
+        # (measured 2026-12-23), in which the loop serves other requests. It is one pass with no place to stop, so a
+        # request that was cancelled meanwhile costs that pass and no more.
+        return await asyncio.to_thread(
+            _binary_answer,
             rows,
             total,
             rank_stale,
@@ -1586,36 +1701,23 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
             request.include_3d,
         )
 
-    results = []
-    for row in rows:
-        r = {"sample_id": row['sample_id'], "x": row['x'], "y": row['y']}
-        if request.include_3d:
-            r.update(x3=row['x3'], y3=row['y3'], z3=row['z3'])
-        if is_patch and 'field_name' in row:
-            r['field_name'] = row['field_name']
-            # Extract position label for color-by (e.g. "r2c3" from "clip_patch_4x4_r2c3")
-            m = _PATCH_RC_RE.search(row['field_name'])
-            if m:
-                r['patch_position'] = f"r{m.group(1)}c{m.group(2)}"
-        if request.include_fields:
-            for fn in request.include_fields:
-                # Dotted fields are aliased: "detections.label" → "detections_label"
-                alias = fn.replace('.', '_') if '.' in fn else fn
-                if alias in row:
-                    r[alias] = row[alias]
-                elif fn in row:
-                    r[fn] = row[fn]
-        results.append(r)
-
-    return {
-        "points": results,
+    tail = {
         "total": total,
-        "sampled": len(results) < total,
+        "sampled": len(rows) < total,
         "rank_stale": rank_stale,
         "map_state": map_state,
         "layout_id": status['layout_id'],
         "layout3_id": status['layout3_id'],
     }
+    # The rows are in memory and every statement above gave its connection back: the answer is built in a thread
+    # (points_json), with the event loop and the database's connections free for other requests meanwhile.
+    gone = threading.Event()
+    try:
+        pieces = await asyncio.to_thread(points_json, rows, request, is_patch, tail, gone)
+    except asyncio.CancelledError:
+        gone.set()  # this request was cancelled: the thread, which cannot be, ends before its next slice
+        raise
+    return PointsJSON(pieces)
 
 
 # --- Region selection (full dataset, not sampled) ---

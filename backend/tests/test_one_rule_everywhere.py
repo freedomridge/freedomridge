@@ -19,6 +19,7 @@ from backend import field_kinds, negation
 from backend.routers import datasets, embeddings
 from backend.tests import test_field_registry_postgres as registry_helpers
 from backend.tests import test_regions_spec, test_upgrade_paths
+from backend.tests.map_answers import json_answer
 from backend.tests.test_access_rule_spec import ADMIN
 from backend.tests.test_assistant_core_spec import open_door
 from backend.tests.test_assistant_views_spec import result
@@ -637,10 +638,10 @@ def test_the_broad_scatter_rejects_the_samples_with_no_tags_or_no_score(
             return answer
 
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', optimized)
-        actual = await embeddings.get_embeddings_post(1, request)
+        actual = json_answer(await embeddings.get_embeddings_post(1, request))
         assert calls == [fast], 'which path answers'
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', AsyncMock(return_value=None))
-        expected = await embeddings.get_embeddings_post(1, request)
+        expected = json_answer(await embeddings.get_embeddings_post(1, request))
         shown_ids = {point['sample_id'] for point in actual['points']}
         assert shown_ids == {point['sample_id'] for point in expected['points']}
         if TAG in filters.get('filters', [filters]) or filters == NOT_BAD:
@@ -682,9 +683,9 @@ def test_a_concepts_exclude_that_rejects_most_points_falls_back_and_answers_the_
         )
         request = embeddings.EmbeddingsRequest(filters=CONCEPT, sample_pct=100)
         assert (await embeddings._query_broad_exclusions(1, request) is not None) == fast
-        actual = await embeddings.get_embeddings_post(1, request)
+        actual = json_answer(await embeddings.get_embeddings_post(1, request))
         monkeypatch.setattr(embeddings, '_query_broad_exclusions', AsyncMock(return_value=None))
-        expected = await embeddings.get_embeddings_post(1, request)
+        expected = json_answer(await embeddings.get_embeddings_post(1, request))
         assert {p['sample_id'] for p in actual['points']} == {p['sample_id'] for p in expected['points']}
 
     registry_database(scenario)
