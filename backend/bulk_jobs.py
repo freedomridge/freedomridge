@@ -676,6 +676,13 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None):
         deleted = int(status.split()[-1])
         if deleted and request.get('whole_field'):
             await connection.execute('SELECT bump_map_layout($1, $2)', dataset_id, request['field_name'])
+            # The points' 3D places went with them: the map has no 3D layout until one is made again.
+            await connection.execute(
+                'UPDATE embedding_layouts SET layout3_id = NULL '
+                'WHERE dataset_id = $1 AND field_name = $2 AND layout3_id IS NOT NULL',
+                dataset_id,
+                request['field_name'],
+            )
         return deleted
     if operation == 'tag':
         col = request['field_name'].replace('"', '""')

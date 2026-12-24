@@ -61,6 +61,37 @@ July's layout while every lasso was evaluated against August's (100% mismatch, n
 `embedding_viz_meta.rank_stale` marks it; `/embeddings/query` reports it; the UI shows "coverage stale";
 a full `recompute_viz_rank(dataset, field, TRUE)` clears it. Coordinates themselves are always current.
 
+### A Map's 3D Layout Is a Second Layout of the Same Points
+**Decision:** A map may have a 3D layout beside its 2D one. A point's 3D place is three nullable columns
+(`x3, y3, z3`) beside its `x, y`, in `embedding_coordinates` and in its copy for reading, `embedding_viz_rank`; the
+layout has an id of its own, `embedding_layouts.layout3_id`. It is fitted from the same vectors with the same
+settings, on its own: it is not the 2D layout with a depth added, and making or remaking either layout leaves the
+other where it was (their ids change apart). A point is on a map by its 2D place, so a 3D place is only ever given to
+a point that has one (`POST /embeddings/coordinates3` counts the samples it leaves out), and a point may have no 3D
+place: the map had none when it arrived. Whole-image maps only.
+
+**Why its own fit:** three dimensions fitted on their own keep more of each point's true neighbours near it than the
+2D layout does, and use the depth; a 3D layout grown from the 2D one keeps about as many but stays flatter. The two
+views are also used apart, so neither should move because the other was laid out again.
+
+**Why beside the 2D place, in both tables:** the scatter reads a map from `embedding_viz_rank` alone, in rank order.
+With the 3D places in the same rows, a 3D answer is that one read with three more columns (`include_3d` on
+`/embeddings/query`); read from `embedding_coordinates` by a join, it took several times as long on a map of a million
+points. The trigger that keeps a rank row's `x, y` equal to the point's keeps its `x3, y3, z3` equal too, and a write
+of 3D places alone moves no point between grid cells, so it does not mark the ranks stale.
+
+**One sample for both views:** the points of an answer are chosen by the 2D ranks whether or not their 3D places are
+asked for. The same points are then drawn in 2D and in 3D, so switching between the views moves points instead of
+exchanging them. A point with no 3D place comes with none: a 3D drawing leaves it out and says how many it left out.
+
+**What a 3D place lives and dies with:** its point. Deleting the sample, or the point (its vector changed, so it is
+placed again on the 2D map), takes the 3D place with it, and the point has none until the 3D layout is made again;
+so has a sample that reached the map after the layout was made. Deleting a whole field's vectors leaves the map no
+3D layout (`layout3_id` null). `layout3_id` otherwise changes when 3D places that existed are replaced, and when
+places are given on a map where no point has one: that is asked of the points, not of the id, which the map still
+carries after every place was lost (its vectors replaced). A layout is of every point on the map or of none, so the
+server's own fit takes no limit on how many it fits.
+
 ### Sample Percentage (Not Fixed Point Count)
 **Decision:** Embeddings sampling uses a percentage (5%-100%) not a fixed number.
 

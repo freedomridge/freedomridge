@@ -1015,6 +1015,17 @@ ROUTES: list[Route] = [
     ),
     route(
         'POST',
+        E + '/coordinates3',
+        'edit',
+        lambda c: Call(
+            f'/api/datasets/{c.d}/embeddings/coordinates3',
+            [{'sample_id': c.s0, 'x3': 0.5, 'y3': 0.5, 'z3': 0.5}],
+            params={'field_name': 'clip'},
+        ),
+        seed_embeddings,
+    ),
+    route(
+        'POST',
         E + '/recompute-viz-rank',
         'edit',
         lambda c: Call(f'/api/datasets/{c.d}/embeddings/recompute-viz-rank', params={'field_name': 'clip'}),

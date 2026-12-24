@@ -59,6 +59,47 @@ ON CONFLICT (sample_id, field_name) DO UPDATE SET x = EXCLUDED.x, y = EXCLUDED.y
 WHERE (c.x, c.y) IS DISTINCT FROM (EXCLUDED.x, EXCLUDED.y)
 """
 
+# The 3D places of points that are on the map (a point is on a map by its 2D place: this never adds one). Last
+# occurrence wins, as above, and a place that is the point's already is not written. Answers how many of the samples
+# given are on the map, how many places were written, whether a point that had a 3D place moved or a point that had
+# none got one, and whether any point of the map had a 3D place before this write (`had_layout`): the caller tells
+# from those whether this is a new 3D layout (bump_map_layout3).
+#
+# had_layout is read from the points, not from the map's layout3_id: the id stays when every place is lost (the
+# field's vectors replaced, so each point was deleted and placed again), and the next layout must still be a new
+# one. Every part of the statement reads the rows as they were before it, so the places it writes are not counted.
+# One of the given points having had a place answers it at once; otherwise it is looked for among the map's other
+# points, which reads all of them when none has one (2 s on a map of 3.7 million points, measured): for the first
+# requests of a layout sent in many (two of them, measured on a packed map of a million points in batches of 5,000),
+# as the places they write answer it for the rest.
+SAVE_COORDINATES_3D = """
+WITH given AS (
+    SELECT DISTINCT ON (sample_id) sample_id, x3, y3, z3
+    FROM unnest($1::int[], $2::float8[], $3::float8[], $4::float8[]) WITH ORDINALITY AS u(sample_id, x3, y3, z3, ord)
+    ORDER BY sample_id, ord DESC
+), before AS MATERIALIZED (
+    SELECT c.sample_id, c.x3 IS NOT NULL AS had
+    FROM embedding_coordinates c JOIN given g ON g.sample_id = c.sample_id
+    WHERE c.dataset_id = $5 AND c.field_name = $6
+    ORDER BY c.sample_id
+    FOR UPDATE OF c
+), written AS (
+    UPDATE embedding_coordinates c SET x3 = g.x3, y3 = g.y3, z3 = g.z3
+    FROM given g
+    WHERE c.dataset_id = $5 AND c.field_name = $6 AND c.sample_id = g.sample_id
+      AND (c.x3, c.y3, c.z3) IS DISTINCT FROM (g.x3, g.y3, g.z3)
+    RETURNING c.sample_id
+)
+SELECT (SELECT count(*) FROM given) AS given,
+       (SELECT count(*) FROM before) AS on_map,
+       (SELECT count(*) FROM written) AS written,
+       EXISTS (SELECT 1 FROM written w JOIN before b USING (sample_id) WHERE b.had) AS moved,
+       EXISTS (SELECT 1 FROM written w JOIN before b USING (sample_id) WHERE NOT b.had) AS added,
+       (EXISTS (SELECT 1 FROM before WHERE had)
+        OR EXISTS (SELECT 1 FROM embedding_coordinates c
+                   WHERE c.dataset_id = $5 AND c.field_name = $6 AND c.x3 IS NOT NULL)) AS had_layout
+"""
+
 # A field with scheduled re-fits has one current model. Projection writes hold this
 # row lock while checking it, so a re-fit's activation or publication orders against them: during a
 # re-fit nothing is placed, and afterwards only the current model's results are accepted.

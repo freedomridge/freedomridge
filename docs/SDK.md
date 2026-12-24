@@ -2573,7 +2573,26 @@ dataset.compute_visualization(
 
 # Method: "umap" (default), "pca" (cheap/deterministic), or "tsne"
 dataset.compute_visualization(field_name="clip", method="pca")
+
+# The map's 3D layout, for the panel's 3D view: a second layout of the same points
+dataset.compute_visualization(field_name="clip", dims=3)
 ```
+
+`dims=3` fits a layout of its own in three dimensions, with the same settings and the same choices of
+`fit_sample_size` and `method`. It is independent of the 2D map: it does not move the map's points, and laying the
+map out again does not move it. A point is on a map by its 2D place, so the field needs its 2D map first
+(`compute_visualization(field)`, or it raises `ValueError` before reading any vector), and a sample that is not on
+the map gets no 3D place and is counted in the result's `not_on_map`. It is for a whole-image field, not a patch
+scale. `client.upload_coordinates3(dataset_id, field, [{"sample_id", "x3", "y3", "z3"}, ...])` stores 3D places
+computed elsewhere, under the same rules.
+`client.query_embeddings(dataset_id, field, include_3d=True)` reads a map's points back with their 3D places
+(`x3`, `y3`, `z3`, each `None` for a point that has none); its `layout3_id` names the 3D layout and changes when the
+layout is made again.
+A sample that reaches the map after its 3D layout was made has no 3D place until the layout is made again, and a
+3D fit does not hold up the server's placing of new samples on the 2D map. A sample whose vector changes while the
+fit runs gets its place from the vector the fit read. Before it reads any vector, `dims=3` asks the server whether
+it may store a 3D layout, so a missing edit level or a server older than 3D layouts is said at once. For a map of up to 200,000 points the
+server can fit the 3D layout itself (`POST /embeddings/reduce` with `"dims": 3`).
 
 Managed maps change layout only through a re-fit. `compute_visualization` checks map state before
 fetching vectors or fitting and skips managed fields with a clear message; `compute_all` continues
@@ -2983,7 +3002,7 @@ class Dataset:
     def compute_patch_embeddings(model_name="openai/clip-vit-base-patch32", field_name="clip", scales=None,
                                  image_loader=None, batch_size=50, reduce=True, partition=None,
                                  total_partitions=None, num_threads=4) -> dict
-    def compute_visualization(field_name="clip", fit_sample_size="auto", method="umap") -> dict
+    def compute_visualization(field_name="clip", fit_sample_size="auto", method="umap", dims=2) -> dict
     def refresh_stats(*, wait=True, timeout=1800, force=False) -> dict | Job
 
     # List fields kept in a column of their own (array fields)

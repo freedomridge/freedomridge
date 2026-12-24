@@ -6,6 +6,28 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ## Unreleased
 
+### Upgrade notes
+
+- **Columns for a map's 3D layout** by migration `0049_map_layout_3d.sql`; apply it with
+  `scripts/apply_migrations.sh` as usual. It adds empty columns, which rewrites no table, and checks them with one
+  read of the map points (`embedding_coordinates`): half a second for 4 million points, measured, during which the
+  table is locked. It gives up after 2 seconds if a long read holds the table; run it again.
+
+### Added
+
+- **A map can have a 3D layout** ([SDK.md](docs/SDK.md#compute-visualization)).
+  `dataset.compute_visualization(field, dims=3)` fits a second layout of a map's points in three dimensions and
+  stores it beside the 2D one. It is a fit of its own from the same vectors: it does not move the 2D map, and laying
+  the 2D map out again does not move it. The field needs its 2D map first, and it is for a whole-image field, not a
+  patch scale. For a map of up to 200,000 points the server fits it itself (`POST /embeddings/reduce` with
+  `"dims": 3`, always every point of the map: `max_embeddings` is refused there). Places computed elsewhere are stored with `client.upload_coordinates3` (`POST
+  /embeddings/coordinates3`, edit level): only a sample that is on the map takes one, and the answer counts the ones
+  that are not. A map with scheduled re-fits refuses a manual 3D layout, as it refuses a manual 2D one. A sample
+  that reaches the map after its 3D layout was made has no 3D place until the layout is made again.
+  `/embeddings/query` names the map's 3D layout in every answer (`layout3_id`, null when there is none) and, asked
+  with `include_3d`, gives each point's `x3, y3, z3` beside its `x, y`, or none where the point has no 3D place
+  (`client.query_embeddings(..., include_3d=True)`). The points are the ones the answer holds without it.
+
 ### Fixed
 
 - **With a database login that is not a superuser, five operations no longer fail with an internal error**

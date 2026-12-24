@@ -146,3 +146,22 @@ def test_compose_renderer_mounts_and_shared_environment():
             assert f'{name}={default}\n' in (ROOT / path).read_text()
     for path in ('.env.example', 'ops/terraform/user_data.sh'):
         assert 'FRIDGE_DEMO_IP_ALLOWLIST=\n' in (ROOT / path).read_text()
+
+
+def test_coordinate_uploads_of_both_layouts_may_be_large():
+    """A layout is uploaded in batches of thousands of points. The routes that take them get the ingest body limit,
+    not the general 1 MB: the 2D upload and the 3D one."""
+    config = (ROOT / 'nginx.conf').read_text()
+    large = [
+        re.compile(pattern)
+        for pattern, block in re.findall(r'location ~ (\S+) \{([^}]*)\}', config)
+        if 'client_max_body_size 100m' in block
+    ]
+    assert large
+    for path in (
+        '/api/datasets/7/embeddings/coordinates',
+        '/api/datasets/7/embeddings/coordinates3',
+        '/api/datasets/7/embeddings/coordinates3/',
+    ):
+        assert any(pattern.search(path) for pattern in large), path
+    assert not any(pattern.search('/api/datasets/7/embeddings/coordinates33') for pattern in large)
