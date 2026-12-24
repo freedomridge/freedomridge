@@ -3121,9 +3121,10 @@ class Dataset:
             self.client.upload_coordinates3(self._id, field_name, [])
 
         # From before the vectors are read until the new layout is ranked, the server places no new sample on this
-        # map: those arriving meanwhile wait, and are placed on the new layout. Patch maps aren't placed, and nothing
-        # is placed in a 3D layout, so a 3D fit holds nothing: new samples go on reaching the 2D map meanwhile.
-        with _PlacementHold(self.client, self._id, field_name, enabled=not is_patch and dims == 2) as hold:
+        # map: those arriving meanwhile wait, and are placed on the new layout. A fit of the 3D layout holds it too: a
+        # sample is placed in both layouts at once, and one placed meanwhile would get its 3D place from the layout
+        # being replaced, and keep it in the new one. Patch maps aren't placed.
+        with _PlacementHold(self.client, self._id, field_name, enabled=not is_patch) as hold:
             return self._lay_out(field_name, fit_sample_size, method, fetch_fields, is_patch, tqdm, hold, dims)
 
     def _lay_out(self, field_name, fit_sample_size, method, fetch_fields, is_patch, tqdm, hold, dims=2):
@@ -3239,6 +3240,15 @@ class Dataset:
                     pbar.update(len(batch))
             if pbar:
                 pbar.close()
+            try:
+                hold.ensure_held()
+            except RuntimeError as error:
+                message = (
+                    f"{error} while the 3D places were uploaded: samples placed then may sit where the old 3D "
+                    f"layout had their neighbours. Run compute_visualization('{field_name}', dims=3) again"
+                )
+                print(f"  Warning: {message}")
+                warnings.warn(message, stacklevel=3)
             if not_on_map:
                 print(f"  {not_on_map:,} samples are not on the map and have no 3D place: lay the map out first.")
             print(f"Done! A 3D layout of {total - not_on_map:,} points.")

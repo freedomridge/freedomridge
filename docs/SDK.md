@@ -2598,9 +2598,11 @@ computed elsewhere, under the same rules.
 `client.query_embeddings(dataset_id, field, include_3d=True)` reads a map's points back with their 3D places
 (`x3`, `y3`, `z3`, each `None` for a point that has none); its `layout3_id` names the 3D layout and changes when the
 layout is made again.
-A sample that reaches the map after its 3D layout was made has no 3D place until the layout is made again, and a
-3D fit does not hold up the server's placing of new samples on the 2D map. A sample whose vector changes while the
-fit runs gets its place from the vector the fit read. Before it reads any vector, `dims=3` asks the server whether
+The server places a new sample in the map's 3D layout as it places it on the 2D map, from its nearest mapped
+neighbours that have a 3D place. While a 3D layout is being fitted, placement on the map is held, as for a 2D fit:
+samples arriving meanwhile reach neither the 2D map nor the 3D layout until it is stored, and are then placed in
+both. A sample none of whose neighbours has a 3D place gets none until the layout is made again. A sample whose vector changes while the fit runs gets its place from the
+vector the fit read. Before it reads any vector, `dims=3` asks the server whether
 it may store a 3D layout, so a missing edit level or a server older than 3D layouts is said at once. For a map of up to 200,000 points the
 server can fit the 3D layout itself (`POST /embeddings/reduce` with `"dims": 3`).
 

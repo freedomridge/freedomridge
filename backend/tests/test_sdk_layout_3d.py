@@ -103,10 +103,11 @@ def test_dims_3_fits_three_columns_and_uploads_them_as_the_3d_layout(dataset, ho
     assert sorted(p['sample_id'] for p in places) == list(range(1, 41))
     assert all(set(p) == {'sample_id', 'x3', 'y3', 'z3'} for p in places)
     assert all(isinstance(p[k], float) and np.isfinite(p[k]) for p in places for k in ('x3', 'y3', 'z3'))
-    # A 3D layout leaves the 2D map and its ranks alone, and new samples go on being placed on the 2D map meanwhile:
-    # nothing is placed in a 3D layout, so there is nothing to hold.
+    # A 3D layout leaves the 2D map and its ranks alone. It holds the server's placement of new samples while it
+    # fits, as a 2D layout does: a sample placed meanwhile would get its 3D place from the layout being replaced,
+    # and keep it in the new one.
     assert made.client.ranked == 0
-    assert holds == [False]
+    assert holds == [True]
     assert result == {'dims': 3, 'total_embeddings': 40, 'reduced': 40, 'not_on_map': 0, 'fit_sample_size': 40}
 
 

@@ -85,8 +85,10 @@ asked for. The same points are then drawn in 2D and in 3D, so switching between 
 exchanging them. A point with no 3D place comes with none: a 3D drawing leaves it out and says how many it left out.
 
 **What a 3D place lives and dies with:** its point. Deleting the sample, or the point (its vector changed, so it is
-placed again on the 2D map), takes the 3D place with it, and the point has none until the 3D layout is made again;
-so has a sample that reached the map after the layout was made. Deleting a whole field's vectors leaves the map no
+placed again on the 2D map), takes the 3D place with it. A point placed on the map by the server (a new sample,
+or one placed again) gets its 3D place in the same write, from its nearest mapped neighbours that have one, by the
+rule of the 2D placement; with no such neighbour it has none until the 3D layout is made again. Deleting a whole
+field's vectors leaves the map no
 3D layout (`layout3_id` null). `layout3_id` otherwise changes when 3D places that existed are replaced, and when
 places are given on a map where no point has one: that is asked of the points, not of the id, which the map still
 carries after every place was lost (its vectors replaced). A layout is of every point on the map or of none, so the

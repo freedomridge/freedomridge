@@ -1,8 +1,10 @@
 """A map's 3D layout beside its 2D one (migration 0049): where a point's 3D place is kept and what keeps it in step."""
 
+import asyncio
 import json
 import os
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +14,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from backend import map_placement
 from backend.routers import datasets, embeddings
 from backend.tests import test_field_registry_postgres
 from backend.tests.map_answers import json_answer
@@ -118,6 +121,29 @@ async def upload3(places):
     """Give samples their 3D places on dataset 1's 'clip' map: {sample id: (x3, y3, z3)}."""
     given = [embeddings.Coordinate3Update(sample_id=i, x3=x, y3=y, z3=z) for i, (x, y, z) in places.items()]
     return await embeddings.upload_coordinates3(1, 'clip', given, USER)
+
+
+async def hold_left(db):
+    """How many seconds placement on dataset 1's 'clip' map is still held for; None when it is not held at all."""
+    return await db.fetchval(
+        "SELECT extract(epoch FROM placement_held_until - clock_timestamp())::float8 "
+        "FROM embedding_viz_meta WHERE dataset_id = 1 AND field_name = 'clip'",
+    )
+
+
+def fit_stand_in(monkeypatch, during=None):
+    """A made-up fit for the server's own 3D fit: point k of those fitted goes to (1000 + k, 0, 7000). `during` is run
+    inside the fit, in its thread."""
+
+    def umap(**settings):
+        def fit_transform(vectors):
+            if during is not None:
+                during()
+            return np.array([[1000.0 + k, 0.0, 7000.0] for k in range(len(vectors))])
+
+        return SimpleNamespace(fit_transform=fit_transform)
+
+    monkeypatch.setitem(sys.modules, 'umap', SimpleNamespace(UMAP=umap))
 
 
 async def layout_ids(db):
@@ -339,7 +365,19 @@ def test_the_server_fits_a_small_maps_3d_layout(registry_database, monkeypatch):
         flat = [tuple(r) for r in await db.fetch('SELECT sample_id, x, y FROM embedding_coordinates ORDER BY 1')]
         layout, none_yet = await layout_ids(db)
 
+        # The fit holds the server's placement of new samples on the map, and releases it when the layout is stored.
+        held = []
+        hold = map_placement.hold
+
+        async def recorded(connection, dataset_id, field):
+            held.append(await hold(connection, dataset_id, field))
+            return held[-1]
+
+        monkeypatch.setattr(map_placement, 'hold', recorded)
         result = await embeddings.reduce_embeddings(1, embeddings.ReduceRequest(dims=3), USER)
+        assert len(held) == 1 and held[0] is not None
+        # Released: what is left of the hold is the grace in which another fit of this map would renew its own.
+        assert 0 < await hold_left(db) <= map_placement.RELEASE_GRACE_SECONDS
         # Only the points on the map are fitted, in three dimensions.
         assert fitted == [(6, 3)]
         assert result == {'dims': 3, 'total_embeddings': 8, 'reduced': 6, 'not_on_map': 2}
@@ -396,6 +434,122 @@ def test_the_server_fits_a_small_maps_3d_layout(registry_database, monkeypatch):
         with pytest.raises(HTTPException) as managed:
             await embeddings.reduce_embeddings(1, embeddings.ReduceRequest(dims=3), USER)
         assert managed.value.status_code == 409 and len(fitted) == count
+
+    registry_database(scenario)
+
+
+def test_a_server_fit_keeps_its_hold_and_leaves_no_point_in_the_layout_it_replaced(registry_database, monkeypatch):
+    """A fit can outlast one hold on placement. It renews the hold as it goes; and should a sample still be placed
+    meanwhile, from the layout being replaced, its 3D place goes when the new layout is stored: a layout is of every
+    point it was fitted on and of no other."""
+    monkeypatch.setattr(embeddings, 'require_free_space', AsyncMock())
+    monkeypatch.setattr(map_placement, 'HOLD_RENEW_SECONDS', 0.05)
+
+    async def scenario(db):
+        await seed(db)  # eight samples with a vector
+        await upload(range(1, 7))
+        await db.execute("SELECT recompute_viz_rank(1,'clip',TRUE)")
+        await upload3({i: (float(i), 0.0, 50.0) for i in range(1, 7)})  # the layout to be replaced, at depth 50
+        _, old_layout = await layout_ids(db)
+        loop = asyncio.get_running_loop()
+        holds = []
+        hold = map_placement.hold
+
+        async def recorded(connection, dataset_id, field):
+            holds.append(time.monotonic())
+            return await hold(connection, dataset_id, field)
+
+        monkeypatch.setattr(map_placement, 'hold', recorded)
+
+        async def placed_meanwhile():
+            # What a placement during the fit does: sample 7 comes onto the map with a place in the old layout.
+            await db.execute(
+                "INSERT INTO embedding_coordinates(sample_id, field_name, x, y, dataset_id, x3, y3, z3) "
+                "VALUES (7, 'clip', 7, 7, 1, 7, 0, 50)",
+            )
+
+        def during():
+            asyncio.run_coroutine_threadsafe(placed_meanwhile(), loop).result(10)
+            # The fit goes on for three renewals, however long each takes on a busy machine.
+            limit = time.monotonic() + 20
+            while len(holds) < 4 and time.monotonic() < limit:
+                time.sleep(0.01)
+
+        fit_stand_in(monkeypatch, during)
+        result = await embeddings.reduce_embeddings(1, embeddings.ReduceRequest(dims=3), USER)
+        assert result['reduced'] == 6
+        assert len(holds) >= 4, holds  # taken once, then renewed while the fit ran
+        places = {
+            r['sample_id']: tuple(r)[1:]
+            for r in await db.fetch(
+                'SELECT sample_id, x3, y3, z3 FROM embedding_coordinates ORDER BY sample_id',
+            )
+        }
+        assert {places[i][2] for i in range(1, 7)} == {7000.0}  # the new layout
+        assert places[7] == (None, None, None)  # not the old layout's depth 50 under the new layout's id
+        assert (await rank_rows(db))[7][2:] == (None, None, None)
+        assert (await layout_ids(db))[1] != old_layout
+
+    registry_database(scenario)
+
+
+def test_the_end_of_one_fit_does_not_end_the_hold_of_another(registry_database, monkeypatch):
+    """Two fits of one map at once (its 2D layout by the SDK, its 3D layout by the server): each holds placement, and
+    the one that ends first must not let new samples be placed from the layout the other is still replacing."""
+    monkeypatch.setattr(embeddings, 'require_free_space', AsyncMock())
+    fit_stand_in(monkeypatch)
+
+    async def scenario(db):
+        await seed(db)
+        await upload(range(1, 7))
+        await db.execute("SELECT recompute_viz_rank(1,'clip',TRUE)")
+        assert await hold_left(db) is None
+        # Released with nothing held: nothing is held afterwards either.
+        await map_placement.release(db, 1, 'clip')
+        assert await hold_left(db) is None
+
+        await map_placement.hold(db, 1, 'clip')  # another fit's hold, as the SDK takes it
+        assert await hold_left(db) > map_placement.RELEASE_GRACE_SECONDS
+        await embeddings.reduce_embeddings(1, embeddings.ReduceRequest(dims=3), USER)  # a fit begins and ends
+        # Still held, for long enough for the other fit to renew (it renews every HOLD_RENEW_SECONDS).
+        assert map_placement.HOLD_RENEW_SECONDS < await hold_left(db) <= map_placement.RELEASE_GRACE_SECONDS
+        assert await map_placement._held(db, 1, 'clip')
+        await map_placement.hold(db, 1, 'clip')  # which it does
+        assert await hold_left(db) > map_placement.RELEASE_GRACE_SECONDS
+        # The last fit's release leaves the same grace, after which placement goes on; a release never lengthens it.
+        await map_placement.release(db, 1, 'clip')
+        left = await hold_left(db)
+        assert map_placement.HOLD_RENEW_SECONDS < left <= map_placement.RELEASE_GRACE_SECONDS
+        await map_placement.release(db, 1, 'clip')
+        assert await hold_left(db) <= left
+
+    registry_database(scenario)
+
+
+def test_a_3d_fit_that_fails_lets_placement_go_and_a_map_too_small_never_holds_it(registry_database, monkeypatch):
+    monkeypatch.setattr(embeddings, 'require_free_space', AsyncMock())
+
+    async def scenario(db):
+        await seed(db)
+        await upload(range(1, 5))  # four points: too few to fit
+        await db.execute("SELECT recompute_viz_rank(1,'clip',TRUE)")
+        fit_stand_in(monkeypatch)
+        with pytest.raises(HTTPException) as too_few:
+            await embeddings.reduce_embeddings(1, embeddings.ReduceRequest(dims=3), USER)
+        assert too_few.value.status_code == 400 and 'at least 5' in too_few.value.detail
+        assert await hold_left(db) is None  # refused before anything was held
+
+        await upload(range(5, 7))
+
+        def failing():
+            raise RuntimeError('the fit ran out of memory')
+
+        fit_stand_in(monkeypatch, failing)
+        with pytest.raises(RuntimeError, match='out of memory'):
+            await embeddings.reduce_embeddings(1, embeddings.ReduceRequest(dims=3), USER)
+        # It wrote nothing: placement goes on after the grace, not after a whole hold.
+        assert 0 < await hold_left(db) <= map_placement.RELEASE_GRACE_SECONDS
+        assert await db.fetchval('SELECT count(x3) FROM embedding_coordinates') == 0
 
     registry_database(scenario)
 

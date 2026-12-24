@@ -1311,9 +1311,12 @@ aren't placed. No map keeps a model; each new sample goes where the images most 
   from the old layout, kept on the new one. The SDK's `compute_visualization` takes the hold
   (`PUT .../embeddings/placement-hold`) before it reads the vectors, renews it from a thread every
   `HOLD_RENEW_SECONDS` (120) while it fits and uploads, and releases it (`DELETE`) once the new layout is
-  ranked, or when it fails. `/reduce` holds it from its read to its ranking. A hold lasts
-  `PLACEMENT_HOLD_SECONDS` (600) unless renewed, so a script that dies holds placement up for at most ten
-  minutes. The scheduler skips a held map, and the write re-checks the hold with the map's
+  ranked, or when it fails. `/reduce` holds it from its read to its ranking, for a 3D layout until its places are
+  stored, and renews it the same way while it runs. A hold lasts `PLACEMENT_HOLD_SECONDS` (600) unless renewed, so
+  a script that dies holds placement up for at most ten minutes. A map has one hold and two fits of it may run at
+  once (its 2D and its 3D layout), so a release does not clear the hold: it leaves `RELEASE_GRACE_SECONDS` (180)
+  on it, in which the other fit renews. The server's 3D fit also clears, in the write that stores its layout, the
+  3D place of every point it was not fitted on: a layout is of the points it was fitted on and of no other. The scheduler skips a held map, and the write re-checks the hold with the map's
   `embedding_viz_meta` row share-locked: a batch looked up before a hold writes nothing, and a hold taken
   during a write waits for it (the layout's read then includes those samples). Samples that arrive meanwhile
   wait and are placed on the new layout. Any other writer of a full layout should take the hold too. If

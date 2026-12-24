@@ -139,7 +139,7 @@ def test_coordinate_publication_rejects_seal(registry_database, monkeypatch, wri
                     USER,
                 )
             elif writer == 'placement':  # the statement map placement writes with (backend/map_placement.py)
-                await db.execute(SAVE_PROJECTED_COORDINATES, [1], [1.0], [2.0], 1, 'clip', [None])
+                await db.execute(SAVE_PROJECTED_COORDINATES, [1], [1.0], [2.0], 1, 'clip', [None], [3.0], [4.0], [5.0])
             elif writer == 'reduce':
                 monkeypatch.setitem(
                     sys.modules,

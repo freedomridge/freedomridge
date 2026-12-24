@@ -483,8 +483,18 @@ def test_a_full_layout_holds_placement_and_a_batch_looked_up_before_the_hold_wri
         monkeypatch.setattr(map_placement, '_measure', measure)
         assert await map_placement.schedule_placements(database.pool) == []  # held: nothing is scheduled
 
-        # The layout ends: its writer releases the hold, and the waiting samples are placed on the new layout.
+        # The layout ends: its writer releases the hold. What is left of it is the grace in which another fit of the
+        # same map would renew its own hold (the end of one fit never ends the hold of another); after it the waiting
+        # samples are placed on the new layout.
         await embeddings.release_placement(1, FIELD, user)
+        assert await map_placement.schedule_placements(database.pool) == []
+        left = await database.fetchval(
+            'SELECT extract(epoch FROM placement_held_until - clock_timestamp())::float8 FROM embedding_viz_meta',
+        )
+        assert map_placement.HOLD_RENEW_SECONDS < left <= map_placement.RELEASE_GRACE_SECONDS
+        await database.execute(
+            "UPDATE embedding_viz_meta SET placement_held_until = clock_timestamp() - interval '1 second'",
+        )  # the grace has passed
         [job] = await map_placement.schedule_placements(database.pool)
         assert (await run_to_end(database, worker, job))['result']['placed'] == 2
 
@@ -596,3 +606,25 @@ def test_a_hold_that_lapses_during_the_upload_is_reported(monkeypatch):
     with pytest.warns(UserWarning, match='lapsed.*while the coordinates were uploaded'):
         assert sdk.compute_visualization(FIELD, 8)['reduced'] == 8
     sdk.client.recompute_viz_rank.assert_called_once()
+
+
+@pytest.mark.filterwarnings('ignore:Could not renew the hold')
+def test_a_hold_that_lapses_during_the_upload_of_a_3d_layout_is_reported(monkeypatch):
+    from backend.tests.test_map_writer_followup import sdk_fixture
+
+    sdk, fit = sdk_fixture(monkeypatch)
+    fit.return_value = (fit.return_value[0], np.ones((8, 3)))
+    failing: list = []
+    lapsing_hold(sdk, failing)
+
+    def slow_upload(dataset_id, field, places, **kwargs):
+        if places:  # not the upload of no places that asks, before the hold, whether a 3D layout may be stored
+            failing.append(True)
+            time.sleep(0.15)
+        return {'updated': len(places), 'not_on_map': 0}
+
+    sdk.client.query_embeddings = Mock(return_value={'points': [], 'total': 8})
+    sdk.client.upload_coordinates3 = Mock(side_effect=slow_upload)
+    with pytest.warns(UserWarning, match='lapsed.*while the 3D places were uploaded'):
+        assert sdk.compute_visualization(FIELD, 8, dims=3)['reduced'] == 8
+    sdk.client.upload_coordinates.assert_not_called()

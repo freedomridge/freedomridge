@@ -27,11 +27,11 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   region", kept in links and saved views, which warns once the 3D layout was made again, as a lasso's chip does
   for its map. It has no excluded form.
   A map gets its 3D layout from "Make 3D layout" in the 3D view (the server fits it, up to 200,000 points, edit
-  level) or from the SDK for a larger one, as below. A point that reached the map after the 3D layout was made has no
-  place in it: it is not drawn in 3D, the count beside the map is of the points drawn, and "N not in the 3D layout"
-  says how many are left out. The 3D view needs WebGL2 (the switch says so where the browser gives none) and is for
-  whole-image maps. A map nobody looks at in 3D loads as it did: the 3D places are asked for the first time 3D is
-  chosen.
+  level) or from the SDK for a larger one, as below. New samples are placed in it as they are placed on the map. A
+  point with no place in it (it reached the map before this release, or none of its neighbours had one) is not drawn
+  in 3D: the count beside the map is of the points drawn, and "N not in the 3D layout" says how many are left out. The
+  3D view needs WebGL2 (the switch says so where the browser gives none) and is for whole-image maps. A map nobody
+  looks at in 3D loads as it did: the 3D places are asked for the first time 3D is chosen.
 - **A map can have a 3D layout** ([SDK.md](docs/SDK.md#compute-visualization)).
   `dataset.compute_visualization(field, dims=3)` fits a second layout of a map's points in three dimensions and
   stores it beside the 2D one. It is a fit of its own from the same vectors: it does not move the 2D map, and laying
@@ -39,11 +39,24 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   patch scale. For a map of up to 200,000 points the server fits it itself (`POST /embeddings/reduce` with
   `"dims": 3`, always every point of the map: `max_embeddings` is refused there). Places computed elsewhere are stored with `client.upload_coordinates3` (`POST
   /embeddings/coordinates3`, edit level): only a sample that is on the map takes one, and the answer counts the ones
-  that are not. A map with scheduled re-fits refuses a manual 3D layout, as it refuses a manual 2D one. A sample
-  that reaches the map after its 3D layout was made has no 3D place until the layout is made again.
+  that are not. A map with scheduled re-fits refuses a manual 3D layout, as it refuses a manual 2D one. The
+  server places each new sample in the 3D layout too, from its nearest mapped neighbours that have a place in it.
+  While a 3D layout is being fitted, new images wait, as they do during a fit of the 2D map: they reach neither
+  the map nor the 3D layout until it is stored (the fit of a map of 3.7 million points took 38 minutes on a
+  workstation), and are then placed in both.
   `/embeddings/query` names the map's 3D layout in every answer (`layout3_id`, null when there is none) and, asked
   with `include_3d`, gives each point's `x3, y3, z3` beside its `x, y`, or none where the point has no 3D place
   (`client.query_embeddings(..., include_3d=True)`). The points are the ones the answer holds without it.
+
+### Changed
+
+- **After a full layout of a map, new images are placed up to three minutes later than before.** A fit holds the
+  placing of new images on its map, and its end used to free it at once. Two fits of one map can run at the same
+  time (its 2D layout from the SDK, its 3D layout from the server), and the end of the first then let new images be
+  placed from the layout the other was still replacing. Now the end of a fit leaves three minutes on the hold, in
+  which a fit still running renews it; with none running, placing goes on after those three minutes. The server's
+  own fits (`POST /embeddings/reduce`) also renew their hold while they run, as the SDK does, so a fit longer than
+  ten minutes no longer outlasts it.
 
 ### Fixed
 

@@ -1248,7 +1248,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                         <span
                             data-testid="embeddings-3d-missing"
                             className="text-[10px] text-amber-400 whitespace-nowrap"
-                            title={`These points reached the map after its 3D layout was made, so they have no place in it and are not drawn in 3D. They are on the 2D map. Fitting the 3D layout again places them: Dataset.from_id(${datasetId}).compute_visualization(field_name="${embeddingField}", dims=3)`}
+                            title={`These points reached the map after its 3D layout was made and have no place in it, so they are not drawn in 3D. They are on the 2D map. Fitting the 3D layout again places them: Dataset.from_id(${datasetId}).compute_visualization(field_name="${embeddingField}", dims=3)`}
                         >
                             {missing3.toLocaleString()} not in the 3D layout
                         </span>

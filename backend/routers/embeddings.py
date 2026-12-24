@@ -19,6 +19,7 @@ from .. import map_placement, patch_import, patch_search
 from ..access import require_dataset_access, require_level
 from ..api_errors import CodedHTTPException
 from ..coordinates import (
+    CLEAR_OTHER_PLACES_3D,
     SAVE_COORDINATES,
     SAVE_COORDINATES_3D,
     SAVE_PROJECTED_COORDINATES,
@@ -670,9 +671,11 @@ async def reduce_embeddings(id: int, req: ReduceRequest, user: dict = Depends(re
 
     limit_clause = "" if req.max_embeddings <= 0 else f"LIMIT {req.max_embeddings}"
     if not is_patch_scale:
-        # From the vectors read until the new layout is ranked, no new sample is placed from the old layout. An
-        # error on the way leaves the hold to lapse (map_placement.PLACEMENT_HOLD_SECONDS).
+        # From the vectors read until the new layout is ranked, no new sample is placed from the old layout: the
+        # hold is renewed for as long as this request runs. An error on the way leaves it to lapse
+        # (map_placement.PLACEMENT_HOLD_SECONDS).
         await map_placement.hold(db, id, req.field_name)
+        renewing = map_placement.renew_while_running(db, id, req.field_name)
     rows = await db.fetch(
         f"""
         SELECT e.id, e.vector, e.field_name
@@ -750,6 +753,7 @@ async def reduce_embeddings(id: int, req: ReduceRequest, user: dict = Depends(re
                 ),
             )
 
+        renewing.cancel()  # no renewal after the release
         await map_placement.release(db, id, req.field_name)
 
     # total_embeddings counts every vector of the field, so a max_embeddings cap that left some
@@ -760,7 +764,9 @@ async def reduce_embeddings(id: int, req: ReduceRequest, user: dict = Depends(re
 async def _reduce_3d(id: int, req: ReduceRequest):
     """reduce_embeddings for a map's 3D layout: fit the vectors of the points that are on the map in three dimensions,
     a fit of its own with the same settings, and store their places as an upload does (_save_places_3d). The 2D map,
-    its ranks and its layout id are as they were, and nothing is placed in 3D yet, so placement is not held.
+    its ranks and its layout id are as they were. The server's placement of new samples on the map is held from the
+    vectors' reading until the layout is stored, as for a 2D fit: a sample is placed in both layouts at once, and one
+    placed meanwhile would keep a 3D place from the layout being replaced.
 
     Every point on the map is fitted or none: with some of them fitted, the others would keep their places of the
     layout before, two layouts under one id. So `max_embeddings` is refused here."""
@@ -801,22 +807,35 @@ async def _reduce_3d(id: int, req: ReduceRequest):
                 f"Dataset(name).compute_visualization(field_name='{field}', dims=3) (client-side, RAM-scaled)."
             ),
         )
-    rows = await db.fetch(f"SELECT e.sample_id, e.vector {on_map}", id, field)
-    if len(rows) < 5:
+    if points < 5:
         raise HTTPException(status_code=400, detail="Not enough embeddings (need at least 5)")
+    # Held, and renewed for as long as the fit runs. Released however it ends: a fit that failed wrote nothing.
+    await map_placement.hold(db, id, field)
+    renewing = map_placement.renew_while_running(db, id, field)
+    try:
+        rows = await db.fetch(f"SELECT e.sample_id, e.vector {on_map}", id, field)
+        if len(rows) < 5:
+            raise HTTPException(status_code=400, detail="Not enough embeddings (need at least 5)")
 
-    vectors = np.array([_parse_vector(r['vector']) for r in rows])
-    places = await asyncio.to_thread(_fit_umap, vectors, min(req.n_neighbors, len(rows) - 1), req.min_dist, 3)
+        vectors = np.array([_parse_vector(r['vector']) for r in rows])
+        places = await asyncio.to_thread(_fit_umap, vectors, min(req.n_neighbors, len(rows) - 1), req.min_dist, 3)
 
-    async with coordinate_write(id, [field]) as conn:
-        await require_free_space(conn, len(rows) * COORDINATE_ROW_BYTES, f"saving {len(rows)} 3D coordinates")
-        saved = await _save_places_3d(
-            conn,
-            id,
-            field,
-            [r['sample_id'] for r in rows],
-            *([float(place[axis]) for place in places] for axis in range(3)),
-        )
+        async with coordinate_write(id, [field]) as conn:
+            await require_free_space(conn, len(rows) * COORDINATE_ROW_BYTES, f"saving {len(rows)} 3D coordinates")
+            fitted = [r['sample_id'] for r in rows]
+            saved = await _save_places_3d(
+                conn,
+                id,
+                field,
+                fitted,
+                *([float(place[axis]) for place in places] for axis in range(3)),
+            )
+            # The layout is of the points it was fitted on and of no other: a point that came onto the map
+            # meanwhile, with a place from the layout this one replaces, has none in it.
+            await conn.execute(CLEAR_OTHER_PLACES_3D, id, field, fitted, timeout=120.0)
+    finally:
+        renewing.cancel()  # no renewal after the release
+        await map_placement.release(db, id, field)
     # reduced: the fitted points that were still on the map when their places were stored. not_on_map: the samples
     # with a vector that had no place on the 2D map, so none in this layout either.
     return {
@@ -2266,7 +2285,20 @@ async def upload_coordinates(
             f"updating {len(coordinates)} coordinates",
         )
         if any(versions):
-            await conn.execute(SAVE_PROJECTED_COORDINATES, sample_ids, xs, ys, id, field_name, versions, timeout=120.0)
+            # Projected by the caller's own model, in 2D: no 3D places come with them.
+            await conn.execute(
+                SAVE_PROJECTED_COORDINATES,
+                sample_ids,
+                xs,
+                ys,
+                id,
+                field_name,
+                versions,
+                None,
+                None,
+                None,
+                timeout=120.0,
+            )
         # A point already on the map moved, or points were added to a whole-image map with none: a new layout
         # (bump_map_layout). New points on a map that has some are not one. A layout uploaded in several requests may
         # count several times.
@@ -2471,6 +2503,8 @@ async def hold_placement(id: int, field_name: str, user: dict = Depends(require_
 
 @router.delete("/placement-hold")
 async def release_placement(id: int, field_name: str, user: dict = Depends(require_level("edit"))):
-    """Release a hold on this map's placement: its waiting samples are placed within seconds."""
+    """Release a hold on this map's placement: its waiting samples are placed after
+    `map_placement.RELEASE_GRACE_SECONDS` at the latest, unless another fit of the map renews the hold meanwhile (one
+    fit's end never ends another's hold). `held_until` is null here as it always was: the caller's hold is over."""
     await map_placement.release(db, id, field_name)
     return {"field_name": field_name, "held_until": None}

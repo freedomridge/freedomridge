@@ -38,13 +38,17 @@ FROM summary
 # checking xmin and publishing, so a concurrent vector UPDATE either precedes
 # this check or subsequently clears these coordinates and requeues the point.
 # This lock creates no new embedding tuple or HNSW entry.
+#
+# $7 to $9: each point's place in the map's 3D layout, for a point that comes onto the map with one (the server's
+# placement of a new sample, from its neighbours' 3D places). NULL arrays, or a NULL in them, for none: unnest fills
+# the shorter arrays with NULLs. Only a new point takes them: one already on the map keeps the 3D place it has.
 SAVE_PROJECTED_COORDINATES = """
 WITH candidates AS MATERIALIZED (
-    SELECT e.sample_id, e.field_name, e.xmin::text AS vector_version, v.x, v.y, v.expected_version
+    SELECT e.sample_id, e.field_name, e.xmin::text AS vector_version, v.x, v.y, v.expected_version, v.x3, v.y3, v.z3
     FROM (
-        SELECT DISTINCT ON (sample_id) sample_id, x, y, expected_version
-        FROM unnest($1::int[], $2::float8[], $3::float8[], $6::text[])
-            WITH ORDINALITY AS u(sample_id, x, y, expected_version, ord)
+        SELECT DISTINCT ON (sample_id) sample_id, x, y, expected_version, x3, y3, z3
+        FROM unnest($1::int[], $2::float8[], $3::float8[], $6::text[], $7::float8[], $8::float8[], $9::float8[])
+            WITH ORDINALITY AS u(sample_id, x, y, expected_version, x3, y3, z3, ord)
         ORDER BY sample_id, ord DESC
     ) v
     JOIN samples s ON s.id = v.sample_id AND s.dataset_id = $4
@@ -52,8 +56,8 @@ WITH candidates AS MATERIALIZED (
     ORDER BY e.sample_id
     FOR SHARE OF e
 )
-INSERT INTO embedding_coordinates AS c (sample_id, field_name, x, y, dataset_id)
-SELECT sample_id, field_name, x, y, $4 FROM candidates
+INSERT INTO embedding_coordinates AS c (sample_id, field_name, x, y, dataset_id, x3, y3, z3)
+SELECT sample_id, field_name, x, y, $4, x3, y3, z3 FROM candidates
 WHERE expected_version IS NULL OR vector_version = expected_version
 ON CONFLICT (sample_id, field_name) DO UPDATE SET x = EXCLUDED.x, y = EXCLUDED.y
 WHERE (c.x, c.y) IS DISTINCT FROM (EXCLUDED.x, EXCLUDED.y)
@@ -98,6 +102,14 @@ SELECT (SELECT count(*) FROM given) AS given,
        (EXISTS (SELECT 1 FROM before WHERE had)
         OR EXISTS (SELECT 1 FROM embedding_coordinates c
                    WHERE c.dataset_id = $5 AND c.field_name = $6 AND c.x3 IS NOT NULL)) AS had_layout
+"""
+
+# After a whole 3D layout was stored in one write (the server's own fit): the 3D place of every other point on the
+# map goes. Such a point came onto the map while the layout was fitted and took its place from the layout being
+# replaced; under the new layout's id it would be a point of another layout. It counts as not in the 3D layout.
+CLEAR_OTHER_PLACES_3D = """
+UPDATE embedding_coordinates c SET x3 = NULL, y3 = NULL, z3 = NULL
+WHERE c.dataset_id = $1 AND c.field_name = $2 AND c.x3 IS NOT NULL AND NOT (c.sample_id = ANY($3::int[]))
 """
 
 # A field with scheduled re-fits has one current model. Projection writes hold this
