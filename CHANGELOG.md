@@ -4,7 +4,14 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
-## Unreleased
+## 3.4.0 (2026-12-24)
+
+The embeddings map can be seen in three dimensions. A map's 3D layout is made in the panel or with the SDK beside its
+2D one, new images are placed in it, and a lasso works there too, each further one narrowing the selection. A bulk
+delete whose filter has an empty condition is refused, where it deleted every sample; one of images that hold many
+objects finishes; and one by a filter that looks at an image's objects no longer deletes images it had not matched. A
+lasso selects the same points on the page and on the server, and asking for a very large map as JSON no longer stops a
+server process from serving anyone else. One migration, `0049`, and nginx to recreate (Upgrade notes).
 
 ### Upgrade notes
 
@@ -12,6 +19,10 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   `scripts/apply_migrations.sh` as usual. It adds empty columns, which rewrites no table, and checks them with one
   read of the map points (`embedding_coordinates`): half a second for 4 million points, measured, during which the
   table is locked. It gives up after 2 seconds if a long read holds the table; run it again.
+- **Recreate nginx after step 4** where the bundled one runs (`docker-compose.prod.yml`), since it reads `nginx.conf`
+  only when its container starts: `docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate nginx`.
+  It lets larger uploads of a 3D layout through (`POST /embeddings/coordinates3`). Until then one of over 1 MB, about
+  9,000 points, is refused with 413; the SDK sends 5,000 points at a time, which passes either way.
 
 ### Added
 
@@ -49,6 +60,8 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   `/embeddings/query` names the map's 3D layout in every answer (`layout3_id`, null when there is none) and, asked
   with `include_3d`, gives each point's `x3, y3, z3` beside its `x, y`, or none where the point has no 3D place
   (`client.query_embeddings(..., include_3d=True)`). The points are the ones the answer holds without it.
+  When a 3D layout is made on a primary, its followers read that map's 2D coordinates again, as after a re-fit; the 3D
+  layout itself is not copied yet ([FOLLOWERS.md](docs/FOLLOWERS.md)).
 
 ### Changed
 
@@ -126,6 +139,38 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   write, and such a mirror copies its vectors at its next try. A superuser login, which the Docker and AWS
   deployments use, measures and refuses as before. This mends these five operations; it does not make a login that
   is not a superuser a supported setup in general.
+
+### Known limits
+
+These are older than this release. The first three have one cause: a bulk job judges its filter step by step, where it
+should decide once what it changes.
+
+- **A bulk delete by a view with "Collapse duplicates" on can also delete the hidden copies.** The view shows one image
+  of each group of duplicates. Between two steps of the job a hidden copy can become the shown one, and is then deleted
+  too; in a test every copy went. Only the SDK and the API can ask for it (`dataset.load_view("...").delete_samples()`
+  on a view saved with the collapse on); no page deletes samples by a view. Until it is mended, take the ids of the
+  samples the view shows and delete those.
+- **Deleting the objects whose image is gone can go on to objects that name those objects.** Where an object's
+  `parent_id` names another object, deleting the first makes the second count as "image gone" in a later step. Freedom
+  Ridge writes no such objects itself; a dataset has them only if they were uploaded or edited so. Until it is mended,
+  delete by ids in such a dataset.
+- **A bulk edit by a filter that reaches from images to their objects can leave some of them unchanged and still say it
+  succeeded.** An example is "remove a tag from the images that have it, and from the objects whose image has it": once
+  the image is changed, its objects no longer match when their step comes. Until it is mended, edit the objects first
+  and the images after, or send ids.
+- **A bulk request written by hand for the API ignores what it doesn't know, without a word.** A rename, clone or clear
+  of a field works on the whole field: a filter sent with it is ignored, and every sample that has the field is changed.
+  And a misspelled key of any bulk request is ignored too: with `excluded_id` for `excluded_ids`, the samples it was
+  meant to spare are changed or deleted with the rest. Until it is mended, send no `filters` with those three, and
+  check the names of the keys. The SDK's own methods send the right ones.
+- **A bulk edit by a filter with a condition that has no value changes more than was meant.** A condition whose value is
+  missing (`F('score') < None`, from a script whose threshold came out empty) is read as no condition. A bulk tag or
+  set by it changes every sample, or every sample the rest of the filter selects, and says it succeeded. Until it is
+  mended, check that a threshold or a list is not empty before sending a bulk edit.
+- **Reverting a dataset to a version that brings back many thousands of objects can take minutes, and can be reported as
+  timed out although it went through.** It happens in a dataset uploaded shortly before, whose table the database has
+  not analysed yet; once it has, the same revert takes seconds. If a revert times out, look at the dataset's versions
+  before trying again: it may have completed.
 
 ## 3.3.0 (2026-12-22)
 

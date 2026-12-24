@@ -210,6 +210,11 @@ itself after a 429, but not after a 503.
 - **Maps:** the primary places new samples on its maps and re-fits them; the mirror takes its coordinates, so a
   view with a polygon drawn on a map selects the same samples on both. The mirror ranks a map when the primary
   has re-ranked it. Map placement here leaves the primary's fields alone.
+  The primary's 3D layout of a map is not copied yet: a mirror shows the map in 2D, its 3D view says the map has no 3D
+  layout, and making one there is refused like any change to the primary's map. A saved view or link that filters by a
+  region of the 3D layout, or by everything outside one, selects no samples on a mirror; its chip and a message say that
+  the map has no 3D layout here, the SDK issues a `StaleLassoWarning`, and a bulk delete by it is refused. Making a 3D
+  layout on the primary makes every follower read that map's coordinates again, as a re-fit does.
 - **Views that use a concept, or a range on sample ids** (`id > 15`, a `parent_id` range), stay on the primary:
   concepts belong to each instance, and each numbers its samples in its own order. The views panel lists them.
   Sample ids named outright (`id in [...]`, an object's `parent_id`) are translated.
