@@ -1223,15 +1223,15 @@ def test_a_version_revert_whose_snapshot_is_older_than_the_flag_is_refused_retri
         assert (await record(database))['score'] == (False, True)  # no object has it; not cleared yet
         tokens: list = []
         attempts: list = []
-        real = getattr(versions, 'lock_field_lifecycle')
+        real = getattr(versions, '_refuse_unindexable')  # asked once a try, inside its transaction
 
-        async def locked_then_checked(connection: Any, *args: Any, **kwargs: Any) -> None:
+        async def asked_then_checked(connection: Any, *args: Any, **kwargs: Any) -> None:
             await real(connection, *args, **kwargs)  # the revert's snapshot is taken by now
             attempts.append(1)
             if not tokens:
                 tokens.append(await field_kinds._flag(database.pool, 1, 'score', 'object'))
 
-        monkeypatch.setattr(versions, 'lock_field_lifecycle', locked_then_checked)
+        monkeypatch.setattr(versions, '_refuse_unindexable', asked_then_checked)
         await versions.revert_to_version(1, version['id'], user={**USER, 'username': 'user-1'})
         assert len(attempts) == 2 and tokens[0]
         assert tuple(await mark_row(database, 'score')) == (True, False)

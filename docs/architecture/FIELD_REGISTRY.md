@@ -99,7 +99,9 @@ busy; they never join the wait queue and block later ordinary writers. This incl
 deletion, key removal, replacement ingest, and native-array registration. Re-registering an
 existing native array is idempotent and preserves its cache. Only clear, rename, revert, and
 explicit type correction may wait for the exclusive gate. These operations temporarily
-block same-dataset writers, not readers or other datasets. On datasets larger than 1,000
+block same-dataset writers, not readers or other datasets. A revert waits for the gate before
+its SERIALIZABLE transaction begins, since that transaction would not see the writes it waited
+for, and its session keeps the gate until its last try has ended. On datasets larger than 1,000
 samples, rename, clone and clear run as resumable bulk jobs (`JOBS.md`). SDK ingest
 distinguishes a busy 409 from a duplicate result.
 The namespace is `20261016`, keyed by dataset ID. Registration precedes cache invalidation

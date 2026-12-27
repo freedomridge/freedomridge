@@ -43,6 +43,20 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   A mirror of a dataset with objects had it as well, in an installation that already holds other data: each object read
   the new copy as far as it had come, up to 498 million rows for 10,000 images with 20,000 objects, and a large mirror
   could stop at the time limit of a step.
+- **An upload that is running when a dataset is reverted is no longer missing from the snapshot the revert takes, so
+  undoing the revert no longer deletes it.** A revert waits for the uploads under way, but it had fixed what it sees
+  before that wait. What they added could be left out of the automatic snapshot and stay in the dataset after an exact
+  revert. Undoing the revert then deleted it from the dataset, its vectors and hashes with it, and it could only be
+  found again in the snapshot the undo itself took; every request answered success. An edit under way when the revert
+  began could be lost too: where the revert kept newer samples and the edit was of one of them, the undo brought back
+  the value from before the edit. The revert now waits first, so both are a part of the dataset it finds. Uploaded
+  samples are in the automatic snapshot, an exact revert removes them and counts them, one that keeps newer samples
+  keeps them, and the undo brings back the samples that were there, the edit included. An object uploaded so is linked
+  to its image when the revert brings that image back. An upload begun during a revert waits until the revert has
+  ended, a second or third try included, and its samples are then new ones
+  ([what a revert waits for](docs/SDK.md#revert-to-a-version)). A revert beside uploads that do not stop also goes
+  through now: it waits its turn, where it could be refused after three tries (HTTP 409, "Dataset changed during
+  restore"). The known limit of 3.4.0, "Don't revert a dataset while uploads into it are running", is gone.
 
 ## 3.4.0 (2026-12-24)
 

@@ -1690,9 +1690,9 @@ async def _diff_current(conn, id: int, version_id: int):
     }
 
 
-# The restore is one SERIALIZABLE transaction, so a writer that commits during it (an edit, an
-# ingest, the statistics refresh the previous restore queued) rolls the whole restore back. It is
-# run again after each of these pauses (seconds), and reports 409 only when the last attempt fails.
+# The restore is one SERIALIZABLE transaction, so a writer that commits during it without the write
+# gate the restore holds (a saved view, a dataset setting, a script) can roll the whole restore back.
+# It is run again after each of these pauses (seconds), and reports 409 only when the last attempt fails.
 _RESTORE_RETRY_DELAYS = (0.1, 0.2)
 
 
@@ -1754,44 +1754,54 @@ async def revert_to_version(
     exact_membership: bool = False,
     restore_settings: bool = False,
 ):
-    for delay in (*_RESTORE_RETRY_DELAYS, None):
-        try:
-            return await _restore_version(id, version_id, restore_deleted, user, exact_membership, restore_settings)
-        except asyncpg.SerializationError:
-            if delay is None:
-                raise HTTPException(status_code=409, detail="Dataset changed during restore; retry the operation")
-            await asyncio.sleep(delay)
-        except asyncpg.UniqueViolationError:
-            raise HTTPException(
-                status_code=409,
-                detail="A sample filepath conflicts with the snapshot; restore was rolled back",
-            )
+    async with _restoring(id, version_id, restore_settings) as held:
+        for delay in (*_RESTORE_RETRY_DELAYS, None):
+            try:
+                return await _restore_version(
+                    id,
+                    version_id,
+                    restore_deleted,
+                    user,
+                    exact_membership,
+                    restore_settings,
+                    held,
+                )
+            except asyncpg.SerializationError:
+                if delay is None:
+                    raise HTTPException(status_code=409, detail="Dataset changed during restore; retry the operation")
+                await asyncio.sleep(delay)
+                await _require_snapshot_space(held[0], id)  # the try rolled back left its rows on the disk
+            except asyncpg.UniqueViolationError:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A sample filepath conflicts with the snapshot; restore was rolled back",
+                )
 
 
-async def _restore_version(
-    id: int,
-    version_id: int,
-    restore_deleted: bool,
-    user: dict,
-    exact_membership: bool,
-    restore_settings: bool = False,
-):
-    """Revert the dataset to a specific version's state.
+async def _require_snapshot_space(conn, dataset_id: int) -> None:
+    """The auto-snapshot inside the revert is a full snapshot: same free-space gate."""
+    await require_free_space(
+        conn,
+        await estimate_snapshot_bytes(conn, dataset_id),
+        f"the auto-snapshot before reverting dataset {dataset_id}",
+    )
 
-    Automatically creates a snapshot of the current state before reverting
-    so you can undo. Restores metadata, tags for all samples in the version.
-    Samples added after the version are kept unless exact_membership=True.
 
-    restore_settings=True also puts the dataset's own settings back as the version
-    recorded them (_restore_dataset_settings) and the view it opens on (_restore_default_view);
-    otherwise they stay as they are.
+@contextlib.asynccontextmanager
+async def _restoring(id: int, version_id: int, restore_settings: bool):
+    """(connection, version) for a restore and its further tries, or the refusal of one that can't be made. The
+    connection holds the index operations' lock and the dataset's write gate (lock_field_lifecycle) to the end.
 
-    restore_deleted=True additionally re-creates samples that were deleted
-    since the version, from their snapshot (original id, filepath, metadata,
-    tags, location, heading, array fields). Embeddings/hashes were destroyed
-    with the sample and are NOT restored — they're uploader-owned derived
-    data; restored samples show up in /datasets/{id}/missing for backfill.
+    The gate is waited for before the restore's SERIALIZABLE transaction begins. Any first question in it, the lock's
+    own SELECT included, fixes what it sees before the wait: the restore waited for the uploads under way and then
+    never saw what they had committed, so its auto-snapshot missed them and the undo deleted them. So a short
+    transaction takes the gate, by the gate's own rules, and leaves it to the session. A session's locks are its
+    connection's: one connection for every try, so that no upload gets in between two tries. A request that dies
+    before it lets go loses both locks with the connection, or to the pool's reset (Database.connect).
     """
+    from ..bulk_jobs import require_no_pending_bulk
+    from .datasets import _field_index_operation
+
     # Verify version exists and has full metadata
     version = await db.fetchrow(
         """
@@ -1824,27 +1834,64 @@ async def _restore_version(
             detail="This version's snapshot does not contain metadata (created before full snapshots were enabled). Cannot revert.",  # noqa: E501
         )
 
-    auto_snapshot_id = None
-    auto_snapshot_name = None
     async with db.pool.acquire() as conn:
-        # The auto-snapshot inside the revert is a full snapshot: same free-space gate.
-        await require_free_space(
-            conn,
-            await estimate_snapshot_bytes(conn, id),
-            f"the auto-snapshot before reverting dataset {id}",
-        )
-
-    # Auto-snapshot + restore run in ONE transaction: a crash/timeout mid-revert
-    # must leave either both committed or neither, never an orphaned auto-snapshot
-    # next to a half-reverted dataset.
-    from ..bulk_jobs import require_no_pending_bulk
-    from .datasets import _field_index_operation
+        await _require_snapshot_space(conn, id)
 
     # Acquire before the SERIALIZABLE snapshot so a concurrent submission is visible.
     async with db.pool.acquire() as conn, _field_index_operation(conn, id):
-        async with conn.transaction(isolation='serializable'):
-            await require_no_pending_bulk(conn, id)
+        # An unfinished bulk job refuses at once, not after the wait; each try asks again.
+        await require_no_pending_bulk(conn, id)
+        async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
+            await conn.execute('SELECT pg_advisory_lock(20261016, $1)', id)
+        try:
+            yield conn, version
+        finally:
+            await conn.execute('SELECT pg_advisory_unlock(20261016, $1)', id)
+
+
+async def _restore_version(
+    id: int,
+    version_id: int,
+    restore_deleted: bool,
+    user: dict,
+    exact_membership: bool,
+    restore_settings: bool = False,
+    held: Optional[tuple] = None,
+):
+    """Revert the dataset to a specific version's state.
+
+    Automatically creates a snapshot of the current state before reverting
+    so you can undo. Restores metadata, tags for all samples in the version.
+    Samples added after the version are kept unless exact_membership=True.
+
+    restore_settings=True also puts the dataset's own settings back as the version
+    recorded them (_restore_dataset_settings) and the view it opens on (_restore_default_view);
+    otherwise they stay as they are.
+
+    restore_deleted=True additionally re-creates samples that were deleted
+    since the version, from their snapshot (original id, filepath, metadata,
+    tags, location, heading, array fields). Embeddings/hashes were destroyed
+    with the sample and are NOT restored — they're uploader-owned derived
+    data; restored samples show up in /datasets/{id}/missing for backfill.
+
+    held: what _restoring gave a caller that runs the restore again after a
+    conflict; without it the restore takes the same for itself.
+    """
+    from ..bulk_jobs import require_no_pending_bulk
+
+    auto_snapshot_id = None
+    auto_snapshot_name = None
+    # Auto-snapshot + restore run in ONE transaction: a crash/timeout mid-revert
+    # must leave either both committed or neither, never an orphaned auto-snapshot
+    # next to a half-reverted dataset.
+    holding: contextlib.AbstractAsyncContextManager[tuple] = (
+        contextlib.nullcontext(held) if held else _restoring(id, version_id, restore_settings)
+    )
+    async with holding as (conn, version):
+        async with conn.transaction(isolation='serializable'):
+            # The first question fixes what the transaction sees, so the gate is held by now (_restoring).
+            await require_no_pending_bulk(conn, id)
             locked_version = await conn.fetchval(
                 "SELECT id FROM dataset_versions WHERE id = $1 AND dataset_id = $2 FOR SHARE",
                 version_id,

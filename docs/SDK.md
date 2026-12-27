@@ -2569,6 +2569,12 @@ Without it, the default view stays as it is, unless the revert removes that view
 (`exact_membership=True`, and the view was added since the version): the dataset then opens on
 no view.
 
+A revert first waits for the writes to the dataset that are under way: uploads, edits, tags. What they wrote is a part
+of the dataset it finds, so it is in the undo snapshot, and `exact_membership=True` removes samples uploaded so with
+the other later additions. An upload begun after the revert waits until the revert has ended, and its samples are then new ones. Two
+things refuse a revert (HTTP 409) instead of keeping it waiting: a bulk job that hasn't finished, at once, and a map
+re-fit that is storing its new map, after two seconds and with the time it needs.
+
 In the app, **Dataset Settings → Versions → Revert to this snapshot** is the exact revert:
 the dataset is that version again. Before it runs, it asks with the numbers counted at that
 moment: how many samples and public saved views it deletes and restores, and whether one of the
