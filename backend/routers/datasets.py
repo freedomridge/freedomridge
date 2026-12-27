@@ -117,6 +117,7 @@ from ..access import (
 from ..api_errors import CodedHTTPException
 from ..assistant import guard as assistant_guard
 from ..assistant.rule import NEW_DATASET_CLOSED_SQL
+from ..coordinates import scale_tiles
 from ..database import db
 from ..dataset_creation import blockers_message, creation_blockers, refusal_message
 from ..diskspace import INGEST_ROW_BYTES, require_free_space
@@ -5257,14 +5258,43 @@ def _points_sql(field: str, id_col: str, args: List[Any], arg_idx: int) -> tuple
     return f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {id_col} AND {match})", arg_idx
 
 
+def _region_field_match(field: str, args: List[Any], arg_idx: int, row: str = 'ep') -> tuple[str, int]:
+    """The test of an embedding_coordinates row for the map of a 3D region: a patch-scale field's tiles exactly
+    (coordinates.scale_tiles), any other field by its name. A name that looks like a scale's and is none with a 3D
+    layout (a grid larger than any real one, a line break after it) is refused, at no cost."""
+    tiles = scale_tiles(field)
+    if tiles is not None:
+        args.append(tiles)
+        return f"{row}.field_name = ANY(${arg_idx}::text[])", arg_idx + 1
+    if _PATCH_FIELD.search(field):
+        raise HTTPException(status_code=400, detail="embedding_region_3d: no patch scale has that name")
+    args.append(field)
+    return f"{row}.field_name = ${arg_idx}", arg_idx + 1
+
+
+def region_points_sql(
+    field: str,
+    cuts: list[tuple[list[float], list[tuple[float, float]]]],
+    args: List[Any],
+    arg_idx: int,
+    row: str = 'ep',
+) -> tuple[str, int]:
+    """The test of an embedding_coordinates row for a 3D region (_region_3d_cuts, one cut at least): a point of the
+    field's map with a 3D place that is inside every cut. The one test of it, for the region filter and for
+    /select-region."""
+    match, arg_idx = _region_field_match(field, args, arg_idx, row)
+    inside = " AND ".join(_cut_3d_sql(matrix, outline, row) for matrix, outline in cuts)
+    return f"{match} AND {row}.x3 IS NOT NULL AND {inside}", arg_idx
+
+
 def _places3_sql(field: str, id_col: str, args: List[Any], arg_idx: int) -> tuple[str, int]:
     """The row (its id column `id_col`) has a place in the field's 3D layout: what a NOT around a region of that layout
     needs (backend/negation.py)."""
-    args.append(field)
+    match, arg_idx = _region_field_match(field, args, arg_idx)
     return (
         f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {id_col} "
-        f"AND ep.field_name = ${arg_idx} AND ep.x3 IS NOT NULL)"
-    ), arg_idx + 1
+        f"AND {match} AND ep.x3 IS NOT NULL)"
+    ), arg_idx
 
 
 _REGION_3D_SHAPE = (
@@ -5313,8 +5343,8 @@ def _region_3d_cuts(value: Any) -> list[tuple[list[float], list[tuple[float, flo
     return cuts
 
 
-def _cut_3d_sql(matrix: list[float], outline: list[tuple[float, float]]) -> str:
-    """The test of an embedding_coordinates row (`ep`, with a 3D place) for one cut of a 3D region: the view draws the
+def _cut_3d_sql(matrix: list[float], outline: list[tuple[float, float]], row: str) -> str:
+    """The test of an embedding_coordinates row (`row`, with a 3D place) for one cut of a 3D region: the view draws the
     point (in front of the camera, between its near and far planes) and its place on the screen is inside the lasso.
 
     `matrix` takes the stored place (x3, y3, z3, 1) to the view's clip space, column after column as WebGL has it;
@@ -5323,9 +5353,9 @@ def _cut_3d_sql(matrix: list[float], outline: list[tuple[float, float]]) -> str:
     division for the outline's own test is by a distance the first test found above 0 (NULLIF, as SQL promises no
     order of evaluation)."""
 
-    def clip(row: int) -> str:
+    def clip(i: int) -> str:
         m = matrix
-        return f"(({m[row]!r}) * ep.x3 + ({m[4 + row]!r}) * ep.y3 + ({m[8 + row]!r}) * ep.z3 + ({m[12 + row]!r}))"
+        return f"(({m[i]!r}) * {row}.x3 + ({m[4 + i]!r}) * {row}.y3 + ({m[8 + i]!r}) * {row}.z3 + ({m[12 + i]!r}))"
 
     cx, cy, cz, cw = clip(0), clip(1), clip(2), clip(3)
     ring = outline if outline[0] == outline[-1] else [*outline, outline[0]]
@@ -7116,11 +7146,12 @@ def _compile_filter_node(
             # lasso goes through the whole depth of the cloud, and each further one, drawn from another side, narrows
             # the region. Applied here, on every point of the map, so a region drawn on a sampled scatter takes the
             # points that were not drawn too. One read of the map's rows whatever the number of cuts: a row is given
-            # to a cut only when the cuts before it took it.
-            if _PATCH_FIELD.search(field):
+            # to a cut only when the cuts before it took it. A patch scale has a point per tile, and any one of them
+            # inside takes the sample.
+            if _PATCH_TILE.fullmatch(field):
                 raise HTTPException(
                     status_code=400,
-                    detail="embedding_region_3d is for a whole-image map: a patch scale has no 3D layout",
+                    detail="embedding_region_3d is for a patch scale or a whole-image field, not one tile of a scale",
                 )
             # The 3D layout it was drawn on (`layout3_id`, from the scatter) is the app's to compare with the map's
             # current one, to warn when the 3D layout was made again since: it never changes what is selected.
@@ -7131,12 +7162,10 @@ def _compile_filter_node(
             if not cuts:
                 return "FALSE", arg_idx
             outer_id = field_mapping['id'] if (field_mapping and 'id' in field_mapping) else 'samples.id'
-            args.append(field)
-            inside = " AND ".join(_cut_3d_sql(matrix, outline) for matrix, outline in cuts)
+            inside, arg_idx = region_points_sql(field, cuts, args, arg_idx)
             return (
-                f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {outer_id} "
-                f"AND ep.field_name = ${arg_idx} AND ep.x3 IS NOT NULL AND {inside})"
-            ), arg_idx + 1
+                f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {outer_id} AND {inside})"
+            ), arg_idx
 
         else:
             # A field leaf with an unrecognized operator must not silently match

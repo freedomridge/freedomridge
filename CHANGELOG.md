@@ -12,8 +12,27 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   earlier release goes on calling an image "too large" when the machine was only busy, until it is upgraded; a new
   worker beside a server of an earlier release works.
 
+### Added
+
+- **A patch map can have a 3D layout.** `dataset.compute_visualization("clip_patch_4x4", dims=3)` fits a patch
+  scale's tiles together in three dimensions, as its 2D map is fitted, and stores each tile's places
+  ([SDK.md](docs/SDK.md)); `client.upload_coordinates3` takes a tile's field name for places computed elsewhere.
+  The scale has one 3D layout for all its tiles. A filter by a region of that layout selects an image when any of
+  its tiles is inside, as a lasso on the 2D patch map does, and warns once the layout was made again. The server
+  does not fit a patch scale's 3D layout itself. The embeddings panel does not show it yet: that is the next piece.
+  For the panel, a patch map's points can be answered in the compact form a whole-image map has
+  (`format=bin&tile_column=true`): Open Images' 665,920 patch points with 3D places are 19 MB so, where they are
+  102 MB as JSON, and are answered in 2 seconds where JSON takes 3.
+
 ### Changed
 
+- **A patch map of more than 100,000 points shows the same points each time it is read.** Above that size the map
+  shows a share of its points, and for a patch map that share was picked at random at every request: choosing
+  "Color by", applying a filter again or reloading the page showed other points. The share is now always the same
+  for the same map, filters and percentage. It is also taken from the whole map: at a small percentage, where the
+  share allows fewer points than the map has occupied grid cells, the points came from one edge of the map only (at
+  5% of 104,000 points, from a seventh of its width). A whole-image map that has not been ranked yet is sampled the
+  same way and no longer changes either.
 - **A map fitted on a sample projects the points it left out far faster on a machine with a graphics card.**
   `compute_visualization` on a map too large to fit whole fits on a sample and projects the rest, and for each of
   those points it first has to find the nearest fitted points. On a large fit the index that did this was the

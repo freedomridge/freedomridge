@@ -2660,9 +2660,17 @@ nothing changes, and neither does a scheduled re-fit, whose fit runs under a mem
 `fit_sample_size` and `method`. It is independent of the 2D map: it does not move the map's points, and laying the
 map out again does not move it. A point is on a map by its 2D place, so the field needs its 2D map first
 (`compute_visualization(field)`, or it raises `ValueError` before reading any vector), and a sample that is not on
-the map gets no 3D place and is counted in the result's `not_on_map`. It is for a whole-image field, not a patch
-scale. `client.upload_coordinates3(dataset_id, field, [{"sample_id", "x3", "y3", "z3"}, ...])` stores 3D places
+the map gets no 3D place and is counted in the result's `not_on_map`.
+`client.upload_coordinates3(dataset_id, field, [{"sample_id", "x3", "y3", "z3"}, ...])` stores 3D places
 computed elsewhere, under the same rules.
+
+A patch scale has a 3D layout the same way: `dataset.compute_visualization("clip_patch_4x4", dims=3)` fits all its
+tiles together, as its 2D map is fitted, and stores each tile's places under that tile's field name, so the counts
+in its result are of points, one a sample and tile. To store places computed elsewhere, give
+`upload_coordinates3` a tile's name (`clip_patch_4x4_r0c0`): the scale's own name has no points and is refused. An
+upload that fails part way leaves the scale with some tiles in the new layout and some in the old, and the error
+says so (how many tiles were stored) and to run it again. Against a server of 3.4.0 the call raises before any
+vector is read: that server has 3D layouts of whole images only.
 `client.query_embeddings(dataset_id, field, include_3d=True)` reads a map's points back with their 3D places
 (`x3`, `y3`, `z3`, each `None` for a point that has none); its `layout3_id` names the 3D layout and changes when the
 layout is made again.

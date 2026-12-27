@@ -202,7 +202,7 @@ def test_a_region_that_is_not_one_is_refused_or_takes_nothing(registry_database)
             {'field': 'clip', 'operator': OPERATOR, 'value': [WHOLE]},  # a cut that is not one
             {'field': 'clip', 'operator': OPERATOR, 'value': 'everything'},
             region((FRONT, WHOLE), layout3_id=7),  # a layout id that is no text
-            {**region((FRONT, WHOLE)), 'field': 'clip_patch_2x2'},  # a patch scale has no 3D layout
+            {**region((FRONT, WHOLE)), 'field': 'clip_patch_2x2_r0c0'},  # one tile of a patch scale
         ]
         for node in refused:
             with pytest.raises(HTTPException) as error:

@@ -1,6 +1,8 @@
 """Shared bulk coordinate write for the API and local projection worker."""
 
 import json
+import re
+from typing import Optional
 
 # Last occurrence wins within a retried batch; PostgreSQL upsert cannot touch
 # the same key twice. The joins preserve the existing cross-dataset/missing-key guard.
@@ -63,16 +65,51 @@ ON CONFLICT (sample_id, field_name) DO UPDATE SET x = EXCLUDED.x, y = EXCLUDED.y
 WHERE (c.x, c.y) IS DISTINCT FROM (EXCLUDED.x, EXCLUDED.y)
 """
 
+# A patch scale ('clip_patch_4x4') has no rows of its own: its points are those of its tiles, the fields
+# <scale>_r<row>c<column> of its grid and no others. For 3D they are named one by one, never matched by LIKE, whose `_`
+# is a wildcard (clip_patch_1x1 would take clip_patch_1x16's tiles).
+_TILE = re.compile(r'(.*_patch_[0-9]+x[0-9]+)_r[0-9]+c[0-9]+', re.DOTALL)
+_SCALE = re.compile(r'.*_patch_([0-9]+)x([0-9]+)', re.DOTALL)
+
+
+def tile_scale(field: str) -> Optional[str]:
+    """The patch scale a tile's field belongs to, or None for a field that is no tile."""
+    tile = _TILE.fullmatch(field)
+    return tile.group(1) if tile else None
+
+
+# The most tiles a patch scale may have here. A scale's tiles are named from its grid, and the grid is whatever a
+# request's field name says: `x_patch_99999x99999` would have the server write ten billion names before anything asked
+# whether such a map exists. 64 x 64 is sixteen times the tiles of the largest grid in use (16 x 16).
+MOST_TILES = 4096
+
+
+def scale_tiles(field: str) -> Optional[list[str]]:
+    """The field names of a patch scale's tiles, row by row: its whole grid, as its name gives it. None for a name
+    that is no patch scale's (also one that only looks like it: a line break after it, digits that are not 0 to 9) and
+    for a grid of more than MOST_TILES tiles, which is none that has a 3D layout."""
+    grid = _SCALE.fullmatch(field)
+    if not grid or len(grid.group(1)) > 4 or len(grid.group(2)) > 4:
+        return None
+    rows, columns = int(grid.group(1)), int(grid.group(2))
+    if not 0 < rows * columns <= MOST_TILES:
+        return None
+    return [f'{field}_r{row}c{column}' for row in range(rows) for column in range(columns)]
+
+
 # The 3D places of points that are on the map (a point is on a map by its 2D place: this never adds one). Last
 # occurrence wins, as above, and a place that is the point's already is not written. Answers how many of the samples
 # given are on the map, how many places were written, whether a point that had a 3D place moved or a point that had
 # none got one, and whether any point of the map had a 3D place before this write (`had_layout`): the caller tells
 # from those whether this is a new 3D layout (bump_map_layout3).
 #
+# The map is the field's ($6), or for a tile its whole scale ($7: the map's fields), whose one 3D layout it is.
+#
 # had_layout is read from the points, not from the map's layout3_id: the id stays when every place is lost (the
 # field's vectors replaced, so each point was deleted and placed again), and the next layout must still be a new
 # one. Every part of the statement reads the rows as they were before it, so the places it writes are not counted.
-# One of the given points having had a place answers it at once; otherwise it is looked for among the map's other
+# One of the given points having had a place answers it at once, and so does another tile of one of the given samples
+# (a scale uploaded tile by tile, found by the primary key); otherwise it is looked for among the map's other
 # points, which reads all of them when none has one (2 s on a map of 3.7 million points, measured): for the first
 # requests of a layout sent in many (two of them, measured on a packed map of a million points in batches of 5,000),
 # as the places they write answer it for the rest.
@@ -100,8 +137,11 @@ SELECT (SELECT count(*) FROM given) AS given,
        EXISTS (SELECT 1 FROM written w JOIN before b USING (sample_id) WHERE b.had) AS moved,
        EXISTS (SELECT 1 FROM written w JOIN before b USING (sample_id) WHERE NOT b.had) AS added,
        (EXISTS (SELECT 1 FROM before WHERE had)
+        OR (cardinality($7::text[]) > 1 AND EXISTS (SELECT 1 FROM given g CROSS JOIN LATERAL (
+                SELECT 1 FROM embedding_coordinates c WHERE c.sample_id = g.sample_id
+                AND c.dataset_id = $5 AND c.field_name = ANY($7::text[]) AND c.x3 IS NOT NULL OFFSET 0) other))
         OR EXISTS (SELECT 1 FROM embedding_coordinates c
-                   WHERE c.dataset_id = $5 AND c.field_name = $6 AND c.x3 IS NOT NULL)) AS had_layout
+                   WHERE c.dataset_id = $5 AND c.field_name = ANY($7::text[]) AND c.x3 IS NOT NULL)) AS had_layout
 """
 
 # After a whole 3D layout was stored in one write (the server's own fit): the 3D place of every other point on the

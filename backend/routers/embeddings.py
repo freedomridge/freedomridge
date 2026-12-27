@@ -28,6 +28,8 @@ from ..coordinates import (
     MapRefitActive,
     check_map_fence,
     check_map_identity,
+    scale_tiles,
+    tile_scale,
 )
 from ..database import db, planned_for_any_values
 from ..diskspace import COORDINATE_ROW_BYTES, INGEST_ROW_BYTES, estimate_viz_rank_bytes, require_free_space
@@ -79,8 +81,6 @@ async def _valid_sample_ids(dataset_id: int, sample_ids: list) -> set:
 
 _PATCH_SCALE_RE = re.compile(r'_patch_\d+x\d+$')
 _PATCH_RC_RE = re.compile(r'_r(\d+)c(\d+)$')
-# A patch scale or one of its tiles ('clip_patch_4x4', 'clip_patch_4x4_r0c0'): many points a sample.
-_PATCH_MAP_RE = re.compile(r'_patch_\d+x\d+(?:_r\d+c\d+)?$')
 
 
 def _is_patch_scale_field(field: str) -> bool:
@@ -187,14 +187,18 @@ class ReduceRequest(BaseModel):
     # (float32 streaming + RAM-scaled fit) is the preferred path for very large
     # datasets; this server-side reduce fits on all selected rows in RAM.
     max_embeddings: int = -1
-    # 2: the map. 3: its 3D layout, a second layout of the points that are on the map (a whole-image map only).
+    # 2: the map. 3: its 3D layout, a second layout of the points that are on the map (fitted here for a whole-image
+    # map only).
     dims: Literal[2, 3] = 2
 
 
 class RegionSelectRequest(BaseModel):
     field: str = "clip"
     filters: Optional[Dict[str, Any]] = None
-    polygon: List[List[float]]  # [[x,y], [x,y], ...] in UMAP coordinates
+    # One of the two: an outline on the 2D map, or the cuts of a region of the 3D layout, as the region filter holds
+    # them.
+    polygon: Optional[List[List[float]]] = None  # [[x,y], [x,y], ...] in UMAP coordinates
+    cuts: Optional[list] = None
 
 
 class CoordinateUpdate(BaseModel):
@@ -777,8 +781,14 @@ async def _reduce_3d(id: int, req: ReduceRequest):
     Every point on the map is fitted or none: with some of them fitted, the others would keep their places of the
     layout before, two layouts under one id. So `max_embeddings` is refused here."""
     field = req.field_name
-    if _PATCH_MAP_RE.search(field):
-        raise HTTPException(status_code=400, detail="A 3D layout is for a whole-image map, not a patch scale")
+    if _is_patch_scale_field(field) or tile_scale(field):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The server does not fit a patch scale's 3D layout. Use the SDK "
+                f"Dataset(name).compute_visualization(field_name='{tile_scale(field) or field}', dims=3)."
+            ),
+        )
     if req.max_embeddings > 0:
         raise HTTPException(
             status_code=400,
@@ -923,19 +933,23 @@ async def _run_grid_sampled_query(
     )
     per_cell = max(1, max_points // max(1, occupied))
 
+    # The same points each time the same map is read, whatever columns are asked for: a cell gives its points in the
+    # order of a hash of sample and field, and the limit takes every cell's first before any cell's second.
+    pick = "hashtextextended(e.field_name, e.sample_id)"
+
     p_per_cell = f"${next_arg_idx + 6}"
     p_limit = f"${next_arg_idx + 7}"
     sample_args = all_args + [per_cell, max_points]
 
     rows = await runner.fetch(
         f"SELECT {outer_clause} FROM ("
-        f"  SELECT {inner_select},"
+        f"  SELECT {inner_select}, {pick} AS pick,"
         f"    ROW_NUMBER() OVER ("
         f"      PARTITION BY {grid_expr_x}, {grid_expr_y}"
-        f"      ORDER BY random()"
+        f"      ORDER BY {pick}"
         f"    ) AS rn"
         f"  FROM {from_clause} WHERE {where_clause}"
-        f") sub WHERE sub.rn <= {p_per_cell} LIMIT {p_limit}",
+        f") sub WHERE sub.rn <= {p_per_cell} ORDER BY sub.rn, sub.pick LIMIT {p_limit}",
         *sample_args,
     )
     return rows, total
@@ -1409,6 +1423,38 @@ def _value_numbers(rows, key: str):
     return numbers
 
 
+def _tile_columns(tiles: List[str]) -> List[str]:
+    """The compact form's columns for a point's tile, in place of e.field_name, so that no name is held per point:
+    `tile_number`, the tile's place in the scale's grid (`tiles`: coordinates.scale_tiles) counted from 1, and
+    `tile_name` only where the name is no tile of this scale (the map's query matches more loosely: clip_patch_1x1 takes
+    clip_patch_1x16's points). The grid's names are compared one by one: taking the number out of each name with a
+    pattern made the whole answer of a 665,920-point map take 7.5 s, measured, where this takes 1.9 s. They go into
+    the SQL: a safe name only."""
+    names = ", ".join(f"'{name}'" for name in tiles)
+    number = f"array_position(ARRAY[{names}]::text[], e.field_name::text)"
+    return [f"{number} AS tile_number", f"CASE WHEN {number} IS NULL THEN e.field_name END AS tile_name"]
+
+
+def _tile_codes(rows, grid: List[str]):
+    """Each row's tile (_tile_columns) as an index into the list of the tile names that occur in `rows`, and that
+    list, by the tiles' row and then column."""
+    met: dict = {}  # a tile's number, or its name, -> its code in the order first met
+    codes = np.empty(len(rows), dtype='<u4')
+    for at, row in enumerate(rows):
+        tile = row['tile_number'] if row['tile_name'] is None else row['tile_name']
+        codes[at] = met.setdefault(tile, len(met))
+    names = [tile if isinstance(tile, str) else grid[tile - 1] for tile in met]
+
+    def place(code: int):
+        m = _PATCH_RC_RE.search(names[code])
+        return (int(m.group(1)), int(m.group(2)), names[code]) if m else (math.inf, math.inf, names[code])
+
+    order = sorted(range(len(names)), key=place)
+    ordered = np.empty(len(order), dtype='<u4')
+    ordered[order] = np.arange(len(order), dtype='<u4')
+    return ordered[codes], [names[code] for code in order]
+
+
 def _embeddings_binary_response(
     rows,
     total: int,
@@ -1419,6 +1465,7 @@ def _embeddings_binary_response(
     value_numbers: bool = False,
     layout3_id=None,
     include_3d: bool = False,
+    tiles: Optional[List[str]] = None,
 ) -> Response:
     """Pack the scatter's points as a columnar binary payload: a 4-byte LE header length, a JSON header (space-padded
     to a 4-byte boundary), then int32[count] sample_id, float32[count] x, float32[count] y. ~½ the bytes of JSON and
@@ -1427,16 +1474,20 @@ def _embeddings_binary_response(
     With `value_key` (the one include field, the map's colour-by) a fourth column follows, uint32[count]: each point's
     value as an index into the header's `value.values`, which lists every different value once, exactly as the JSON
     answer gives it under `value.key`. A million points with one field are then 16 MB plus the different values,
-    where the JSON answer repeats the field's name and value in every point. Not for patch maps.
+    where the JSON answer repeats the field's name and value in every point.
+
+    A patch map (`tiles`: its scale's grid) has one more column before the value's, uint32[count] `tile`: each point's
+    tile as an index into the header's `tiles`, the tile field names in the answer by row and then column
+    (_tile_codes).
 
     A field whose every value differs (a measurement) would list as many values as there are points. With
     `value_numbers`, and when every value is a number for certain (_value_numbers), the fourth column is instead
     float64[count], NaN where a point has no number, and the header's `value` is `{"key", "numbers": true}`. It starts
     4 bytes off an 8-byte boundary when the count is odd: a reader copies it out before reading it as float64.
 
-    With `include_3d` three more float32[count] columns follow y, before any value column: x3, y3, z3, each point's
-    place in the map's 3D layout, NaN in all three where it has none. The header's `layout3_id` names that layout
-    in every answer, asked for or not (null: the map has no 3D layout).
+    With `include_3d` three more float32[count] columns follow y, before any tile or value column: x3, y3, z3, each
+    point's place in the map's 3D layout, NaN in all three where it has none. The header's `layout3_id` names that
+    layout in every answer, asked for or not (null: the map has no 3D layout).
     """
     n = len(rows)
     ids = np.fromiter((r['sample_id'] for r in rows), dtype='<i4', count=n)
@@ -1458,6 +1509,10 @@ def _embeddings_binary_response(
         for name in ("x3", "y3", "z3"):
             places = (np.nan if r[name] is None else r[name] for r in rows)
             columns += np.fromiter(places, dtype='<f4', count=n).tobytes()
+    if tiles is not None:
+        codes, described["tiles"] = _tile_codes(rows, tiles)
+        described["fields"] = [*described["fields"], "tile"]
+        columns += codes.tobytes()
     if value_key is not None:
         described["fields"] = [*described["fields"], "value"]
         numbers = _value_numbers(rows, value_key) if value_numbers else None
@@ -1601,7 +1656,7 @@ def _binary_answer(rows, *described) -> Response:
 
 @router.post("/query")
 @guest_heavy
-async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str = "json"):
+async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str = "json", tile_column: bool = False):
     """Get embeddings for scatter plot visualization.
 
     For large datasets, samples points (precomputed even-coverage ranks from
@@ -1610,21 +1665,34 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
     Use /select-region for lasso selection which queries ALL points.
 
     `format=bin` returns a columnar binary payload — see _embeddings_binary_response: the points, and with one
-    include field (the map's colour-by) its values as one more column. Falls back to JSON for a patch map and for
-    more than one include field.
+    include field (the map's colour-by) its values as one more column. A patch map is answered so only with
+    `tile_column` (each point's tile is one more column): a page loaded before there was one reads JSON. Falls back to
+    JSON for more than one include field.
 
     Every answer names the map's 3D layout (`layout3_id`, null when it has none). With `include_3d` each point also
     carries its place in it (x3, y3, z3), or none where it has no place: the points are the ones the answer would
-    hold without it, so a map drawn in 3D leaves those out and can say how many. Not for a patch scale (400).
+    hold without it, so a map drawn in 3D leaves those out and can say how many. A patch scale's 3D layout is one
+    for all its tiles, so it is asked of the scale: not of a tile (400).
     """
-    if request.include_3d and _PATCH_MAP_RE.search(request.field):
-        raise HTTPException(status_code=400, detail="A 3D layout is for a whole-image map, not a patch scale")
+    if request.include_3d and tile_scale(request.field):
+        raise HTTPException(
+            status_code=400,
+            detail=f"A tile has no 3D layout of its own: ask for its patch scale, {tile_scale(request.field)}",
+        )
     # Build SELECT — qualified for direct JOIN, unqualified for subquery wrapper
     array_fields = await _array_field_names(id) if request.include_fields else None
     extra_qualified, extra_unqualified = _build_include_fields(request.include_fields, array_fields=array_fields)
     is_patch = _is_patch_scale_field(request.field)
-    base_fields_q = ["e.sample_id", "e.x", "e.y"] + (["e.field_name"] if is_patch else [])
-    base_fields_u = ["sample_id", "x", "y"] + (["field_name"] if is_patch else [])
+    # Binary: the points, and one include field's values with them. A patch map only when its tiles are asked for as a
+    # column, and under a name that can go into the SQL (_tile_columns), as every uploaded patch field's can, with a
+    # grid no larger than a real one (scale_tiles). More than one include field stays JSON.
+    tiles = scale_tiles(request.field) if is_patch and tile_column and _validate_field_name(request.field) else None
+    binary = format == "bin" and len(request.include_fields or []) <= 1 and (not is_patch or tiles is not None)
+    base_fields_q = ["e.sample_id", "e.x", "e.y"]
+    base_fields_u = ["sample_id", "x", "y"]
+    if is_patch:
+        base_fields_q += _tile_columns(tiles) if binary and tiles is not None else ["e.field_name"]
+        base_fields_u += ["tile_number", "tile_name"] if binary else ["field_name"]
     if request.include_3d:
         base_fields_q += ["e.x3", "e.y3", "e.z3"]
         base_fields_u += ["x3", "y3", "z3"]
@@ -1701,9 +1769,7 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
     rank_stale = bool(status['rank_stale'])
     map_state = map_state_summary(status)
 
-    # Binary: the points, and one include field's values with them. Patch maps (their points carry a tile) and more
-    # than one include field stay JSON.
-    if format == "bin" and not is_patch and len(request.include_fields or []) <= 1:
+    if binary:
         value_key = None
         if request.include_fields:
             # The key the JSON answer below gives this field's value: a dotted name's alias, or the name.
@@ -1724,6 +1790,7 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
             request.value_numbers,
             status['layout3_id'],
             request.include_3d,
+            tiles,
         )
 
     tail = {
@@ -1751,23 +1818,27 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
 @router.post("/select-region")
 @guest_heavy
 async def select_region(id: int, request: RegionSelectRequest):
-    """Return ALL sample IDs within a UMAP polygon.
+    """Return ALL sample IDs within a UMAP polygon, or with `cuts` within a region of the map's 3D layout.
 
-    Uses bounding box as a fast pre-filter, then exact point-in-polygon
-    test on the results. Queries the full dataset, not just the sampled
-    visualization points.
+    For a polygon: uses bounding box as a fast pre-filter, then exact point-in-polygon
+    test on the results. For cuts: the database tests each point, as the region filter does.
+    Queries the full dataset, not just the sampled visualization points.
     """
-    poly = request.polygon
-    if len(poly) < 3:
+    poly, cuts = request.polygon, request.cuts
+    if (poly is None) == (cuts is None):
+        raise HTTPException(status_code=400, detail="Give either a polygon or cuts")
+    is_patch = _is_patch_scale_field(request.field)
+    if cuts is not None and tile_scale(request.field):
+        raise HTTPException(
+            status_code=400,
+            detail="A region of a 3D layout is of a patch scale or a whole-image field, not one tile of a scale",
+        )
+
+    from .datasets import _region_3d_cuts, get_promoted_numeric_fields, region_points_sql
+
+    if poly is not None and len(poly) < 3:
         return {"token": None, "total": 0}
-
-    # Bounding box pre-filter
-    xs = [p[0] for p in poly]
-    ys = [p[1] for p in poly]
-    bbox_xmin, bbox_xmax = min(xs), max(xs)
-    bbox_ymin, bbox_ymax = min(ys), max(ys)
-
-    from .datasets import get_promoted_numeric_fields
+    views = _region_3d_cuts(cuts) if poly is None else []
 
     where_clause, args, arg_idx = _build_where(
         id,
@@ -1776,17 +1847,25 @@ async def select_region(id: int, request: RegionSelectRequest):
         await _array_field_names(id),
         await get_promoted_numeric_fields(id) if request.filters else None,
     )
-    args.extend([bbox_xmin, bbox_xmax, bbox_ymin, bbox_ymax])
-    bbox = f"e.x >= ${arg_idx} AND e.x <= ${arg_idx + 1} AND e.y >= ${arg_idx + 2} AND e.y <= ${arg_idx + 3}"
+    if poly is not None:
+        # Bounding box pre-filter
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        args.extend([min(xs), max(xs), min(ys), max(ys)])
+        area = f"e.x >= ${arg_idx} AND e.x <= ${arg_idx + 1} AND e.y >= ${arg_idx + 2} AND e.y <= ${arg_idx + 3}"
+    elif views:
+        # The region filter's own test, which also keeps a scale's match to its tiles exactly.
+        area, _ = region_points_sql(request.field, views, args, arg_idx, row='e')
+    else:
+        area = "FALSE"
 
-    is_patch = _is_patch_scale_field(request.field)
     select_fields = "e.sample_id, e.x, e.y" + (", e.field_name" if is_patch else "")
 
     rows = await db.fetch(
         f"""
         SELECT {select_fields} FROM embedding_coordinates e
         JOIN samples s ON e.sample_id = s.id
-        WHERE {where_clause} AND {bbox}
+        WHERE {where_clause} AND {area}
     """,
         *args,
     )
@@ -1795,6 +1874,7 @@ async def select_region(id: int, request: RegionSelectRequest):
     # ST_Contains reads a ring that crosses itself, so this count and the `embedding_polygon` filter agree on the
     # middle of a star drawn in one stroke. (Counting crossings, odd meaning inside, left it out.)
     def point_in_polygon(px: float, py: float) -> bool:
+        assert poly is not None
         winding = 0
         for i in range(len(poly)):
             (xj, yj), (xi, yi) = poly[i - 1][:2], poly[i][:2]  # the edge from j to i
@@ -1805,7 +1885,7 @@ async def select_region(id: int, request: RegionSelectRequest):
                 winding -= 1
         return winding != 0
 
-    selected = [r for r in rows if point_in_polygon(r['x'], r['y'])]
+    selected = rows if poly is None else [r for r in rows if point_in_polygon(r['x'], r['y'])]
     sample_ids = list(set(r['sample_id'] for r in selected))
 
     # The embeddings lasso now filters via the live `embedding_polygon` operator
@@ -1893,6 +1973,8 @@ class PatchLookupRequest(BaseModel):
     """Lookup coordinates for specific (sample_id, field_name) pairs."""
 
     patches: List[Dict[str, Any]]  # [{sample_id: int, field_name: str}, ...]
+    # Also each tile's place in the scale's 3D layout (x3, y3, z3: null where it has none), as /query gives it.
+    include_3d: bool = False
 
 
 @router.post("/lookup-patches")
@@ -1909,9 +1991,10 @@ async def lookup_patch_coordinates(id: int, request: PatchLookupRequest):
     if not sample_ids or not field_names:
         return {"points": []}
 
+    places = ", e.x3, e.y3, e.z3" if request.include_3d else ""
     rows = await db.fetch(
-        """
-        SELECT e.sample_id, e.x, e.y, e.field_name
+        f"""
+        SELECT e.sample_id, e.x, e.y, e.field_name{places}
         FROM embedding_coordinates e
         JOIN samples s ON e.sample_id = s.id
         WHERE e.sample_id = ANY($1) AND e.field_name = ANY($2) AND e.x IS NOT NULL
@@ -1931,6 +2014,8 @@ async def lookup_patch_coordinates(id: int, request: PatchLookupRequest):
         if (row['sample_id'], row['field_name']) not in requested:
             continue
         r = {"sample_id": row['sample_id'], "x": row['x'], "y": row['y'], "field_name": row['field_name']}
+        if request.include_3d:
+            r.update(x3=row['x3'], y3=row['y3'], z3=row['z3'])
         m = _PATCH_RC_RE.search(row['field_name'])
         if m:
             r['patch_position'] = f"r{m.group(1)}c{m.group(2)}"
@@ -2318,9 +2403,23 @@ async def _save_places_3d(conn, dataset_id: int, field: str, sample_ids, x3, y3,
     """Store 3D places for the given samples that are on the map of `field` (SAVE_COORDINATES_3D), inside the
     caller's coordinate_write, and name a new 3D layout when it is one: a point that had a 3D place moved, or no point
     of the map had one before this write (whatever id the map still carries from a layout whose places are all
-    gone). Places for points that had none, on a map where others have theirs, are not a new layout. Returns the
-    statement's counts (given, on_map, written)."""
-    saved = await conn.fetchrow(SAVE_COORDINATES_3D, sample_ids, x3, y3, z3, dataset_id, field, timeout=120.0)
+    gone). Places for points that had none, on a map where others have theirs, are not a new layout. A tile's map is
+    its patch scale's. Returns the statement's counts (given, on_map, written)."""
+    scale = tile_scale(field)
+    map_fields = scale_tiles(scale) if scale else [field]
+    if map_fields is None or field not in map_fields:
+        raise HTTPException(status_code=400, detail=f"{field} is no tile of a patch scale's grid")
+    saved = await conn.fetchrow(
+        SAVE_COORDINATES_3D,
+        sample_ids,
+        x3,
+        y3,
+        z3,
+        dataset_id,
+        field,
+        map_fields,
+        timeout=120.0,
+    )
     if saved['moved'] or (saved['added'] and not saved['had_layout']):
         await conn.execute('SELECT bump_map_layout3($1, $2)', dataset_id, field)
     return saved
@@ -2336,14 +2435,18 @@ async def upload_coordinates3(
     """Store the 3D layout's places of points that are on the map of `field_name`: a second layout of the same points,
     of its own (docs/architecture/DESIGN_DECISIONS.md, "A Map's 3D Layout"). A point is on a map by its 2D place, so a
     sample that has none is left out and counted in `not_on_map`; the 2D places and the map's 2D layout id are never
-    touched. A whole-image map only. A map with scheduled re-fits is laid out by them and refuses this, as it refuses
-    a manual 2D layout; so does any map while a re-fit of it is queued or running.
+    touched. A patch scale's places are stored tile by tile, under each tile's name. A map with scheduled re-fits is
+    laid out by them and refuses this, as it refuses a manual 2D layout; so does any map while a re-fit of it is queued
+    or running.
 
     It is a new 3D layout (a new `layout3_id`) when a point that had a 3D place moved, or when no point of the map
     had one: places for points that had none, on a map where others have theirs, are not. A layout uploaded in
     several requests may count several times, as a 2D one."""
-    if _PATCH_MAP_RE.search(field_name):
-        raise HTTPException(status_code=400, detail="A 3D layout is for a whole-image map, not a patch scale")
+    if _is_patch_scale_field(field_name):
+        raise HTTPException(
+            status_code=400,
+            detail=f"A patch scale's 3D places are stored tile by tile: name a tile of it, as {field_name}_r0c0",
+        )
     if not coordinates:
         return {"message": "No coordinates provided", "updated": 0, "not_on_map": 0}
 

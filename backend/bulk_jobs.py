@@ -20,6 +20,7 @@ from . import (
 )
 from .api_errors import CodedHTTPException
 from .assistant.guard import SUB_FILTERS
+from .coordinates import scale_tiles, tile_scale
 from .database import planned_for_any_values
 from .diskspace import INGEST_ROW_BYTES, require_free_space
 from .field_registry import (
@@ -868,13 +869,25 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None, held=None
         deleted = int(status.split()[-1])
         if deleted and request.get('whole_field'):
             await connection.execute('SELECT bump_map_layout($1, $2)', dataset_id, request['field_name'])
-            # The points' 3D places went with them: the map has no 3D layout until one is made again.
-            await connection.execute(
-                'UPDATE embedding_layouts SET layout3_id = NULL '
-                'WHERE dataset_id = $1 AND field_name = $2 AND layout3_id IS NOT NULL',
+            # The points' 3D places went with them: the map has no 3D layout until one is made again. A tile's map
+            # is its patch scale's, which keeps one, a new one, while another of its tiles has places.
+            scale = tile_scale(request['field_name'])
+            renewed = scale and await connection.fetchval(
+                'SELECT bump_map_layout3($1, $2) FROM embedding_layouts '
+                'WHERE dataset_id = $1 AND field_name = $2 AND layout3_id IS NOT NULL AND EXISTS ('
+                'SELECT 1 FROM embedding_coordinates WHERE dataset_id = $1 AND field_name = ANY($3::text[]) '
+                'AND x3 IS NOT NULL)',
                 dataset_id,
-                request['field_name'],
+                scale,
+                (scale_tiles(scale) or []) if scale else [],
             )
+            if not renewed:
+                await connection.execute(
+                    'UPDATE embedding_layouts SET layout3_id = NULL '
+                    'WHERE dataset_id = $1 AND field_name = $2 AND layout3_id IS NOT NULL',
+                    dataset_id,
+                    scale or request['field_name'],
+                )
         return deleted
     if operation == 'tag':
         col = request['field_name'].replace('"', '""')

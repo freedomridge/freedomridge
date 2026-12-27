@@ -68,7 +68,10 @@ layout has an id of its own, `embedding_layouts.layout3_id`. It is fitted from t
 settings, on its own: it is not the 2D layout with a depth added, and making or remaking either layout leaves the
 other where it was (their ids change apart). A point is on a map by its 2D place, so a 3D place is only ever given to
 a point that has one (`POST /embeddings/coordinates3` counts the samples it leaves out), and a point may have no 3D
-place: the map had none when it arrived. Whole-image maps only.
+place: the map had none when it arrived. A patch map has one too: a patch scale's 3D layout is one for all its
+tiles, each tile's places stored under that tile's field name, with the one id on the scale's row (so a first layout
+stored tile by tile is one layout, and a whole tile deleted gives the scale a new id while another tile still has
+places). The SDK makes it; the server's own fit is for whole-image maps.
 
 **Why its own fit:** three dimensions fitted on their own keep more of each point's true neighbours near it than the
 2D layout does, and use the depth; a 3D layout grown from the 2D one keeps about as many but stays flatter. The two
@@ -88,8 +91,8 @@ exchanging them. A point with no 3D place comes with none: a 3D drawing leaves i
 placed again on the 2D map), takes the 3D place with it. A point placed on the map by the server (a new sample,
 or one placed again) gets its 3D place in the same write, from its nearest mapped neighbours that have one, by the
 rule of the 2D placement; with no such neighbour it has none until the 3D layout is made again. Deleting a whole
-field's vectors leaves the map no
-3D layout (`layout3_id` null). `layout3_id` otherwise changes when 3D places that existed are replaced, and when
+field's vectors leaves the map no 3D layout (`layout3_id` null); deleting one tile's leaves its patch scale a new
+3D layout while another tile still has places, and none when no place is left. `layout3_id` otherwise changes when 3D places that existed are replaced, and when
 places are given on a map where no point has one: that is asked of the points, not of the id, which the map still
 carries after every place was lost (its vectors replaced). A layout is of every point on the map or of none, so the
 server's own fit takes no limit on how many it fits.
@@ -186,7 +189,7 @@ selection drawn on the 3D view can be tested against the same numbers. There is 
 WebGL2 the 3D view cannot be chosen, and the switch says why.
 
 ### Scatter Data
-The scatter's points travel and are held as columns, never as an object a point. `POST /embeddings/query?format=bin` answers with a small JSON header and one typed column after another: sample ids, x, y, and, when the map is coloured by a field, that field's values (`_embeddings_binary_response`). The values are an index for each point into the header's list of the different values, each exactly as the JSON answer gives it; or, for a field the panel asks as numbers (`value_numbers`) whose every value is a number for certain, one float64 a point. One text that JavaScript and Python might read differently sends the whole column as the list again, so the panel's own rule for what counts as a number decides, as it does for a JSON answer. More than one include field and a patch map answer JSON.
+The scatter's points travel and are held as columns, never as an object a point. `POST /embeddings/query?format=bin` answers with a small JSON header and one typed column after another: sample ids, x, y, and, when the map is coloured by a field, that field's values (`_embeddings_binary_response`). The values are an index for each point into the header's list of the different values, each exactly as the JSON answer gives it; or, for a field the panel asks as numbers (`value_numbers`) whose every value is a number for certain, one float64 a point. One text that JavaScript and Python might read differently sends the whole column as the list again, so the panel's own rule for what counts as a number decides, as it does for a JSON answer. More than one include field answers JSON. A patch map answers in columns when its tiles are asked for as one (`tile_column=true`: each point's tile as an index into the header's `tiles`), and JSON otherwise, as a page loaded before that column existed expects.
 
 The panel reads the columns as typed arrays over the answer's bytes (`parseEmbeddingsBinary`) and keeps them (`frontend/lib/scatter-points.ts`); a JSON answer's rows and the points looked up for a selection become the same columns. The legend and each point's colour come from the columns by one rule (`colourStats`, `valueColours`), and `frontend/tests/scatter-points.test.cjs` holds that rule to what the panel did while it kept an object a point. At a few million points the objects were the page's memory, and a JSON answer of several hundred MB is written out by the server in one stretch during which the worker answers nothing, its health check included: past five seconds the server replaces the worker and the request is lost.
 
