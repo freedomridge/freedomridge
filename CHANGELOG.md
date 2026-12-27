@@ -4,7 +4,16 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
-## Unreleased
+## 3.5.0 (2026-12-27)
+
+Patch maps can be seen in three dimensions: the SDK makes a patch scale's 3D layout, the embeddings panel shows it, and
+a lasso there selects tiles. A bulk edit or delete first finds what its filter matches and then changes those samples,
+so its own work no longer adds any or leaves any out; and one whose filter has an empty condition is refused, where a
+tag or a set could change every sample. Uploads into a new dataset beside a large one no longer slow down as they go;
+reverts and the pages about versions no longer wait on such a dataset; and undoing a revert no longer deletes what was
+being uploaded. A lasso on a patch map answers quickly, and a layout of a very large map is made far faster with a
+graphics card. One migration, `0050`, and three bulk edits a script may hold that have to be written differently
+(Upgrade notes).
 
 ### Upgrade notes
 
@@ -330,6 +339,28 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   In a dataset of 345,600 samples that the database has analysed, "Diff vs Current" took 7.1 seconds and takes 5.1, two
   versions compared 4.2 and 2.4, and the others take what they took, 2 to 3 seconds. (The same machine, at a load
   between 3 and 8, before and now by turns; the median of three, and one run for each that took more than 20 seconds.)
+
+### Known limits
+
+- **A script that reads by a view and writes what it read still takes every sample where a condition has no value.** The
+  refusal in the upgrade notes is for bulk edits and deletes. `iter_samples(autosave=True)` over a view, or
+  `add_samples_from` one, goes by `F("score") < threshold` with a threshold of `None` as if the condition were not
+  there: every sample, or all that the rest of the filter selects. Check first that the threshold or the list is not
+  empty.
+- **Images added after a patch map was made are not on it**, in 2D or in 3D. The server places new images on
+  whole-image maps only. Make the patch scale's 2D map again, and then its 3D layout, with the SDK.
+- **A 3D layout can't be removed in the app**, only made again. It goes with its field's vectors.
+- **A mirror shows no 3D layout**, of a patch map neither: a primary's 3D layouts are not copied
+  ([FOLLOWERS.md](docs/FOLLOWERS.md)). The SDK call the panel names there is for the primary.
+- **A rename, clone or clear of a field works on the whole field.** A filter sent with one through the API is ignored,
+  and every sample that has the field is changed. The SDK's own methods send none. Likewise `sample_ids`, `metadata` and
+  `remove_metadata_keys` sent beside `updates` in a bulk set are ignored: its items alone say which samples change.
+- **A revert that brings back several hundred thousand deleted samples takes over a minute**, and one of millions can
+  reach the ten minutes a statement may take. If one times out, look at the dataset's versions before trying again: it
+  may have gone through.
+- **Straight after a new dataset's first upload, a field can show no values in the sidebar.** For some seconds the
+  server can take the dataset for empty and say so as if it knew all the field's values (seen for the media type: no
+  boxes to tick). The next statistics run puts it right; reload the page then. Nothing is wrong with the data.
 
 ## 3.4.0 (2026-12-24)
 
