@@ -281,10 +281,17 @@ def fit_reducer(vectors, fit_sample_size, method="umap", timings=None, n_compone
     with one row of ``n_components`` numbers per input row: 2 for a map's 2D layout, 3 for its 3D one,
     which is a fit of its own with the same settings. ``timings`` (a dict), if given, gets ``fit_seconds``
     and ``transform_seconds``. Shared by ``Dataset.compute_visualization`` and the scheduled map re-fit's
-    memory-capped child (``fridge.map_fit``)."""
+    memory-capped child (``fridge.map_fit``).
+
+    With a graphics card, the projection finds each left-out point's nearest fitted points by an exact
+    search on the card (``fridge.exact_neighbours``). The re-fit's child calls this inside
+    ``exact_neighbours.by_the_index()``: its memory allowance is reckoned for the fit alone, not for the
+    card's libraries beside it."""
     import time
 
     import numpy as np
+
+    from .. import exact_neighbours
 
     tqdm: Any
     try:
@@ -335,11 +342,16 @@ def fit_reducer(vectors, fit_sample_size, method="umap", timings=None, n_compone
         transform_batch = 50000
         print(f"Transforming remaining {len(remaining_indices):,} vectors...")
         pbar = tqdm(total=len(remaining_indices), desc="Transforming") if tqdm else None
-        for i in range(0, len(remaining_indices), transform_batch):
-            batch_idx = remaining_indices[i : i + transform_batch]
-            coords[batch_idx] = reducer.transform(vectors[batch_idx])
-            if pbar:
-                pbar.update(len(batch_idx))
+        # With a graphics card, each batch's nearest fitted points are found by an exact search on it and not by
+        # the index, which on a large fit is the slower of the two by far (fridge/exact_neighbours.py).
+        with exact_neighbours.searching_exactly(reducer) as search:
+            if search is not None:
+                print("  Neighbours of the left-out points: an exact search on the graphics card")
+            for i in range(0, len(remaining_indices), transform_batch):
+                batch_idx = remaining_indices[i : i + transform_batch]
+                coords[batch_idx] = reducer.transform(vectors[batch_idx])
+                if pbar:
+                    pbar.update(len(batch_idx))
         if pbar:
             pbar.close()
     if timings is not None:

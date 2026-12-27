@@ -53,7 +53,7 @@
 #
 # The steps follow ci.yml. When ci.yml changes, update them to match and set CI_YML_SHA256 to its
 # `sha256sum`; a run stops while the two disagree.
-CI_YML_SHA256=297136e601b204fd5e455d26a9887e51d75e20999f171e1e7ac1c21af57ec0a9
+CI_YML_SHA256=064bac1df2d1ebbf050ee377ca02436ca0ff71657dce99227e807c37ea9b90dc
 set -u
 
 JOBS=${2:-lint,example-tests,backend-tests,db-recovery,frontend,quality,e2e}
@@ -267,7 +267,8 @@ if want example-tests; then
   (env -u PYTHONPATH -u FRIDGE_DATA_ROOT "$CPU/python" -m pytest -p no:cacheprovider \
     examples/test_review_regressions.py -k script_help -q &&
     env -u FRIDGE_DATA_ROOT PYTHONPATH=python:. HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4 \
-      "$CPU/python" -m pytest -p no:cacheprovider examples backend/tests/test_encoders.py backend/tests/test_patch_vectors.py -q) \
+      "$CPU/python" -m pytest -p no:cacheprovider examples backend/tests/test_encoders.py backend/tests/test_patch_vectors.py \
+      backend/tests/test_exact_neighbours.py -q) \
     > "$L/example-tests.log" 2>&1
   result example-tests $? "$(tail -1 "$L/example-tests.log")"
 fi

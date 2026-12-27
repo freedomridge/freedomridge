@@ -2647,6 +2647,15 @@ dataset.compute_visualization(field_name="clip", method="pca")
 dataset.compute_visualization(field_name="clip", dims=3)
 ```
 
+A fit on a sample projects the points it left out through the fitted model, and for each of them it first finds
+the nearest fitted points. On a machine with a CUDA graphics card and PyTorch (the `cuda` extra) that search is an
+exact comparison with every fitted vector, made on the card: on a large fit the index that otherwise answers is the
+slowest part of the run by far (measured with 2.2 million fitted vectors of 512 numbers: 29 to 258 ms a point by the
+index, 0.57 ms on the card). It takes half of the card's free memory, at most 6 GB, and passes the fitted vectors
+over it in parts, so a card that is shared with a training will do. If the card has no memory to give, at the start
+or part way, the run prints why once (and warns) and goes on with the index: it does not fail. Without a card
+nothing changes, and neither does a scheduled re-fit, whose fit runs under a memory allowance of its own.
+
 `dims=3` fits a layout of its own in three dimensions, with the same settings and the same choices of
 `fit_sample_size` and `method`. It is independent of the 2D map: it does not move the map's points, and laying the
 map out again does not move it. A point is on a map by its 2D place, so the field needs its 2D map first

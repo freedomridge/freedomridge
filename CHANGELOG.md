@@ -12,6 +12,21 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   earlier release goes on calling an image "too large" when the machine was only busy, until it is upgraded; a new
   worker beside a server of an earlier release works.
 
+### Changed
+
+- **A map fitted on a sample projects the points it left out far faster on a machine with a graphics card.**
+  `compute_visualization` on a map too large to fit whole fits on a sample and projects the rest, and for each of
+  those points it first has to find the nearest fitted points. On a large fit the index that did this was the
+  slowest part of the run by far: with 2.2 million fitted vectors of 512 numbers it took 29 to 258 ms a point, about
+  two hours for every 50,000 points on all 32 threads of the machine it was measured on. With a CUDA graphics card
+  and PyTorch (the `cuda` extra) the SDK now compares each point with every fitted vector on the card, 0.57 ms a
+  point in the same measurement, and so finds the true nearest. A whole run on that map, 3.7 million points fitted
+  on 2.2 million: the 1.5 million left out were projected in 9 minutes, and landed as near their like as the fitted
+  points did. It takes half of the card's free memory, at most 6 GB, and passes the fitted vectors over it in parts,
+  so a card shared with a training will do (that run shared its card with one); a card with no memory to give is
+  said so once and the index answers from there, without failing the run. Without a card nothing changes, and a
+  scheduled re-fit keeps the index.
+
 ### Fixed
 
 - **Image metrics no longer call an image "too large for this server" because the machine was busy**
