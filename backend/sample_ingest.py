@@ -5,6 +5,7 @@ from collections import defaultdict
 from typing import Any
 
 from .api_errors import CodedHTTPException
+from .database import planned_for_any_values
 from .field_registry import (
     declared_types,
     invalidate_values,
@@ -182,10 +183,10 @@ async def insert_samples(
     query = _insert_query(array_fields, on_duplicate, replace_tags)
     written = {}
     rows = list(grouped.values())
-    # The samples insert and its row triggers never read embeddings, so a generic plan can't lock its partitions:
-    # planned per row (database.PLANNING), the triggers halved this statement's speed. The vectors below, and the
-    # pending rows whose foreign key checks embeddings, plan per statement again.
-    await connection.execute('SET LOCAL plan_cache_mode = auto')
+    # The insert's plans, its triggers' and its keys' are made for any dataset, never for the row's own (the helper says
+    # why): each object of a dataset the statistics had not seen read the whole of it twice, in its trigger and in the
+    # key that checks its image. Around each chunk, as the first ones of an installation find the table empty. The
+    # insert and its row triggers never read embeddings, so a generic plan can't lock its partitions.
     for start in range(0, len(rows), 500):
         payloads = [
             {
@@ -194,9 +195,9 @@ async def insert_samples(
             }
             for position, row in enumerate(rows[start : start + 500])
         ]
-        inserted = await connection.fetch(query, dataset_id, payloads)
+        async with planned_for_any_values(connection, 'samples'):
+            inserted = await connection.fetch(query, dataset_id, payloads)
         written.update({row['filepath']: row['id'] for row in inserted})
-    await connection.execute('SET LOCAL plan_cache_mode = DEFAULT')
     if taken_for_stored & written.keys():
         # A sample at fault read as stored, and so not judged, was written after all: the read holds no lock, and a
         # bulk delete's unit deletes samples under the shared gate. Judged now, it refuses the request, which rolls
@@ -314,16 +315,18 @@ async def insert_samples(
             vectors.append({'sample_id': sample_id, 'field_name': field, 'vector': str(vector)})
         for field, value in (payload['hashes'] or {}).items():
             hashes[len(value)].append((sample_id, field, value))
-    for start in range(0, len(vectors), 500):
-        await connection.execute(
-            """INSERT INTO embeddings (dataset_id, sample_id, field_name, vector)
-               SELECT $2, sample_id, field_name, vector::vector FROM jsonb_to_recordset($1::jsonb)
-                   AS payload(sample_id integer, field_name text, vector text)
-               ON CONFLICT (dataset_id, sample_id, field_name) DO UPDATE SET vector = EXCLUDED.vector
-               WHERE embeddings.vector IS DISTINCT FROM EXCLUDED.vector""",
-            vectors[start : start + 500],
-            dataset_id,
-        )
+    if vectors:
+        async with planned_for_any_values(connection, 'samples'):
+            for start in range(0, len(vectors), 500):
+                await connection.execute(
+                    """INSERT INTO embeddings (dataset_id, sample_id, field_name, vector)
+                       SELECT $2, sample_id, field_name, vector::vector FROM jsonb_to_recordset($1::jsonb)
+                           AS payload(sample_id integer, field_name text, vector text)
+                       ON CONFLICT (dataset_id, sample_id, field_name) DO UPDATE SET vector = EXCLUDED.vector
+                       WHERE embeddings.vector IS DISTINCT FROM EXCLUDED.vector""",
+                    vectors[start : start + 500],
+                    dataset_id,
+                )
     for length, values in hashes.items():
         await connection.executemany(hash_upsert_sql(length), values)
     sample_ids = (

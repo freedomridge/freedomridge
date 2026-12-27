@@ -407,22 +407,47 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- The objects of its datasets waiting for an image this statement inserted: one statement, which probes
--- idx_samples_parent_id once per inserted image (by the id's digits, leading zeros trimmed, as the object's own trigger
--- reads them), so an insert with none waiting writes nothing. An object of another dataset that names the new
--- id is never written: that write would pass its dataset's guards, and a dataset being deleted would refuse this
--- insert. The ids go in as one array, so the plan doesn't depend on the insert's size: the planner has no statistics
--- on the JSON expression (it doesn't use a partial index's), and a join planned on that guess sorted every object for
--- a 500-image insert. With the array it probes the index for 1, 500 and 50,000 rows, with images or objects the most
--- of the table, planned generic or custom. Each object's own trigger (samples_set_parent) then checks its image's
--- dataset and kind.
+-- The objects of its datasets waiting for an image this statement inserted: read by the image they wait for, whatever
+-- the planner knows of the table. A dataset is first asked whether any object waits in it (idx_samples_unlinked_objects
+-- answers with one entry, or none), so an insert with none waiting reads a few blocks and writes nothing. Where one
+-- does, each new image is looked up in idx_samples_parent_id by its id's digits (leading zeros trimmed, as the object's
+-- own trigger reads them). An object of another dataset that names the new id is never written: that write would pass
+-- its dataset's guards, and a dataset being deleted would refuse this insert.
+-- Each part is written so that no other index, and no scan of the table, looks cheaper to the planner. Until an ANALYZE
+-- has seen the waiting objects it guesses there is one, and with the dataset or "still waiting" beside the id's digits
+-- it reads every waiting object of the dataset for each insert: OFFSET 0 keeps the two out of the lookup. Once it
+-- knows the table it guesses that many wait, and to find any one of them it scans the table: BETWEEN with ORDER BY
+-- asks in an order only an index has. The ids to write come as an array made while the statement runs, which it takes
+-- for a short one, so they are read by the primary key. EXECUTE plans both for the table as it is, where a plan kept
+-- from an empty table would stay.
+-- What it writes is the image's id, the number the object names. An object another session changed after it was found
+-- is left if it has an image now, and gets no number if it names none; its own trigger (samples_set_parent) then
+-- derives the value as for any write, and checks the image's dataset and kind.
 CREATE OR REPLACE FUNCTION samples_link_new_children() RETURNS trigger AS $$
+DECLARE
+    target INTEGER;
+    waits BOOLEAN;
 BEGIN
-    UPDATE samples SET parent_id = (metadata->>'parent_id')::integer
-     WHERE ltrim(metadata->>'parent_id', '0')
-           = ANY (ARRAY(SELECT id::text FROM parent_new_rows WHERE media_type <> 'object'))
-       AND media_type = 'object' AND parent_id IS NULL
-       AND dataset_id IN (SELECT dataset_id FROM parent_new_rows WHERE media_type <> 'object');
+    FOR target IN SELECT DISTINCT dataset_id FROM parent_new_rows WHERE media_type <> 'object' LOOP
+        EXECUTE $q$
+            SELECT TRUE FROM samples
+             WHERE dataset_id BETWEEN $1 AND $1 AND media_type = 'object' AND parent_id IS NULL
+             ORDER BY dataset_id LIMIT 1$q$ INTO waits USING target;
+        CONTINUE WHEN waits IS NULL;
+        EXECUTE $q$
+            UPDATE samples SET parent_id = CASE
+                   WHEN pg_input_is_valid(ltrim(metadata->>'parent_id', '0'), 'integer')
+                   THEN ltrim(metadata->>'parent_id', '0')::integer END
+             WHERE COALESCE(parent_id, 0) = 0  -- parent_id IS NULL, as no index can answer it (an id is never 0)
+               AND id = ANY (ARRAY(
+                   SELECT named.id
+                     FROM parent_new_rows image CROSS JOIN LATERAL (
+                          SELECT o.id, o.dataset_id, o.parent_id FROM samples o
+                           WHERE ltrim(o.metadata->>'parent_id', '0') = image.id::text AND o.media_type = 'object'
+                          OFFSET 0) named
+                    WHERE image.dataset_id = $1 AND image.media_type <> 'object'
+                      AND named.dataset_id = $1 AND named.parent_id IS NULL))$q$ USING target;
+    END LOOP;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -735,9 +760,13 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- Like 056: skip empty transitions, cache singleton plans, replan bulk joins.
+-- Like 056: skip empty transitions, cache singleton plans, replan bulk joins. A pending row's key is checked in
+-- embeddings by a statement of PostgreSQL's own, which EXECUTE does not reach: planned for any dataset, as the vectors'
+-- own insert runs (database.planned_for_any_values), it locks every dataset's partition. So the rows are written under
+-- planning by value, set and put back here in the body, where the health check compares it.
 CREATE OR REPLACE FUNCTION embeddings_queue_projection() RETURNS trigger AS $$
 DECLARE
+    planning CONSTANT TEXT := current_setting('plan_cache_mode');
     changed_count INTEGER;
     changed RECORD;
     previous_vector vector;
@@ -763,13 +792,16 @@ BEGIN
             END IF;
         END IF;
         IF changed.vector IS NOT NULL THEN
+            PERFORM set_config('plan_cache_mode', 'force_custom_plan', TRUE);
             INSERT INTO embedding_projection_pending (sample_id, field_name, dataset_id)
             SELECT changed.sample_id, changed.field_name, s.dataset_id
               FROM samples s WHERE s.id = changed.sample_id
             ON CONFLICT DO NOTHING;
+            PERFORM set_config('plan_cache_mode', planning, TRUE);
         END IF;
         RETURN NULL;
     END IF;
+    PERFORM set_config('plan_cache_mode', 'force_custom_plan', TRUE);
     IF TG_OP = 'UPDATE' THEN
         EXECUTE $q$
             DELETE FROM embedding_coordinates c USING projection_new n, projection_old o
@@ -794,6 +826,7 @@ BEGIN
              WHERE n.vector IS NOT NULL
             ON CONFLICT DO NOTHING$q$;
     END IF;
+    PERFORM set_config('plan_cache_mode', planning, TRUE);
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;

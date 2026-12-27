@@ -29,7 +29,7 @@ from ..coordinates import (
     check_map_fence,
     check_map_identity,
 )
-from ..database import db
+from ..database import db, planned_for_any_values
 from ..diskspace import COORDINATE_ROW_BYTES, INGEST_ROW_BYTES, estimate_viz_rank_bytes, require_free_space
 from ..field_registry import RESERVED_METADATA_KEYS, lock_field_lifecycle, map_swap_holder, map_swap_refusal
 from ..index_jobs import ann_index_name
@@ -65,8 +65,12 @@ async def _valid_sample_ids(dataset_id: int, sample_ids: list) -> set:
     """
     if not sample_ids:
         return set()
+    # Each by its id, and the dataset checked on the row found (OFFSET 0 keeps it out of the lookup): one that samples'
+    # statistics have not seen counts as one row, and with it in the lookup this read that whole dataset.
     rows = await db.fetch(
-        "SELECT id FROM samples WHERE dataset_id = $1 AND id = ANY($2)",
+        """SELECT found.id FROM unnest($2::int[]) AS asked
+           CROSS JOIN LATERAL (SELECT id, dataset_id FROM samples WHERE id = asked OFFSET 0) AS found
+           WHERE found.dataset_id = $1""",
         dataset_id,
         list({int(s) for s in sample_ids}),
     )
@@ -406,7 +410,8 @@ async def upload_patch_embeddings(
     """
 
     try:
-        await db.pool.executemany(query, values)
+        async with db.pool.acquire() as conn, conn.transaction(), planned_for_any_values(conn, 'samples'):
+            await conn.executemany(query, values)
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
@@ -470,7 +475,8 @@ async def upload_embeddings(
             # held by a map re-fit's re-rank for minutes. Refuse after a few seconds (409, retried by the
             # SDK until the re-fit's end) rather than hold the request and a pooled connection meanwhile.
             await conn.execute(f"SET LOCAL lock_timeout = '{WRITE_LOCK_SECONDS}s'")
-            await conn.executemany(query, values)
+            async with planned_for_any_values(conn, 'samples'):
+                await conn.executemany(query, values)
     except HTTPException:
         raise
     except asyncpg.LockNotAvailableError:

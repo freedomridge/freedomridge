@@ -102,12 +102,30 @@ END;
 $$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION samples_link_new_children() RETURNS trigger AS $$
+DECLARE
+    target INTEGER;
+    waits BOOLEAN;
 BEGIN
-    UPDATE samples SET parent_id = (metadata->>'parent_id')::integer
-     WHERE ltrim(metadata->>'parent_id', '0')
-           = ANY (ARRAY(SELECT id::text FROM parent_new_rows WHERE media_type <> 'object'))
-       AND media_type = 'object' AND parent_id IS NULL
-       AND dataset_id IN (SELECT dataset_id FROM parent_new_rows WHERE media_type <> 'object');
+    FOR target IN SELECT DISTINCT dataset_id FROM parent_new_rows WHERE media_type <> 'object' LOOP
+        EXECUTE $q$
+            SELECT TRUE FROM samples
+             WHERE dataset_id BETWEEN $1 AND $1 AND media_type = 'object' AND parent_id IS NULL
+             ORDER BY dataset_id LIMIT 1$q$ INTO waits USING target;
+        CONTINUE WHEN waits IS NULL;
+        EXECUTE $q$
+            UPDATE samples SET parent_id = CASE
+                   WHEN pg_input_is_valid(ltrim(metadata->>'parent_id', '0'), 'integer')
+                   THEN ltrim(metadata->>'parent_id', '0')::integer END
+             WHERE COALESCE(parent_id, 0) = 0  -- parent_id IS NULL, as no index can answer it (an id is never 0)
+               AND id = ANY (ARRAY(
+                   SELECT named.id
+                     FROM parent_new_rows image CROSS JOIN LATERAL (
+                          SELECT o.id, o.dataset_id, o.parent_id FROM samples o
+                           WHERE ltrim(o.metadata->>'parent_id', '0') = image.id::text AND o.media_type = 'object'
+                          OFFSET 0) named
+                    WHERE image.dataset_id = $1 AND image.media_type <> 'object'
+                      AND named.dataset_id = $1 AND named.parent_id IS NULL))$q$ USING target;
+    END LOOP;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -263,6 +281,7 @@ $$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION embeddings_queue_projection() RETURNS trigger AS $$
 DECLARE
+    planning CONSTANT TEXT := current_setting('plan_cache_mode');
     changed_count INTEGER;
     changed RECORD;
     previous_vector vector;
@@ -288,13 +307,16 @@ BEGIN
             END IF;
         END IF;
         IF changed.vector IS NOT NULL THEN
+            PERFORM set_config('plan_cache_mode', 'force_custom_plan', TRUE);
             INSERT INTO embedding_projection_pending (sample_id, field_name, dataset_id)
             SELECT changed.sample_id, changed.field_name, s.dataset_id
               FROM samples s WHERE s.id = changed.sample_id
             ON CONFLICT DO NOTHING;
+            PERFORM set_config('plan_cache_mode', planning, TRUE);
         END IF;
         RETURN NULL;
     END IF;
+    PERFORM set_config('plan_cache_mode', 'force_custom_plan', TRUE);
     IF TG_OP = 'UPDATE' THEN
         EXECUTE $q$
             DELETE FROM embedding_coordinates c USING projection_new n, projection_old o
@@ -319,6 +341,7 @@ BEGIN
              WHERE n.vector IS NOT NULL
             ON CONFLICT DO NOTHING$q$;
     END IF;
+    PERFORM set_config('plan_cache_mode', planning, TRUE);
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;

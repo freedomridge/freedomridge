@@ -150,7 +150,7 @@ async def copy_samples(conn: asyncpg.Connection, src: int, dest: int, batch_size
 
 
 async def run(args) -> None:
-    from backend.database import PLANNING, init_connection
+    from backend.database import PLANNING, init_connection, planned_for_any_values
 
     conn = await asyncpg.connect(DATABASE_URL, server_settings=PLANNING)
     try:
@@ -184,25 +184,25 @@ async def run(args) -> None:
         inserted = await copy_samples(conn, src, dest)
         print(f"object rows inserted into dataset {dest}: {inserted}")
 
-        # 2. Re-home the per-object vectors (matched by the unique filepath). No recompute.
-        emb = await conn.fetchval(
-            """
-            WITH ins AS (
-                INSERT INTO embeddings (dataset_id, sample_id, field_name, vector)
-                SELECT $2, newobj.id, $3, e.vector
-                FROM samples newobj
-                JOIN samples crop ON crop.dataset_id = $1 AND crop.filepath = newobj.filepath
-                JOIN embeddings e ON e.dataset_id = $1 AND e.sample_id = crop.id AND e.field_name = $3
-                WHERE newobj.dataset_id = $2 AND newobj.media_type = 'object'
-                ON CONFLICT (dataset_id, sample_id, field_name) DO NOTHING
-                RETURNING 1
+        # 2. Re-home the per-object vectors (matched by the unique filepath). No recompute. Its text names the datasets
+        # by their numbers: as parameters, planned for any dataset, they would lock every dataset's vectors.
+        async with conn.transaction(), planned_for_any_values(conn, 'samples'):
+            emb = await conn.fetchval(
+                f"""
+                WITH ins AS (
+                    INSERT INTO embeddings (dataset_id, sample_id, field_name, vector)
+                    SELECT {int(dest)}, newobj.id, $1, e.vector
+                    FROM samples newobj
+                    JOIN samples crop ON crop.dataset_id = {int(src)} AND crop.filepath = newobj.filepath
+                    JOIN embeddings e ON e.dataset_id = {int(src)} AND e.sample_id = crop.id AND e.field_name = $1
+                    WHERE newobj.dataset_id = {int(dest)} AND newobj.media_type = 'object'
+                    ON CONFLICT (dataset_id, sample_id, field_name) DO NOTHING
+                    RETURNING 1
+                )
+                SELECT count(*) FROM ins
+                """,
+                args.field,
             )
-            SELECT count(*) FROM ins
-            """,
-            src,
-            dest,
-            args.field,
-        )
         print(f"object embeddings ('{args.field}') re-homed: {emb}")
 
         total_obj = await conn.fetchval(

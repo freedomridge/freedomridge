@@ -206,14 +206,16 @@ REFUSING = {
 
 def _reaches_the_write(state, what, n=200):
     """True when the endpoint got past the gate to its write (the embedding endpoints wrap a write
-    error in a 500 "Database error: ..."; the vector upload opens its write transaction first)."""
+    error in a 500 "Database error: ..."; the vector upload opens its write transaction first, and both ask how the
+    session plans before the insert)."""
     try:
         asyncio.run(_call(state, what, n))
     except Reached:
         return True
     except HTTPException as e:
         detail = str(e.detail)
-        return e.status_code == 500 and detail in ("Database error: executemany", "Database error: transaction")
+        wrapped = ("Database error: executemany", "Database error: transaction", "Database error: fetchrow")
+        return e.status_code == 500 and detail in wrapped
     return False
 
 

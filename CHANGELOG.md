@@ -27,6 +27,22 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   its limit, with the processor time it had used. The processor time is read on Linux; a worker on another platform
   judges by the clock, as before. If you go back to the earlier release while a run is under way, it ignores the count
   of images short of time.
+- **Uploading a new dataset beside others no longer slows down as it goes.** For each vector the database checks that
+  its sample is there. In a dataset its statistics had not seen yet, as a new one is until the database next analyses
+  the table by itself, it took an index that made each check read the whole dataset. Now each check reads the one
+  sample. 100,000 images with a vector of 512 values each, 32 a request, into a new dataset beside a million samples
+  took 367 seconds and now take 46; the last thousand vectors took 7.1 seconds and now take 0.46 (a test machine with 32
+  processor threads and a load between 2 and 4; once each, not in turns). The loss grew with the square of the upload:
+  three times the images is nine times the loss, so 300,000 images would have lost about 48 minutes (reckoned from that
+  run, not measured). It was the same whichever way vectors arrive: with their samples, by `client.upload_embeddings`,
+  as patch vectors, by a patch import, and in a mirror's copy.
+  The first upload of objects into a new installation had the same fault: for 8,848 objects, sent as the importers send
+  them, the database read 89.5 million rows of samples and now reads 266,000. So had images that arrive after the
+  objects that name them: each request read every waiting object of the dataset, and now reads those that wait for its
+  own images.
+  A mirror of a dataset with objects had it as well, in an installation that already holds other data: each object read
+  the new copy as far as it had come, up to 498 million rows for 10,000 images with 20,000 objects, and a large mirror
+  could stop at the time limit of a step.
 
 ## 3.4.0 (2026-12-24)
 

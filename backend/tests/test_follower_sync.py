@@ -1059,6 +1059,9 @@ async def test_a_vector_field_clash_says_which_field_and_why(monkeypatch):
         async def fetchval(self, sql, *args):
             return []  # no field of this instance's under that name
 
+        async def fetchrow(self, sql, *args):
+            return {'planning': 'auto', 'keeps_plans': True}  # how the session plans (planned_for_any_values)
+
     monkeypatch.setattr(follower_sync, 'require_free_space', AsyncMock())
     monkeypatch.setattr(follower_sync, 'clear_placement', AsyncMock())
     with pytest.raises(follower_sync.MirrorFieldClash) as clash:
