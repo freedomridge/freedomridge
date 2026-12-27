@@ -9,8 +9,12 @@ It computes as the server does (backend/image_metrics.py): the eight numbers of 
 (fridge.image_metrics_compute), in a pool of processes, as many as the machine has CPUs, at the lowest priority. A
 sample whose computing takes a process down (a crash, the out-of-memory killer, a MemoryError) makes the pool's
 samples compute each alone, in a process of its own whose ending is read: a memory error or a kill the worker did not
-send is too large (memory), one ended for time is too large (time), any other ending could not be decoded. An image
-that outlasts ``image_seconds`` in the pool is too large (time).
+send is too large (memory), any other ending could not be decoded. An image that outlasts ``image_seconds`` in the pool
+is computed alone too, where its process, and so the processor time it used, is known: ended at its limit there, it is
+too large (time) only if its computing used the time (image_metrics_compute.used_its_time). Otherwise it was starved:
+this machine was busy. The worker has no word for that to the server: it begins no more samples and its answer ends
+just before that image, so the next unit begins with it; and a unit whose first image is starved is given back, for the
+server to compute. On a platform that gives no such reading, past its limit in the pool is too large (time) at once.
 
 Memory is this machine's own: the most (``memory_most``: its memory less a fifth, never more than its container's
 limit) and free now (``memory_free``: what is available less a fifth), read at each admission. An object's bytes are
@@ -25,8 +29,9 @@ can't be reached every sample of that host is read so. Storage failing as a whol
 second token-expired answer) is not a sample's outcome: the unit is reported as a failure that may pass, and the
 server computes it. A link is never printed, stored or sent: error texts are cleaned of addresses (``clean``).
 
-Tests stand in ``memory_most``, ``memory_free``, ``compute_step`` and ``alone_step`` (looked up each time they are
-used) and set ``LINK_CONNECT_SECONDS``."""
+Tests stand in ``memory_most``, ``memory_free``, ``compute_step`` and ``alone_step``, and image_metrics_compute's
+``processor_seconds`` and ``can_read_processor_seconds`` (looked up each time they are used), and set
+``LINK_CONNECT_SECONDS``."""
 
 import json
 import multiprocessing
@@ -155,6 +160,10 @@ class StorageWhole(Exception):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+class Starved(Exception):
+    """The unit's first sample reached its limit without its computing using the time: there is nothing to answer."""
 
 
 class _Stopped(Exception):
@@ -325,6 +334,7 @@ class _Unit:
         # "unreachable"; after it nothing waits for the host.
         self.hosts: dict[str, str] = {}
         self.hosts_changed = threading.Condition()
+        self.starved: list[int] = []  # the samples that reached their limit without their computing using the time
         self.http = requests.Session()  # for links: it carries no token of this server
         self.stopped = threading.Event()
         from PIL import Image
@@ -338,19 +348,21 @@ class _Unit:
     # The unit ---------------------------------------------------------------------------------------------------
 
     def run(self) -> dict:
-        """The answer: the ids begun in the time box, in order, each with its entry. Raises StorageWhole,
-        WorkerLeaseLost, _Stopped, or another sample's error."""
+        """The answer: the ids begun in the time box, in order, each with its entry, up to the first that was starved.
+        Raises Starved where that is the unit's first, StorageWhole, WorkerLeaseLost, _Stopped, or another sample's
+        error."""
         begun: dict[int, Any] = {}
         ahead = threading.Semaphore(_cpus() + 2)  # read ahead of the computing
         started = time.monotonic()
         threads = ThreadPoolExecutor(max_workers=_cpus() + 2, thread_name_prefix="fridge-image-metrics")
 
         def turn() -> bool:
-            """A place to begin the next sample; False once the unit stops (ended, or a sample failed it)."""
+            """A place to begin the next sample; False once the unit stops (ended, or a sample failed it or was
+            starved)."""
             while not ahead.acquire(timeout=0.25):
-                if self.ended or _failed(begun):
+                if self.ended or self.starved or _failed(begun):
                     return False
-            if self.ended or _failed(begun):
+            if self.ended or self.starved or _failed(begun):
                 ahead.release()
                 return False
             return True
@@ -383,6 +395,11 @@ class _Unit:
         finally:
             threads.shutdown(wait=True)
             self.http.close()
+        if self.starved:  # not answered, nor what was begun after it: the next unit begins with it
+            first_starved = min(self.starved)
+            begun = {sample_id: future for sample_id, future in begun.items() if sample_id < first_starved}
+            if not begun:
+                raise Starved(f"the computing of sample {first_starved} got too little processor time on this machine")
         through = max(begun)
         return {"through": through, "samples": {str(sample_id): begun[sample_id].result() for sample_id in begun}}
 
@@ -420,7 +437,7 @@ class _Unit:
         if isinstance(data, dict):
             return data
         length = len(data) if length is None else length
-        header = self._computed("header", data, None, length)
+        header = self._computed(sample_id, "header", data, None, length)
         if isinstance(header, dict):
             return header
         width, height = header[1]
@@ -445,31 +462,49 @@ class _Unit:
                 return data
         else:
             held[0] = whole
-        computed = self._computed("compute", data, pixels, length)
+        computed = self._computed(sample_id, "compute", data, pixels, length)
         return computed if isinstance(computed, dict) else {"computed": computed[1]}
 
-    def _computed(self, step: str, data: bytes, pixels: Optional[int], length: int) -> Any:
-        """The step's answer ('ok', value), or the sample's outcome: in the pool, or alone after a process was lost
-        (a too-long image in the pool is too large for time, as it had its whole time)."""
+    def _computed(self, sample_id: int, step: str, data: bytes, pixels: Optional[int], length: int) -> Any:
+        """The step's answer ('ok', value), or the sample's outcome: in the pool, or alone after a process was lost or
+        the sample reached its limit in the pool, where the processor time it used is not known. (Where this platform
+        gives no such time, the pool's limit decides, as there is nothing more to learn alone.) A starved sample's
+        outcome is {}, which is never sent."""
         function = image_metrics_compute.header if step == "header" else compute_step
         answer = self._pooled(function, data)
-        if answer == "lost":
+        if answer == "limit" and not image_metrics_compute.can_read_processor_seconds():
+            answer = ("limit", None)
+        elif answer in ("lost", "limit"):
+            if answer == "limit":
+                self._say_limit(sample_id, "what it used is not known beside the others, so it is computed alone")
             answer = self._alone(step, data)
-        elif answer == "time":
-            answer = ("ended", "time")
         status, value = answer
         if status == "ok":
             return answer
         if status == "error":
             known = ("unidentified", "missing", "refused", "undecodable")
             return _not_read(value if value in known else "undecodable")
+        if status == "limit":
+            no_reading = "there is no reading of the processor time it used"
+            self._say_limit(sample_id, no_reading if value is None else f"it had used {value:.2f} s of processor time")
+            if image_metrics_compute.used_its_time(value, self.image_seconds):
+                return _too_large("time", pixels, length)
+            self.starved.append(sample_id)
+            return {}
         if status == "memory" or value == "kill":
             return _too_large("memory", pixels, length)
-        if value == "time":
-            return _too_large("time", pixels, length)
         return _not_read("undecodable")
 
+    def _say_limit(self, sample_id: int, said: str) -> None:
+        """The only record of what an image that reached its limit had used."""
+        print(
+            f"Job {self.job_id}: sample {sample_id} reached its limit of {self.image_seconds:g} s: {said}",
+            file=sys.stderr,
+        )
+
     def _pooled(self, function: Callable, data: bytes) -> Any:
+        """The step's answer from the pool, 'lost' where a process of the pool was lost, or 'limit' where the step
+        reached its limit."""
         with self.slots:
             pool = _processes()
             try:
@@ -487,21 +522,21 @@ class _Unit:
                 except FutureTimeout:
                     if time.monotonic() >= ends:  # the pool's processes are ended: the others go alone
                         end_processes(pool)
-                        return "time"
+                        return "limit"
                 except (BrokenProcessPool, MemoryError, CancelledError):
                     end_processes(pool)
                     return "lost"
 
     def _alone(self, step: str, data: bytes) -> tuple:
-        """One step in a process of its own whose ending is read: its answer, or ('ended', 'time' | 'kill' |
-        'crash')."""
+        """One step in a process of its own whose ending is read: its answer, ('ended', 'kill' | 'crash') where it gave
+        none, or ('limit', the processor time it had used or None) where it reached its limit and was ended here."""
         with self.slots:
             context = _context()
             receiving, sending = context.Pipe(duplex=False)
             process = context.Process(target=alone_step, args=(sending, step, data), daemon=True)
             process.start()
             sending.close()
-            answer, ended_here = None, False
+            answer: Any = None
             ends = time.monotonic() + self.image_seconds
             try:
                 while answer is None:
@@ -515,9 +550,12 @@ class _Unit:
                     elif not process.is_alive():
                         break
                     elif time.monotonic() >= ends:
-                        ended_here = True
+                        able = image_metrics_compute.can_read_processor_seconds()
+                        used = image_metrics_compute.processor_seconds(process.pid) if able else None
+                        if able and used is None and time.monotonic() < ends + 30:
+                            continue  # it ended by itself just now: its ending is read as any other's
+                        answer = ("limit", used)
                         process.kill()
-                        break
                 process.join(30)
             finally:
                 if process.is_alive():
@@ -525,8 +563,6 @@ class _Unit:
                 receiving.close()
         if answer is not None:
             return answer
-        if ended_here:
-            return ("ended", "time")
         return ("ended", "kill" if process.exitcode == -getattr(signal, "SIGKILL", 9) else "crash")
 
     # Reading ----------------------------------------------------------------------------------------------------
@@ -707,7 +743,8 @@ def _rank(error: BaseException) -> int:
 
 def compute_unit(client, worker_id: str, job: dict, folder: Path, lease, retrying) -> None:
     """A claimed unit: its file, its samples computed, the answer uploaded and completed. Storage failing as a whole,
-    or anything else that ends the unit, is reported as a failure that may pass (the server computes the unit); a lost
+    or anything else that ends the unit, is reported as a failure that may pass (the server computes the unit); a unit
+    whose first image is starved is given back, which counts no failed try and hands it to the server too; a lost
     lease stops without reporting; a cancel gives the job back. An answer the server refuses (422) is not followed by
     a failure, and an answer refused at upload (413) is never completed: it is reported as a failure."""
     job_id, lease_token = job["id"], job["lease_token"]
@@ -723,6 +760,10 @@ def compute_unit(client, worker_id: str, job: dict, folder: Path, lease, retryin
         answer = _Unit(client, worker_id, job, unit, lease).run()
     except StorageWhole as whole:
         return fail("StorageUnavailable", f"storage did not answer as it should ({whole.code}); the server computes it")
+    except Starved as starved:
+        print(f"Job {job_id}: {starved}; given back, the server computes it", file=sys.stderr)
+        retrying(lease, client.release_worker_job, worker_id, job_id, lease_token)
+        return
     except _Stopped:
         answer = None
     except (WorkerLeaseLost, KeyboardInterrupt):

@@ -4,6 +4,30 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## Unreleased
+
+### Upgrade notes
+
+- **Upgrade the compute workers too** (`python -m fridge.worker`), in either order with the server. A worker of an
+  earlier release goes on calling an image "too large" when the machine was only busy, until it is upgraded; a new
+  worker beside a server of an earlier release works.
+
+### Fixed
+
+- **Image metrics no longer call an image "too large for this server" because the machine was busy**
+  ([DATASET_MANAGEMENT.md](docs/DATASET_MANAGEMENT.md#image-metrics)). An image has 110 seconds, on the clock, and is
+  computed at the lowest CPU priority, so beside other work a small image could run out of time having computed almost
+  nothing: on one CPU of a test machine an 8-megapixel photo needs 0.2 seconds of processor time, and took 15 seconds
+  beside one busy process and 46 beside three. Now an image is too large for time only when its computing used at least
+  three quarters of the limit on a processor. One that ran out of time without using it, or whose file came too slowly
+  from storage, is counted on its own as short of time (`short_of_time` in the run's result, with the first twenty
+  named, and "ran out of time before they were computed" in the Image metrics tab) and is left without numbers, so a
+  later run tries it again. A compute worker no longer calls such an image too large either: it leaves it to the server
+  (see the upgrade note above). The job runner's log and the worker's output now have a line for each image that reaches
+  its limit, with the processor time it had used. The processor time is read on Linux; a worker on another platform
+  judges by the clock, as before. If you go back to the earlier release while a run is under way, it ignores the count
+  of images short of time.
+
 ## 3.4.0 (2026-12-24)
 
 The embeddings map can be seen in three dimensions. A map's 3D layout is made in the panel or with the SDK beside its

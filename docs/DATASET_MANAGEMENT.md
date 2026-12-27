@@ -377,16 +377,16 @@ started = requests.post(f"{API_URL}/datasets/{dataset_id}/image-metrics", header
   clones onto one of the eight (409 `field_job_unfinished`, with `job_id`). While a run is unfinished, a rename or a
   clear of one of the eight fields, or a rename or clone onto one, is refused the other way (409
   `image_metrics_running`: cancel the run or wait).
-- A file that turns out to be no image, cannot be read, or is too large for the server is left alone and counted;
-  it never stops the run. An image whose computing takes its process down (a decoder's crash, the out-of-memory
-  killer, a MemoryError) or outlasts a step of the job fails that step's try, which names the images then being
-  computed; the next step computes each of them alone, first, in a process of its own, and one that fails again
-  alone is counted: too large (`reason` `memory` for a MemoryError or a kill, `time` for running out of time), or
-  `undecodable` for any other ending. Each such image costs one failed try, and the step after it is saved, which
-  starts the count of tries again, so however many a dataset holds they never fail the run. Storage that does not answer (connection errors, 5xx, throttling, credentials, or
-  every read of a step refused alike) is tried again, and fails the run only after the job's tries, saying what
-  storage answered. A field of the eight given another type while the run goes on fails it with the 422's answer
-  (what it wrote before stays).
+- A file that turns out to be no image, cannot be read, or is too large for the server is left alone and counted; it
+  never stops the run. An image whose computing takes its process down (a decoder's crash, the out-of-memory killer, a
+  MemoryError) or outlasts a step of the job fails that step's try, which names the images then being computed; the next
+  step computes each of them alone, first, in a process of its own, and one that fails again alone is counted: too large
+  (`reason` `memory` for a MemoryError or a kill, `time` for running out of time), short of time (below), or
+  `undecodable` for any other ending. Each such image costs one failed try, and the step after it is saved, which starts
+  the count of tries again, so however many a dataset holds they never fail the run. Storage that does not answer
+  (connection errors, 5xx, throttling, credentials, or every read of a step refused alike) is tried again, and fails the
+  run only after the job's tries, saying what storage answered. A field of the eight given another type while the run
+  goes on fails it with the 422's answer (what it wrote before stays).
 - Memory: each image is judged by what it needs by itself (26 bytes a pixel, and twice an `s3://` object's length)
   against two numbers: the most the job runner can have (the machine's memory less a fifth, and never more than its
   container limit) and what is free now. More than the most: too large for this server, at once. More than is free
@@ -397,22 +397,39 @@ started = requests.post(f"{API_URL}/datasets/{dataset_id}/image-metrics", header
   minutes an image, not counting time while a map fit runs on this server; then the image is counted
   `short_of_memory` and the run goes on with the next. A later run may take those images when the server is less
   busy or the job runner has more memory ([Docker deployment](DOCKER_DEPLOYMENT.md#cpu-and-memory)).
+- Time: an image has a limit on the clock (110 seconds), and it is computed at the lowest CPU priority, so on a busy
+  machine a small image can reach the limit having computed almost nothing. Two outcomes tell that apart:
+  - **Too large, for time** (`too_large` with `reason` `time`): its computing used the time, three quarters of the limit
+    or more on a processor. The image really is too slow for this server.
+  - **Short of time** (`short_of_time`): it ran out of time without using it. Other work had the processor, or its file
+    came slowly from storage (a read that runs out is short of time too). It is left without numbers, so a later run
+    tries it again, as it does every image that lacks them. Run it again when the machine is less busy, or give the job
+    runner a processor of its own.
+
+  The processor time is read on Linux; on another platform (a compute worker may run on one) every image past its limit
+  is too large for time. An image that really is too slow is short of time on every run, never too large, where the
+  machine never gives its computing three quarters of a processor (it is always busy, or a container has less CPU than
+  it has CPUs); so is one whose read or computing waits for ever (a dead network disk). The job runner's log, or the
+  compute worker's output, has one line each time an image reaches its limit, with its id, the processor time it had
+  used and the limit. If the server is taken back to an earlier release while a run is under way, that release ignores
+  the count of images short of time.
 - The result: `computed`, `had_numbers`, `holds_something_else`, `not_an_image`, `too_large`, `short_of_memory`,
-  `could_not_be_read` (an object of counts: `missing`, `refused`, `remote_path`, `not_allowed`, `size_guard`,
-  `undecodable`), `gone`, `video_or_audio`, `named` and `ranges`. Each of the run's samples counts once, by the first
-  of: gone, too large, could not be read where the header shows it (`size_guard`), short of memory, could not be read
-  otherwise, not an image, holds something else, computed, had the numbers. `gone` is net: the run's samples less those it found, which a version restore during the run can bring
-  back (the total then grows to what it found). `named` gives, for `holds_something_else`, `not_an_image`,
-  `too_large`, `short_of_memory` and `could_not_be_read`, the twenty lowest ids with their `filepath` and `keys`;
-  `pixels` or `bytes` (the file's length, where the header was not read: an object too large to read, one whose read
-  ran out of time, or a header that was what failed; `null` where storage never gave the length) with a `reason`
-  (`memory` or `time`); `needed` and `free` (bytes: what the image needed by itself, and what was free when its wait
-  ran out) with `pixels`, or `bytes` where it waited for an object's bytes; or `cause`. An `s3://` object whose bytes
-  alone are more than the server's budget is not read at all. `ranges` is `"ready"`, or `"next_pass"` when the
-  statistics pass that shows the new ranges had not come within two minutes of the last write. While it runs, the
-  job's progress is the samples examined of the run's samples (an image waiting for memory is not counted while it
-  waits, nor those after it). The samples it could not compute are the ones that
-  lack `brightness` afterwards.
+  `short_of_time` (missing in the result of a run that ended before it was counted: 0), `could_not_be_read` (an object
+  of counts: `missing`, `refused`, `remote_path`, `not_allowed`, `size_guard`, `undecodable`), `gone`, `video_or_audio`,
+  `named` and `ranges`. Each of the run's samples counts once, by the first of: gone, too large, could not be read where
+  the header shows it (`size_guard`), short of memory, short of time, could not be read otherwise, not an image, holds
+  something else, computed, had the numbers. `gone` is net: the run's samples less those it found, which a version
+  restore during the run can bring back (the total then grows to what it found). `named` gives, for
+  `holds_something_else`, `not_an_image`, `too_large`, `short_of_memory`, `short_of_time` and `could_not_be_read`, the
+  twenty lowest ids with their `filepath` and `keys`; `pixels` or `bytes` (the file's length, where the header was not
+  read: an object too large to read, one whose read ran out of time, or a header that was what failed; `null` where
+  storage never gave the length), for a too large one with a `reason` (`memory` or `time`); `needed` and `free` (bytes:
+  what the image needed by itself, and what was free when its wait ran out) with `pixels`, or `bytes` where it waited
+  for an object's bytes; or `cause`. An `s3://` object whose bytes alone are more than the server's budget is not read
+  at all. `ranges` is `"ready"`, or `"next_pass"` when the statistics pass that shows the new ranges had not come within
+  two minutes of the last write. While it runs, the job's progress is the samples examined of the run's samples (an
+  image waiting for memory is not counted while it waits, nor those after it). The samples it could not compute are the
+  ones that lack `brightness` afterwards.
 - It runs in a job lane of its own (`background`), so the dataset's bulk edits, index builds, statistics and map
   placement go on beside it, and computes at the lowest CPU priority within a memory budget
   ([Docker deployment](DOCKER_DEPLOYMENT.md#image-metrics)).

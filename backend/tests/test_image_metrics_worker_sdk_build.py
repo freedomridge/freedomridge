@@ -353,9 +353,10 @@ def test_a_lost_process_makes_the_pools_samples_compute_alone_and_each_ending_is
 
 
 def test_an_image_past_its_time_is_too_large_for_time(regions_world, sdk):
-    """The 27x11 image's computing outlasts the unit's `image_seconds` (2 seconds here) in the pool: it is too large
-    for time, with its pixels, and the unit's other image is computed. The computing processes the unit uses are
-    started first, so the 2 seconds hold the images' own steps and not a process's start or a first import."""
+    """The 27x11 image's computing outlasts the unit's `image_seconds` (2 seconds here) in the pool and alone, and used
+    the time (what it used is stood in: the stand-in sleeps): it is too large for time, with its pixels, and the unit's
+    other image is computed. The computing processes the unit uses are started first, so the 2 seconds hold the images'
+    own steps and not a process's start or a first import."""
 
     async def scenario(r):
         await built.world(r, 0)
@@ -365,6 +366,8 @@ def test_an_image_past_its_time_is_too_large_for_time(regions_world, sdk):
         await built.sample(r, 'short.png')
         r.monkeypatch.setattr(image_metrics, 'unit_deadline', lambda: 2.0)  # the unit's image_seconds
         r.monkeypatch.setattr(image_metrics_worker, 'compute_step', stand_ins.hangs_27x11)
+        r.monkeypatch.setattr(image_metrics_worker, 'alone_step', stand_ins.alone_hangs_27x11)
+        r.monkeypatch.setattr(image_metrics_compute, 'processor_seconds', lambda pid: 2.0)
         await asyncio.to_thread(computing_processes_started, r.folder / 'started', png((8, 8)))
         client = await sdk.make(r)
         worker_id = await register(client)

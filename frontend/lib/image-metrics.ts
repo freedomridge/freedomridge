@@ -23,7 +23,9 @@ export function memoryWait(message: string | null | undefined): string | null {
 /** What a run that ended did, from its result (4.3): how many it computed, and how many it left alone and why. */
 export function runSummary(result: ImageMetricsResult): string {
     const unread = Object.values(result.could_not_be_read).reduce((sum, count) => sum + count, 0);
-    const left = result.holds_something_else + result.not_an_image + result.too_large + result.short_of_memory + unread;
+    const shortOfTime = result.short_of_time ?? 0;
+    const left = result.holds_something_else + result.not_an_image + result.too_large + result.short_of_memory
+        + shortOfTime + unread;
     const parts: string[] = [];
     if (result.holds_something_else) {
         parts.push(`${result.holds_something_else.toLocaleString()} hold something other than a number in a metric field (left as it is)`);
@@ -34,6 +36,11 @@ export function runSummary(result: ImageMetricsResult): string {
         // Contract 10.1: it promises only that a later run may take them, not that starting again will.
         parts.push(`${result.short_of_memory.toLocaleString()} waited, but there was not enough free memory for them `
             + '(a later run may take them when the server is less busy or the job runner has more memory)');
+    }
+    if (shortOfTime) {
+        // No promise here either: where the machine stays busy, or the file never comes, a later run counts them again.
+        parts.push(`${shortOfTime.toLocaleString()} ran out of time before they were computed, because the machine was `
+            + 'busy or the file came slowly (a later run may take them)');
     }
     if (unread) {
         const causes = (Object.entries(result.could_not_be_read) as [ImageMetricsCause, number][])

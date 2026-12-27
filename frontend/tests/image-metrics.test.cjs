@@ -56,6 +56,22 @@ test('samples short of memory are left alone, with "not enough free memory" and 
     assert.doesNotMatch(text, /start(ing)? again/i);
 });
 
+test('samples short of time are left alone, with why and no promise beyond a later run', () => {
+    const text = runSummary(result({ computed: 4, too_large: 1, short_of_time: 3 }));
+    assert.match(text, /Left alone: 4: /);
+    assert.match(text, /\b1 are too large for this server; /);  // the two are told apart
+    assert.match(text, /\b3 ran out of time before they were computed, because the machine was busy or the file came slowly \(a later run may take them\)/);
+    assert.doesNotMatch(text, /start(ing)? again|will take/i);
+});
+
+test('the result of a run that ended before short of time was counted reads as none', () => {
+    const older = result({ computed: 4, too_large: 2 });
+    assert.ok(!('short_of_time' in older));
+    const text = runSummary(older);
+    assert.equal(text, 'Computed 4. Left alone: 2: 2 are too large for this server.');
+    assert.equal(runSummary({ ...older, short_of_time: 0 }), text);
+});
+
 test('the tab\'s waiting line is the job\'s own words while it waits for memory, and absent otherwise', () => {
     const waiting = 'Image metrics: 4 of 9 samples examined; waiting for memory for sample 1234: it needs 2 MiB; '
         + '1 MiB were free when it began to wait';

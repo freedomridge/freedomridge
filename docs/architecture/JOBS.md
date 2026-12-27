@@ -498,14 +498,31 @@ kind, each read from its own file through `backend/media_read.py`, the path rule
   error whose `job_error` names the suspects: the samples lost with a process, those in a process and those whose object
   is being read (10.10). A read given up is ended by closing its body. The runner records it with the error; the next
   unit reads them from `job['error']` (and any its predecessor left in the checkpoint's `suspects`), and computes them
-  first, each alone: its object read within the deadline (one that runs out is `too_large`, reason `time`, with `bytes`,
-  judged first-suspect-only as below), then its header and its computing each in a `multiprocessing` process of its own,
-  whose `exitcode` is read. A MemoryError, or a SIGKILL this runner did not send, is `too_large` (`reason` `memory`); a
-  suspect computed first in its unit that outlasts the deadline is ended and `too_large` (`time`), a later one is named
-  again for the next unit; any other ending (a crash, an abort, a non-zero exit) is `undecodable`. That unit publishes
-  the suspects alone, keeping them in the checkpoint's `ahead` so later units pass over them, so one such image costs
-  one failed try and the publication after it resets the count: a dataset of a hundred never meets `max_failures`. Tests
-  put faults into one file's computing through `COMPUTE_FAULTS` (empty in the app).
+  first, each alone: its object read within the deadline (one that runs out is `short_of_time`, with `bytes`, judged
+  first-suspect-only as below), then its header and its computing each in a `multiprocessing` process of its own, whose
+  `exitcode` is read. A MemoryError, or a SIGKILL this runner did not send, is `too_large` (`reason` `memory`); a
+  suspect computed first in its unit that outlasts the deadline is ended and counted, by the rule below, `too_large`
+  (`time`) or `short_of_time`, a later one is named again for the next unit; any other ending (a crash, an abort, a
+  non-zero exit) is `undecodable`. That unit publishes the suspects alone, keeping them in the checkpoint's `ahead` so
+  later units pass over them, so one such image costs one failed try and the publication after it resets the count: a
+  dataset of a hundred never meets `max_failures`. Tests put faults into one file's computing through `COMPUTE_FAULTS`
+  (empty in the app).
+- **Too large for time, or short of time.** The limit is on the clock and the computing runs at nice 19, so what decides
+  is the processor time the image's computing used, read just before its process is killed
+  (`image_metrics_compute.processor_seconds`, the same in the backend's module and in the SDK's, as the runner does not
+  load the SDK: the main thread's time, from `/proc/<pid>/task/<pid>/stat`; the whole process's would hold the seconds
+  the numeric library's threads spin as it starts). Three quarters or more (`USED_SHARE`) of the whole limit,
+  `unit_deadline()` here and the unit's `image_seconds` on a worker, whatever a slow read left of it, is `too_large`
+  (`time`); less is `short_of_time`: 8 MP photos needed 0.2 s of processor time and, on one CPU of a test machine beside
+  one busy process of normal priority, 15 s of clock, beside three 46 s. One neighbour at the computing's own priority
+  leaves it one half, which is why the share is not one half. It is judged only alone, where the image's process is
+  known. Where the platform gives no reading (`can_read_processor_seconds`, asked of the caller's own process: anything
+  but Linux), past the limit is `too_large`, as before there was a reading; where it does, none for the computing
+  process means that it ended by itself in that moment, and its ending is read as any other. Each time an image reaches
+  its limit there is one line in the runner's log, or the worker's output: its id, the seconds used (not known in a
+  worker's pool), the limit. An image that waits for ever, or that is too slow on a machine that never gives it three
+  quarters of a processor, is `short_of_time` on every run; that line is how to tell. The checkpoint of a run begun
+  before this kind gets its count and list at the next step (`_checkpoint`); code from before it ignores them.
 - **Storage.** A missing object (`NoSuchKey`, 404), a refusal of one object, an `http(s)://` path and a path the media
   route refuses count against their sample. Connection errors, 5xx, throttling and credential errors, and a unit in
   which every read (two or more) was refused the same way, raise `StorageUnavailable`, a transient error: the unit is
@@ -551,6 +568,12 @@ kind, each read from its own file through `backend/media_read.py`, the path rule
     nothing the server's unit does moves. That record resets the failed tries once per ended offer, and six of the
     server's own failures fit inside the ten minutes, so a run still ends after six failed tries in a row, and a run
     never waits for a worker longer than a lease, the queue's delay and the 60 seconds.
+  - A worker has no word for a starved image (past its limit, alone, without having used the time). It begins no more
+    samples, and its answer ends just before that image (`through`), so the next unit, offered at once, begins with it.
+    Where it is the unit's first, the worker gives the unit back with `release`: no failed try, the server computes the
+    unit and may count the image `short_of_time`, and as after any offer that ended without an accepted answer no unit
+    is offered for `OFFER_PAUSE_SECONDS`, so a worker on a busy machine does not make a run crawl. A `short_of_time`
+    entry in an answer is refused as any unknown one is.
   - An answer is checked before anything is written: `through` one of the unit's ids, an entry for exactly each id up
     to it, each one of four shapes with finite numbers (JSON's `NaN` and `Infinity` refused, a true or false too), and
     at most `ANSWER_BYTES` plus `ANSWER_BYTES_PER_SAMPLE` a sample. An answer whose reads (two or more) were all refused

@@ -126,8 +126,16 @@ FRIDGE_API_URL=https://YOUR_DOMAIN/api FRIDGE_API_TOKEN=<worker token> python -m
 
 - It computes a unit's images for about a minute, with the SDK's own `compute_image_metrics`, in processes of its
   own at the lowest priority, as many as the machine has CPUs, and sends the numbers back; the server checks them and
-  writes them as its own. A picture that takes its process down, or outlasts the server's limit for one image, is
-  counted too large (or, for a crash, as one that could not be decoded) and the others go on.
+  writes them as its own. A picture that takes its process down is counted too large (or, for a crash, as one that could
+  not be decoded) and the others go on. So is one that outlasts the server's limit for one image (110 seconds), tried a
+  second time by itself, if its computing used the time: three quarters of it or more on a processor.
+- A picture that ran out of that time without using it, because this machine was busy with other work, is not called
+  too large. The worker's answer ends before it, and a unit that begins with it is given back: the server computes it,
+  counts it short of time where it runs out there too, and offers the run's units to workers again after ten minutes.
+  The worker's output has a line each time a picture reaches its limit, with the processor time it had used. If you see
+  them often, give the worker a processor of its own, or stop it while the machine is busy. The processor time is read
+  on Linux; on another platform a picture past its limit is too large at once. A worker of an earlier release calls
+  such a picture too large whatever the server's release: upgrade the workers too.
 - Memory is this machine's: a picture needing more than its memory less a fifth (or its container's limit) is too
   large for it; one needing more than is free now waits, the job's message saying so, then is counted short of memory.
 - Images in S3 or MinIO are read by links the server signs for each object, living at most ten minutes, which the
@@ -2038,15 +2046,20 @@ ds.client.image_metrics(ds.id)                            # {"samples", "with_nu
 With `wait`, it returns the run's result: `computed`, `had_numbers`, `holds_something_else` (a key held a text or
 other value that is no number: that key is left as it is, and the sample counted on every run until someone clears
 it), `not_an_image`, `too_large` (more pixels than the most memory the server's job runner can have, or an image
-whose computing, done alone, ran out of the server's memory or time), `short_of_memory` (it needed more memory than
-was free while the server was busy, and its wait for memory, at most two minutes an image, ran out: a later run may
-take it when the server is less busy or the job runner has more memory), `could_not_be_read` (an object of counts by cause:
+whose computing, done alone, ran out of the server's memory, or used up the time an image has), `short_of_memory` (it
+needed more memory than was free while the server was busy, and its wait for memory, at most two minutes an image, ran
+out: a later run may take it when the server is less busy or the job runner has more memory), `short_of_time` (it
+reached its time limit without its computing using the time: the machine was busy, or the file came slowly; run it
+again when the machine is less busy, or give the job runner a processor of its own; missing, so 0, in the result of a
+run that ended before it was counted; how the two are told apart is in
+[DATASET_MANAGEMENT.md](DATASET_MANAGEMENT.md#image-metrics)), `could_not_be_read` (an object of counts by cause:
 `missing`, `refused`, `remote_path` (an `http(s)://` path, which the server never fetches), `not_allowed` (a path the
 media route refuses: outside the data root, or a bucket no storage configuration of the dataset covers),
 `size_guard` (larger than the image reader takes), `undecodable`), `gone` (deleted while the run went on, net of
 samples a version restore brought back), `video_or_audio`, `named` (the twenty lowest ids of each kind left alone,
-with their `filepath` and `keys`; `pixels` or `bytes` (`null` where storage never gave an object's length) with a
-`reason` (`memory` or `time`); `needed` and `free` with `pixels` or `bytes`, for `short_of_memory`; or `cause`) and `ranges`
+with their `filepath` and `keys`; `pixels` or `bytes` (`null` where storage never gave an object's length), with a
+`reason` (`memory` or `time`) for `too_large` and without for `short_of_time`; `needed` and `free` with `pixels` or
+`bytes`, for `short_of_memory`; or `cause`) and `ranges`
 (`"ready"`, or `"next_pass"` when the filters show the new ranges only after the next statistics pass). The samples it could not compute are the
 ones that lack `brightness` afterwards.
 

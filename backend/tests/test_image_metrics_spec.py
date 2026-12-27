@@ -32,10 +32,10 @@ slot of the app's own runs statistics jobs as they come (`upkeep`), since a run'
 pass (2.11). A wait for a job's end is bounded and fails the test when it runs out.
 
 The answers are read as contract section 9 pins them (`read_overview`, `read_result`): 9.1's counts, 9.2's result
-with its eleven keys (10.6), 9.3's causes, 9.6's 409 naming a job. What a test must set and the contract leaves to the
-build are the seams of image_metrics_seams.py (9.11): the data root, the memory budget, units of one sample, the
-statistics wait's limit, and the two pause points. Where the contract still leaves a point open, these tests read it
-this way:
+with its eleven keys (10.6) and contract g42's `short_of_time`, 9.3's causes, 9.6's 409 naming a job. What a test
+must set and the contract leaves to the build are the seams of image_metrics_seams.py (9.11): the data root, the
+memory budget, units of one sample, the statistics wait's limit, and the two pause points. Where the contract still
+leaves a point open, these tests read it this way:
 - "Edit level, as the quality routes": a user below edit (view, tag) or without access is refused with 403 and no job
   is made; edit or above gets the run.
 - 9.5's 422: exactly the keys detail, code, fields (as the quality routes' refusal); one entry per field at fault,
@@ -102,7 +102,14 @@ RUNNING = 'image_metrics_running'
 FIELD_JOB = 'field_job_unfinished'
 LANE = 'background'
 CAUSES = ('missing', 'refused', 'remote_path', 'not_allowed', 'size_guard', 'undecodable')
-NAMED_KINDS = ('holds_something_else', 'not_an_image', 'too_large', 'short_of_memory', 'could_not_be_read')
+NAMED_KINDS = (
+    'holds_something_else',
+    'not_an_image',
+    'too_large',
+    'short_of_memory',
+    'short_of_time',
+    'could_not_be_read',
+)
 RESULT_KEYS = {
     'computed',
     'had_numbers',
@@ -110,6 +117,7 @@ RESULT_KEYS = {
     'not_an_image',
     'too_large',
     'short_of_memory',
+    'short_of_time',
     'could_not_be_read',
     'gone',
     'video_or_audio',
@@ -356,6 +364,7 @@ class Outcome:
     not_an_image: int
     too_large: int
     short_of_memory: int
+    short_of_time: int
     could_not_be_read: dict[str, int]
     gone: int
     video_or_audio: int
@@ -376,6 +385,7 @@ class Outcome:
             self.not_an_image,
             self.too_large,
             self.short_of_memory,
+            self.short_of_time,
         )
         return sum(kinds) + self.unread + self.gone
 
@@ -389,12 +399,13 @@ class Outcome:
 
 
 def read_result(result: Any) -> Outcome:
-    """9.2 and 10.6: exactly the eleven keys; whole numbers; could_not_be_read with every cause of 9.3 and no other;
-    named with its five lists, each the lowest ids of its kind, exactly twenty where there are more, each entry {id,
-    filepath} with `reason` (`memory` or `time`) and exactly one of `pixels` and `bytes` (too large, 10.6; `bytes` a
-    whole number, or null where storage never gave the length, 10.13), `needed` and `free` and exactly one of `pixels`
-    and `bytes` (short of memory, 10.6), `cause` (could not be read) and `keys` (a sample holding something else)
-    beside them and nothing else; ranges `ready` or `next_pass`."""
+    """9.2 and 10.6: exactly the eleven keys and `short_of_time` (contract g42, rule 8: in every result, 0 where there
+    was none); whole numbers; could_not_be_read with every cause of 9.3 and no other; named with its six lists, each
+    the lowest ids of its kind, exactly twenty where there are more, each entry {id, filepath} with `reason` (`memory`
+    or `time`) and exactly one of `pixels` and `bytes` (too large, 10.6; `bytes` a whole number, or null where storage
+    never gave the length, 10.13), `needed` and `free` and exactly one of `pixels` and `bytes` (short of memory, 10.6),
+    exactly one of `pixels` and `bytes`, null as for too large (short of time, g42 rule 2), `cause` (could not be read)
+    and `keys` (a sample holding something else) beside them and nothing else; ranges `ready` or `next_pass`."""
     assert isinstance(result, dict) and set(result) == RESULT_KEYS, result
     counts = {key: result[key] for key in RESULT_KEYS - {'could_not_be_read', 'named', 'ranges'}}
     assert all(whole(count) for count in counts.values()), result
@@ -408,7 +419,7 @@ def read_result(result: Any) -> Outcome:
         entries = named[kind]
         assert isinstance(entries, list) and len(entries) == min(20, totals[kind]), (kind, totals[kind], entries)
         for entry in entries:
-            sized = kind in ('too_large', 'short_of_memory')
+            sized = kind in ('too_large', 'short_of_memory', 'short_of_time')
             size = [key for key in ('pixels', 'bytes') if key in entry] if sized else []
             required = {
                 'id',
@@ -422,7 +433,8 @@ def read_result(result: Any) -> Outcome:
             assert whole(entry['id']) and isinstance(entry['filepath'], str), entry
             if sized:
                 assert len(size) == 1, entry  # exactly one of pixels and bytes
-                unknown_length = kind == 'too_large' and size == ['bytes'] and entry['bytes'] is None  # 10.13
+                read = kind in ('too_large', 'short_of_time')
+                unknown_length = read and size == ['bytes'] and entry['bytes'] is None  # 10.13
                 assert whole(entry[size[0]]) or unknown_length, entry
             if kind == 'too_large':
                 assert entry['reason'] in ('memory', 'time'), entry
@@ -441,6 +453,7 @@ def read_result(result: Any) -> Outcome:
         not_an_image=result['not_an_image'],
         too_large=result['too_large'],
         short_of_memory=result['short_of_memory'],
+        short_of_time=result['short_of_time'],
         could_not_be_read=dict(unread),
         gone=result['gone'],
         video_or_audio=result['video_or_audio'],

@@ -1497,14 +1497,18 @@ export interface ImageMetricsResult {
     // Samples that waited the longest a sample may wait for free memory (two minutes) and were then left for a later
     // run (contract 10.1).
     short_of_memory: number;
+    // Samples that reached their time limit without their computing having used the time: the machine was busy, or the
+    // file came slowly. The result of a run that ended before they were counted has neither it nor its list: none.
+    short_of_time?: number;
     could_not_be_read: Record<ImageMetricsCause, number>;
     gone: number;
     video_or_audio: number;
-    // `bytes` is null on a too-large entry whose object's length storage never gave; `needed` and `free` (bytes) are
-    // on a short-of-memory entry.
-    named: Record<'holds_something_else' | 'not_an_image' | 'too_large' | 'short_of_memory' | 'could_not_be_read',
+    // `bytes` is null on a too-large or short-of-time entry whose object's length storage never gave; `needed` and
+    // `free` (bytes) are on a short-of-memory entry.
+    named: Partial<Record<'holds_something_else' | 'not_an_image' | 'too_large' | 'short_of_memory' | 'short_of_time'
+        | 'could_not_be_read',
         { id: number; filepath: string; keys?: string[]; pixels?: number; bytes?: number | null;
-          reason?: 'memory' | 'time'; needed?: number; free?: number; cause?: ImageMetricsCause }[]>;
+          reason?: 'memory' | 'time'; needed?: number; free?: number; cause?: ImageMetricsCause }[]>>;
     ranges: 'ready' | 'next_pass';
 }
 

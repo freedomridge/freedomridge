@@ -18,7 +18,7 @@ import yaml
 from botocore.exceptions import ClientError, EndpointConnectionError
 from PIL import Image
 
-from backend import image_metrics, job_queue, media_read
+from backend import image_metrics, image_metrics_compute, job_queue, media_read
 from backend.job_heartbeat import heartbeat_connector
 from backend.job_runner import ServerWorker
 from backend.storage import StorageRoute
@@ -380,6 +380,8 @@ def test_on_its_deadline_a_unit_ends_its_computing_processes_and_names_the_suspe
     async def scenario(r):
         ids = await local_world(r, tmp_path, ['a.png', 'slow.png', 'b.png'])
         seams.unit_time_limit(r, 3, 'slow.png')  # its deadline: 2.4 s
+        # The fault sleeps; the reading stands in for a computing that used the time.
+        r.monkeypatch.setattr(image_metrics_compute, 'processor_seconds', lambda pid: 2.4)
         policy = image_metrics.POLICY
         assert image_metrics.unit_deadline() < policy.max_unit_seconds
         ended: list = []
@@ -546,21 +548,19 @@ def test_a_lost_process_then_the_deadline_during_a_read_keeps_every_suspect(regi
         done = await run(r, job_id, policy)
         assert done['state'] == 'succeeded', done['error']
         result = done['result']
-        named = {entry['id']: entry for entry in result['named']['too_large']}
-        assert named[ids['killed.png']] == {
-            'id': ids['killed.png'],
-            'filepath': str(tmp_path / 'killed.png'),
-            'pixels': 24 * 16,
-            'reason': 'memory',
-        }
+        assert result['named']['too_large'] == [
+            {
+                'id': ids['killed.png'],
+                'filepath': str(tmp_path / 'killed.png'),
+                'pixels': 24 * 16,
+                'reason': 'memory',
+            },
+        ]
         # Its read past the deadline: judged when it was the first suspect of its unit, the other suspects kept.
-        assert named[ids['slow.png']] == {
-            'id': ids['slow.png'],
-            'filepath': 's3://shelf/slow.png',
-            'bytes': len(png()),
-            'reason': 'time',
-        }
-        assert (result['computed'], result['too_large']) == (1, 2)
+        assert result['named']['short_of_time'] == [
+            {'id': ids['slow.png'], 'filepath': 's3://shelf/slow.png', 'bytes': len(png())},
+        ]
+        assert (result['computed'], result['too_large'], result['short_of_time']) == (1, 1, 1)
         assert ('fine.png', None) in store.reads
 
     regions_world(scenario)
@@ -911,7 +911,7 @@ def test_an_answer_without_a_length_is_read_then_judged(monkeypatch):
         image_metrics.end_processes()
 
 
-def test_a_suspect_whose_answer_never_came_is_too_large_for_time_with_no_length(regions_world):
+def test_a_suspect_whose_answer_never_came_is_short_of_time_with_no_length(regions_world):
     async def scenario(r):
         client = HeldOpen(png())  # no answer comes within the test's units
         ids = {}
@@ -924,9 +924,10 @@ def test_a_suspect_whose_answer_never_came_is_too_large_for_time_with_no_length(
         finally:
             client.go.set()
         assert done['state'] == 'succeeded', done['error']
-        assert done['result']['named']['too_large'] == [
-            {'id': ids['held'], 'filepath': f's3://{BUCKET}/held.png', 'bytes': None, 'reason': 'time'},
+        assert done['result']['named']['short_of_time'] == [
+            {'id': ids['held'], 'filepath': f's3://{BUCKET}/held.png', 'bytes': None},
         ]
+        assert done['result']['too_large'] == 0
         # The opens the deadlines gave up (the ordinary unit's and the suspect's) close their bodies when they end.
         assert await all_closed(client, 2)
 
