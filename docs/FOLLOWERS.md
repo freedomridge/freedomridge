@@ -274,6 +274,10 @@ selection or filters) is made on the primary instead, for the same samples there
 is queued at once, and the tags show on the mirror when it has run, within a minute. With tags from the primary
 only, tagging a mirror is refused. The option covers `tags` only: the primary's other array fields stay read-only
 on a mirror, and the primary refuses them from a follower.
+The mirror finds the samples and sends the primary their ids, 50,000 at a time: `filters: {}` is every sample, ids or a
+selection sent with a filter narrow it, `excluded_ids` are left out, and a filter that is not complete, or names a
+selection that has expired, is refused before anything is sent, as a dataset's own bulk edit is
+([Dataset management](DATASET_MANAGEMENT.md#delete-samples-edit)). A failure part way says how many were sent before it.
 
 **Who made it.** The follower sends the username of whoever made the edit (`made_by`), shown on the primary: a tag
 it adds to the tag registry reads "created by alice on lab", and a view "made on lab by alice". It's display only:

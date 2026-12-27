@@ -14,7 +14,20 @@ import uuid
 from contextlib import asynccontextmanager, suppress
 from fractions import Fraction
 from functools import partial
-from typing import Any, Awaitable, Callable, Collection, Deque, Dict, List, Literal, NamedTuple, Optional, cast
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    ClassVar,
+    Collection,
+    Deque,
+    Dict,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    cast,
+)
 
 import anyio
 import asyncpg
@@ -125,7 +138,7 @@ from ..fields_digest import digest_and_marker
 from ..models import Dataset, Sample
 from ..request_limits import ON_A_MAP, guest_heavy
 from ..security import private_guest, production
-from ..validation import clean_name, clean_tags
+from ..validation import KnownKeys, clean_name, clean_tags
 from .auth import get_current_user, get_optional_user, require_role
 from .embeddings import _validate_field_name as is_embedding_field_name
 from .embeddings import validate_embedding_dims
@@ -5107,7 +5120,7 @@ _HOLD_WITH_VALUE = {'=', 'in', 'contains', 'is_not_null', 'exists', 'match_eleme
 _RANGE_OPS = {'<', '<=', '>', '>='}
 # The operators a condition is complete without a value for: whether the row has one, whether its list is empty, and the
 # objects with no image (of every kind, when it names none). Every other operator needs a value, and so does one added
-# later until it is named here: a bulk delete by a condition that lacks it is refused (bulk_jobs._require_complete).
+# later until it is named here: a bulk edit or delete by a condition that lacks it is refused (bulk_jobs._incomplete).
 COMPLETE_WITHOUT_VALUE = frozenset({*assistant_guard.PRESENCE, *negation.EMPTINESS, unlinked_objects.OPERATOR})
 
 
@@ -7370,6 +7383,11 @@ async def create_selection_token(
 
 
 async def _selection_token(id: int, request: SelectionTokenRequest) -> Dict[str, Any]:
+    from ..bulk_jobs import selection_tokens
+
+    # Whether each condition has a value is not asked: Select All takes what the page's grid shows, where a card that is
+    # not filled in yet narrows nothing.
+    selections = selection_tokens(request.filters)
     conditions = ["dataset_id = $1"]
     args: list = [id]
     if request.filters:
@@ -7394,6 +7412,11 @@ async def _selection_token(id: int, request: SelectionTokenRequest) -> Dict[str,
                 f"INSERT INTO region_selections (token, sample_id) SELECT '{token}', id FROM samples WHERE {where}",
                 *args,
             )
+            # A selection in the filter that has expired selects nothing, and a NOT of it every sample: refused, as a
+            # bulk edit by the filter is. After the read: alive now, they were alive when it read them. In its
+            # transaction: a refusal takes the new token's rows back.
+            for named in selections:
+                await _require_live_selection(named, conn)
     count = int(status.split()[-1]) if status else 0
     return {"token": token, "count": count}
 
@@ -9694,13 +9717,33 @@ async def _update_local_fields(
     return {"message": "Sample updated", "sample_id": sample_id}
 
 
-class BulkTargetRequest(BaseModel):
+class BulkTargetRequest(KnownKeys):
+    undone: ClassVar[str] = 'deleted'  # a bulk delete's, and a delete of a field's vectors
+
     sample_ids: List[int] = []
     selection_token: Optional[str] = None
     excluded_ids: List[int] = []
     filters: Optional[Dict[str, Any]] = None
     # Force a job even for a small selection (SDK wait=False).
     background: bool = False
+
+    @field_validator('selection_token')
+    @classmethod
+    def _names_a_selection(cls, token: Optional[str]) -> Optional[str]:
+        """The empty text is a token that came out empty, not "no token" (null): read so, the request's other keys alone
+        would say what is changed."""
+        if token == '':
+            raise HTTPException(
+                status_code=400,
+                detail=f'The selection_token is empty, so nothing is {cls.undone}. Send the token of a selection, or '
+                'leave the key out',
+            )
+        return token
+
+    def ids_to_change(self) -> List[int]:
+        """The ids sent, less those spared: for an edit made in the request (a job leaves them out itself)."""
+        spared = set(self.excluded_ids)
+        return [sample_id for sample_id in self.sample_ids if sample_id not in spared]
 
 
 async def _bulk_response(id, user, operation, payload):
@@ -9857,8 +9900,9 @@ async def bulk_delete_embeddings(
     """Delete one embedding field's vectors for a captured target, as a resumable bulk job.
 
     The target is the one bulk sample deletion takes: ``sample_ids``, a ``selection_token`` or ``filters``
-    (``{}`` for every sample of the dataset). Samples and their metadata are untouched. Re-uploading vectors
-    of the field's dimension afterwards is accepted and they are queued for map projection.
+    (``{}`` for every sample of the dataset), less ``excluded_ids``; any other filter must be complete, as a bulk
+    delete's. Samples and their metadata are untouched. Re-uploading vectors of the field's dimension afterwards is
+    accepted and they are queued for map projection.
 
     Nothing else changes, also when every vector of the field is deleted: the dataset's map state and map point
     counts for the field stay. If the field is refilled by a different model under the same name, re-fit the
@@ -9872,6 +9916,8 @@ async def bulk_delete_embeddings(
 
 
 class BulkTagRequest(BulkTargetRequest):
+    undone: ClassVar[str] = 'changed'
+
     sample_ids: List[int] = []
     # Tag by a selection token (from /selection_token) instead of an id list, so a huge
     # Select-All never ships millions of ids. excluded_ids are samples to skip within the
@@ -9885,17 +9931,21 @@ class BulkTagRequest(BulkTargetRequest):
 
 def _bulk_target_predicate(request: BulkTagRequest, dataset_id: int, *, start_index: int = 2) -> tuple[str, list]:
     """WHERE predicate (by default reserving $1 for the tag value) selecting rows to tag, plus its
-    trailing args. Token mode resolves the set server-side via region_selections (dataset-
-    scoped at token creation; the dataset_id guard is defense-in-depth); id-list mode uses
-    ANY($sample_ids)."""
+    trailing args: all that the request says of them but its filter. Token mode resolves the set
+    server-side via region_selections (dataset-scoped at token creation; the dataset_id guard is
+    defense-in-depth), within the ids sent with it, if any; id-list mode uses ANY($sample_ids);
+    a filter alone leaves the whole dataset. Each less excluded_ids."""
     if request.selection_token:
+        within, ids = (f" AND id = ANY(${start_index + 3})", [request.sample_ids]) if request.sample_ids else ("", [])
         return (
             f"id IN (SELECT sample_id FROM region_selections WHERE token = ${start_index} "
             "AND created_at > statement_timestamp() - interval '2 hours') "
-            f"AND dataset_id = ${start_index + 1} AND NOT (id = ANY(${start_index + 2}))",
-            [request.selection_token, dataset_id, request.excluded_ids],
+            f"AND dataset_id = ${start_index + 1} AND NOT (id = ANY(${start_index + 2})){within}",
+            [request.selection_token, dataset_id, request.excluded_ids, *ids],
         )
-    return (f"id = ANY(${start_index}) AND dataset_id = ${start_index + 1}", [request.sample_ids, dataset_id])
+    if request.sample_ids or request.filters is None:
+        return (f"id = ANY(${start_index}) AND dataset_id = ${start_index + 1}", [request.ids_to_change(), dataset_id])
+    return (f"dataset_id = ${start_index} AND NOT (id = ANY(${start_index + 1}))", [dataset_id, request.excluded_ids])
 
 
 async def _require_live_selection(token: Optional[str], source=None) -> None:
@@ -9930,7 +9980,9 @@ async def _bulk_tag_level(
 
 @router.post("/datasets/{id}/samples/bulk-tag", dependencies=[Depends(require_dataset_access)])
 async def bulk_tag_samples(id: int, request: BulkTagRequest, user: dict = Depends(_bulk_tag_level)):
-    """Bulk add/remove values from any array field (tags, inferred_tags, etc.)."""
+    """Bulk add/remove values from any array field (tags, inferred_tags, etc.) of a target's samples: `sample_ids`, a
+    `selection_token` or `filters`, each within the others sent with it, less `excluded_ids`. `filters: {}` is every
+    sample; any other filter must be complete, as a bulk delete's, or it is refused (400) and nothing is changed."""
     return await tag_samples(id, request, user)
 
 
@@ -10114,7 +10166,7 @@ async def _tag_local(id: int, request: BulkTagRequest, user: dict) -> Any:
                WHERE dataset_id = $1 AND id = ANY($2::int[])
                  AND (NOT COALESCE(local_tags, '{}') @> $3::text[] OR local_tags && $4::text[])""",
             id,
-            request.sample_ids,
+            request.ids_to_change(),
             request.add_tags,
             request.remove_tags,
         )
@@ -10124,7 +10176,9 @@ async def _tag_local(id: int, request: BulkTagRequest, user: dict) -> Any:
     return {"updated_count": updated, "message": f"Updated {LOCAL_TAGS} for {updated} samples"}
 
 
-class BulkSetUpdate(BaseModel):
+class BulkSetUpdate(KnownKeys):
+    called: ClassVar[str] = 'An item of updates'
+
     _metadata = field_validator('metadata')(_metadata_with_local)
 
     sample_id: int
@@ -10132,6 +10186,8 @@ class BulkSetUpdate(BaseModel):
 
 
 class BulkSetRequest(BulkTargetRequest):
+    undone: ClassVar[str] = 'changed'
+
     _metadata = field_validator('metadata')(_metadata_with_local)
 
     sample_ids: List[int] = []
@@ -10160,14 +10216,21 @@ async def bulk_set_metadata(id: int, request: BulkSetRequest, user: dict = Depen
       - per sample: `updates=[{sample_id, metadata}, ...]` merges each sample
         with its own patch (used for per-sample scores like uniqueness).
 
+    The same value also goes to a target of `filters` or a `selection_token`, and `excluded_ids` are left out of any.
+    `filters: {}` is every sample; any other filter must be complete, as a bulk delete's, or it is refused (400) and
+    nothing is changed.
+
     On a mirror, `@local.<name>` keys write this server's own fields (docs/FOLLOWERS.md), never mixed with the
     primary's in one request.
     """
     local = await _bulk_set_local(id, request, user)
     if local is not None:
         return local
-    patches = {update.sample_id: update.metadata for update in request.updates} if request.updates is not None else None
-    sample_ids = list(patches) if patches is not None else request.sample_ids
+    patches: Optional[Dict[int, Dict[str, Any]]] = None
+    if request.updates is not None:
+        spared = set(request.excluded_ids)
+        patches = {update.sample_id: update.metadata for update in request.updates if update.sample_id not in spared}
+    sample_ids = list(patches) if patches is not None else request.ids_to_change()
     if sample_ids:
         # Refuse the complete explicit request before allocating job targets; queued
         # writes also recheck capacity per chunk when the runner executes them.
@@ -10245,7 +10308,8 @@ async def _bulk_set_local(id: int, request: BulkSetRequest, user: dict) -> Any:
     patches: Optional[Dict[int, Dict[str, Any]]] = None
     if request.updates is not None:
         parts = {update.sample_id: local_writes.split_metadata(update.metadata, None) for update in request.updates}
-        patches = {sample_id: part[0] for sample_id, part in parts.items()}
+        spared = set(request.excluded_ids)
+        patches = {sample_id: part[0] for sample_id, part in parts.items() if sample_id not in spared}
         mixed = any(part[2] for part in parts.values())
         named = any(part[0] for part in parts.values())
     else:
@@ -10260,7 +10324,7 @@ async def _bulk_set_local(id: int, request: BulkSetRequest, user: dict) -> Any:
     if mixed:
         raise HTTPException(status_code=409, detail=local_writes.MIXED)
     await local_writes.require_mirror(db, id)
-    sample_ids = list(patches) if patches is not None else request.sample_ids
+    sample_ids = list(patches) if patches is not None else request.ids_to_change()
     if sample_ids:
         async with db.pool.acquire() as conn:
             await require_free_space(

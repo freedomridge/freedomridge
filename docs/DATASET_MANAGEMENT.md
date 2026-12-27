@@ -233,6 +233,16 @@ For many samples, `POST /api/datasets/{id}/samples/bulk-set` merges the same
 or a different patch per sample (`{"updates": [{"sample_id": 1, "metadata": {...}}, ...]}`).
 Re-sending samples with `"on_duplicate": "update"` also works.
 
+Instead of `sample_ids` it takes `filters` (`{}` for every sample) or a `selection_token`, and `excluded_ids` with any
+of them. So does `samples/bulk-tag`, below. Sent together, they narrow each other, except beside `updates`: there
+`sample_ids`, `metadata` and `remove_metadata_keys` are ignored, and the items of `updates` alone say which samples
+change (`filters`, a `selection_token` and `excluded_ids` do narrow them). With `sample_ids: [1]` and `updates` for
+samples 1 and 2, both change.
+
+A filter must be complete, as [a bulk delete's](#delete-samples-edit): one with a condition that has no value is refused
+with 400. A key the request doesn't take is refused too (400, naming it and the keys it does take), so a misspelled
+`excluded_ids` changes nothing, and so is an empty `selection_token`; `null` means none.
+
 ## Tag samples (tag)
 
 ```python
@@ -630,8 +640,8 @@ delete answers `objects_deleted`, and a bulk delete's result has `deleted_count`
 condition that has no value where its operator needs one (`score < null`, `filepath contains ""`), an empty group, or
 an empty list turned around by a NOT (`id not in []`) is refused with 400, in words that name the condition, and nothing
 is deleted ([which values count](SDK.md#deleting-samples-by-a-view)). A filter that names a selection that has expired,
-inside a test of an image's objects or an object's image too, is refused with 410 by a bulk delete, a bulk tag or
-metadata edit of a dataset's own samples, and a delete of a field's vectors.
+inside a test of an image's objects or an object's image too, is refused with 410. Both hold for every write by a
+filter: a bulk delete, a bulk tag or metadata edit, and a delete of a field's vectors.
 
 Object samples left with no image (their image never came, or was deleted on a release before deletes took the
 objects) are found with `POST /api/datasets/{id}/objects/unlinked` and deleted, a kind at a time, with

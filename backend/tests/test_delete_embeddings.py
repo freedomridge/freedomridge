@@ -305,40 +305,93 @@ def test_deleting_every_vector_leaves_the_map_state_and_counts(registry_database
     registry_database(scenario)
 
 
+# Which filters stand for every sample was asked here of eight compiled ones. The rule asks now whether a filter is
+# complete, and the request answers. Five of the eight are asked of it in test_bulk_edit_never_everything_spec.py: a
+# condition without a value alone, and one OR and one AND a complete one, which are refused
+# (test_1_an_edit_by_an_incomplete_filter_is_refused, vectors); a complete condition, and an empty list, which selects
+# nothing (test_1_a_complete_filter_changes_exactly_what_it_selects, vectors). The other three are here.
+NO_CEILING = {'field': 'label', 'operator': '<', 'value': None}
+NO_FLOOR = {'field': 'label', 'operator': '>=', 'value': ''}
+
+
+async def labelled(w):
+    """Dataset 10 with a weed, a leaf and a sample without a label, each with a FIELD vector; their ids."""
+    await w.dataset(10)
+    weed, leaf, other = await vectors(w.database, 10, 3)
+    for sample_id, label in ((weed, 'weed'), (leaf, 'leaf')):
+        await w.database.execute('UPDATE samples SET metadata = $2 WHERE id = $1', sample_id, {'label': label})
+    return weed, leaf, other
+
+
+async def ask_by(w, filters):
+    """The answer to an administrator's request to delete dataset 10's FIELD vectors by these filters."""
+    return await w.call(1, 'POST', f'/api/datasets/10/embeddings/{FIELD}/delete', json={'filters': filters})
+
+
 @pytest.mark.parametrize(
-    'predicate,every',
+    'filters',
     [
-        ('TRUE', True),
-        ('(TRUE AND TRUE)', True),
-        ('((TRUE) AND (TRUE)) OR s.id = $1', True),
-        ("(metadata->>'label' = $1 OR TRUE)", True),
-        ("(metadata->>'label' = $1 AND TRUE)", False),
-        ("metadata->>'label' = $1", False),
-        ("NOT (metadata->>'label' = $1)", False),
-        ('FALSE', False),
+        {'logic': 'AND', 'filters': [NO_CEILING, NO_FLOOR]},
+        {
+            'logic': 'OR',
+            'filters': [
+                {'logic': 'AND', 'filters': [NO_CEILING, NO_FLOOR]},
+                {'field': 'id', 'operator': '=', 'value': 1},
+            ],
+        },
     ],
+    ids=['two', 'two, or a complete one'],
 )
-def test_a_filter_that_cannot_exclude_a_sample_is_recognised(predicate, every):
-    assert bulk_jobs._matches_every_sample(predicate) is every
+def test_conditions_without_a_value_are_refused_however_they_are_joined(world, filters):
+    async def scenario(w):
+        everyone = await labelled(w)
+        refused = await ask_by(w, filters)
+        assert refused.status_code == 400, refused.text
+        said = refused.json()['detail']
+        assert "'label <'" in said or "'label >='" in said, said
+        assert 'nothing is deleted' in said and '{}' in said, said
+        assert (await map_rows(w.database))['embeddings'] == sorted(everyone)
+        assert await w.database.fetchval('SELECT count(*) FROM jobs WHERE kind = $1', bulk_jobs.KIND) == 0
+
+    world(scenario)
+
+
+def test_a_not_of_a_complete_condition_is_complete(world):
+    """It takes the vectors of the samples that have another label. A sample without a label is in neither."""
+
+    async def scenario(w):
+        weed, _, other = await labelled(w)
+        weeds = {'field': 'label', 'operator': '=', 'value': 'weed'}
+        accepted = await ask_by(w, {'logic': 'NOT', 'filters': [weeds]})
+        assert accepted.status_code == 202, accepted.text
+        assert (await finish(w.database))['result'] == {'deleted': 1}
+        assert (await map_rows(w.database))['embeddings'] == sorted([weed, other])
+
+    world(scenario)
 
 
 def test_a_filter_without_values_is_refused_instead_of_deleting_the_whole_field(registry_database):
     async def scenario(db):
         await seed(db, 3)
-        for incomplete in (
-            {'field': 'uniqueness_model_a', 'operator': '<', 'value': None},
-            {'logic': 'AND', 'filters': [{'field': 'uniqueness_model_a', 'operator': '>=', 'value': ''}]},
-            {
-                'logic': 'OR',
-                'filters': [
-                    {'field': 'uniqueness_model_a', 'operator': '<', 'value': None},
-                    {'field': 'uniqueness_model_a', 'operator': '>', 'value': 0.1},
-                ],
-            },
+        for lacking, incomplete in (
+            ('<', {'field': 'uniqueness_model_a', 'operator': '<', 'value': None}),
+            ('>=', {'logic': 'AND', 'filters': [{'field': 'uniqueness_model_a', 'operator': '>=', 'value': ''}]}),
+            (
+                '<',
+                {
+                    'logic': 'OR',
+                    'filters': [
+                        {'field': 'uniqueness_model_a', 'operator': '<', 'value': None},
+                        {'field': 'uniqueness_model_a', 'operator': '>', 'value': 0.1},
+                    ],
+                },
+            ),
         ):
             with pytest.raises(HTTPException) as refused:
                 await delete_request(filters=incomplete)
-            assert refused.value.status_code == 400 and 'select every sample' in refused.value.detail
+            assert refused.value.status_code == 400
+            assert f"'uniqueness_model_a {lacking}'" in refused.value.detail, refused.value.detail
+            assert 'nothing is deleted' in refused.value.detail, refused.value.detail
         assert await db.fetchval('SELECT count(*) FROM jobs WHERE kind=$1', bulk_jobs.KIND) == 0
         # Values are bound parameters, so a filter on the value True (or the string 'TRUE') is an ordinary filter.
         for value in (True, 'TRUE'):

@@ -1,7 +1,6 @@
 """Finite view mutations. A cancelled job retains its committed prefix and frozen target."""
 
 import math
-import re
 import time
 from contextlib import suppress
 from datetime import datetime
@@ -56,27 +55,22 @@ _SAMPLE_IDS = range(-(2**31), 2**31)
 # dataset of the rows found and is no condition an index answers. `dataset_id=$1` beside the ids is one more way to look
 # them up, and the one PostgreSQL took in a dataset its statistics had not seen: each statement of a unit then read all
 # that was left of the dataset.
-# The operators the empty text is no value for (_require_complete): the compiler reads such a range as every sample,
+# The operators the empty text is no value for (_incomplete): the compiler reads such a range as every sample,
 # every text contains it, and it names no selection. For `=`, `!=` and inside a list it is a value: "the samples whose
 # label is ''" is a comparison like any other.
 _NO_EMPTY_TEXT = frozenset({'<', '<=', '>', '>=', 'contains', 'in_selection'})
 _NOT_IN = frozenset(op for op, of in (negation.NEGATIONS | negation.LABEL_NEGATIONS).items() if of == 'in')
+# The writes a filter may choose the samples of: what a refused one leaves undone, and what its filter {} asks for.
+_BY_A_FILTER = {
+    'delete': ('deleted', 'delete every sample of the dataset'),
+    'delete_embeddings': ('deleted', "delete the field's vectors of every sample"),
+    'tag': ('changed', 'edit every sample of the dataset'),
+    'set': ('changed', 'edit every sample of the dataset'),
+}
 
 
 def _count_key(operation):
     return {'delete': 'deleted_count', 'delete_embeddings': 'deleted'}.get(operation, 'updated_count')
-
-
-def _matches_every_sample(predicate):
-    """True when a compiled filter cannot exclude a sample. parse_filter_node compiles a condition it can't
-    apply (an empty group, a comparison without a value) to TRUE, so a filter of only such conditions, or an
-    OR with one of them, targets the whole dataset. Compiled filters contain no other TRUE."""
-    previous = None
-    while predicate != previous:
-        previous = predicate
-        predicate = re.sub(r'\(\s*TRUE\s*\)', 'TRUE', predicate)
-        predicate = re.sub(r'\bTRUE\s+AND\s+TRUE\b', 'TRUE', predicate)
-    return predicate.strip() == 'TRUE' or re.search(r'\bTRUE\s+OR\b|\bOR\s+TRUE\b', predicate) is not None
 
 
 def _require_sample_ids(values):
@@ -177,18 +171,27 @@ def _not_finite(values):
     return any(isinstance(value, float) and not math.isfinite(value) for value in values)
 
 
-def _require_complete(filters, dataset_id, array_columns):
-    """400 for the filter of a delete when a condition of it, at any depth, has no value where its operator needs one:
-    a threshold or a list that came out empty in a script. The compiler reads most of these as every sample (a card of
-    the page that is not filled in yet), and a NOT turns the others into every sample. Which operators need no value is
-    the compiler's own set (datasets.COMPLETE_WITHOUT_VALUE), and whatever it compiles alone to a bare TRUE or FALSE
-    compares nothing. `in` an empty list selects nothing, which a script with nothing to delete may ask; under an odd
-    number of NOTs (`turned`) it selects everything."""
+def _incomplete(filters, dataset_id, operation, array_columns=None):
+    """What the first incomplete condition of a filter lacks, and what to do about it, in words; None when every
+    condition, at any depth, has a value where its operator needs one. A script whose threshold or list came out empty
+    sends one that has none. The compiler reads most of these as every sample (a card of the page that is not filled in
+    yet), and a NOT turns the others into every sample. Which operators need no value is the compiler's own set
+    (datasets.COMPLETE_WITHOUT_VALUE), and whatever it compiles alone to a bare TRUE or FALSE compares nothing. `in` an
+    empty list selects nothing, which a script with nothing to do tonight may ask; under an odd number of NOTs
+    (`turned`) it selects everything.
+
+    What the compiler itself refuses (a comparison the field's type doesn't take) is not this: with the dataset's
+    `array_columns` its refusal is raised, as when the filter is read. Without them, for a filter queued by an earlier
+    release (_require_accepted), a condition is read by its operator and its value alone, whatever its field is now, and
+    one the compiler refuses is passed over: it says nothing about the conditions beside it."""
     from .routers import datasets
+
+    mend = 'complete the condition or take it out'
 
     def incomplete(node, turned=False, element=False):
         """What the first incomplete condition of `node` lacks, in words, or None. `element`: `node` is asked of each
         element of a list, whose compiler (_parse_element_filter) reads only a node with `logic` as a group."""
+        nonlocal mend
         if not isinstance(node, dict):
             return f'{datasets._shown(node)} is no condition'
         if 'logic' in node or ('filters' in node and not element):
@@ -198,7 +201,9 @@ def _require_complete(filters, dataset_id, array_columns):
             turned = turned != (logic == 'NOT')
             return next(filter(None, (incomplete(child, turned, element) for child in children)), None)
         value, operator = node.get('value'), str(node.get('operator', '=')).lower()
-        condition = f"The condition '{node.get('field')} {node.get('operator', '=')}'"
+        name = f"{node.get('field')} {node.get('operator', '=')}"
+        name = name if len(name) <= 160 else name[:159] + '…'  # the SDK shows a refusal's first 500 characters
+        condition = f"The condition '{name}'"
         if operator in datasets.COMPLETE_WITHOUT_VALUE:
             return None
         if value is None or (isinstance(value, list) and any(item is None for item in value)):
@@ -218,31 +223,72 @@ def _require_complete(filters, dataset_id, array_columns):
                 return f'{condition} has no filter for its value'
             return incomplete(value, turned, operator in negation.ELEMENT_MATCHES)
         if value == [] and operator in ('in', *_NOT_IN):
-            turned = turned or operator in _NOT_IN
-            return f'{condition} has an empty list, turned around by a NOT: it leaves nothing out' if turned else None
+            if not turned and operator not in _NOT_IN:
+                return None
+            if operation != 'delete':  # without the exclusion that deletes every sample: not for a refusal to propose
+                mend = 'with nothing to leave out, leave the exclusion out'
+            return f'{condition} has an empty list, turned around by a NOT: it leaves nothing out'
         args: list = []
-        sql, _ = (
-            datasets._parse_element_filter(node, args, 1)
-            if element
-            else datasets._compile_filter_node(
-                node,
-                args,
-                1,
-                dataset_id=dataset_id,
-                array_columns=array_columns,
-                concepts=set(),
+        try:
+            sql, _ = (
+                datasets._parse_element_filter(node, args, 1)
+                if element
+                else datasets._compile_filter_node(
+                    node,
+                    args,
+                    1,
+                    dataset_id=dataset_id,
+                    array_columns=set() if array_columns is None else array_columns,
+                    concepts=set(),
+                )
             )
-        )
+        except HTTPException:
+            if array_columns is None:
+                return None
+            raise
         if a_range and _not_finite(args):  # a text the compiler compares as that number
             return no_number
         return f'{condition} has a value that compares nothing' if sql.strip('() ') in ('TRUE', 'FALSE') else None
 
     lacking = incomplete(filters)
+    return (lacking, mend) if lacking else None
+
+
+def _require_complete(filters, dataset_id, array_columns, operation='delete'):
+    """400 for a write by a filter that is not complete (_incomplete). Every write by a filter asks this where it is
+    accepted: a bulk job's request (submit), and a mirror's tag edit, which its primary makes
+    (mirror_writes.forward_tags). {} is not asked: it is how to say every sample."""
+    lacking = _incomplete(filters, dataset_id, operation, array_columns)
     if lacking:
+        (said, mend), (undone, everything) = lacking, _BY_A_FILTER[operation]
         raise HTTPException(
             400,
-            f'The filter is not complete, so nothing is deleted. {lacking}. Complete the condition or take it out; to '
-            'delete every sample of the dataset, send the filter {}',
+            f'The filter is not complete, so nothing is {undone}. {said}. {mend[0].upper()}{mend[1:]}; to '
+            f'{everything}, send the filter {{}}',
+        )
+
+
+class FilterNotComplete(Exception):
+    """A job that an earlier release queued, by a filter that is not complete: that release read it as more samples
+    than were meant, or as every one. Refused where the runner takes the job up, which ends it. Resumed, it ends the
+    same way: it is to be discarded."""
+
+
+def _require_accepted(job):
+    """Asked where the runner takes a job up, at its beginning and each time it goes on: after a restart, or resumed. A
+    job that submit accepted carries that (`filter_accepted`) and is never asked again: its fields may have taken
+    another type since, or become lists, and the same filter would then be refused half way. One without it was queued
+    by an earlier release, and is refused only for what is not complete (_incomplete)."""
+    request = job['args']
+    if request.get('filter_accepted') or not request.get('filters'):
+        return
+    lacking = _incomplete(request['filters'], job['dataset_id'], request['operation'])
+    if lacking:
+        (said, mend), (undone, everything) = lacking, _BY_A_FILTER[request['operation']]
+        more = 'more ' if job['checkpoint'].get('affected') else ''
+        raise FilterNotComplete(
+            f"This job's filter is not complete, so nothing {more}is {undone}. {said}. Discard the job and ask again: "
+            f'{mend}; to {everything}, send the filter {{}}',
         )
 
 
@@ -316,9 +362,9 @@ async def submit(pool, dataset_id, user_id, operation, payload):
     named = payload.get('filters') is None and not payload.get('selection_token')  # the samples, by their ids
     node = payload.get('filters') or {}
     tokens = selection_tokens(node)
-    if operation == 'delete' and node:
-        # Only filters == {} deletes every sample without saying so in a condition.
-        _require_complete(node, dataset_id, await datasets.get_dataset_array_columns(dataset_id))
+    if node:
+        # Only filters == {} takes in every sample without saying so in a condition.
+        _require_complete(node, dataset_id, await datasets.get_dataset_array_columns(dataset_id), operation)
     id_filter = node.get('field') == 'id' and node.get('operator') == 'in' and not {'filters', 'logic'} & node.keys()
     if id_filter:
         values = node.get('value', [])
@@ -332,8 +378,10 @@ async def submit(pool, dataset_id, user_id, operation, payload):
         # The targets are the exact membership. Re-sending the list as each unit's filter
         # costs a linear scan per row once PostgreSQL switches to a generic plan.
         payload['filters'] = None
-    ids = list(dict.fromkeys(ids))
     _require_sample_ids(ids)
+    listed, spared = bool(ids), set(payload.get('excluded_ids') or ())
+    # Those the request spares are no targets: a value sent for one is not judged either, as in an edit made at once.
+    ids = [sid for sid in dict.fromkeys(ids) if sid not in spared]
     if payload.get('selection_token'):
         tokens.add(payload['selection_token'])
     # A concept that isn't the dataset's is refused now, not when the first unit runs.
@@ -369,13 +417,6 @@ async def submit(pool, dataset_id, user_id, operation, payload):
 
     if payload.get('filters'):
         await field_kinds.reading(pool, dataset_id, payload['filters'], with_record)
-    if operation == 'delete_embeddings' and payload.get('filters') and _matches_every_sample(predicate):
-        # Only filters == {} deletes a whole field (delete_embedding_field); a filter is never a silent everything.
-        raise HTTPException(
-            400,
-            'The filter has a condition without a value, so it would select every sample. Complete the filter, '
-            'or delete the whole field with filters {} (delete_embedding_field)',
-        )
     try:
         async with job_queue._transaction(pool) as connection:
             # Serialize with index builds and reverts before taking the lifecycle gate.
@@ -486,7 +527,7 @@ async def submit(pool, dataset_id, user_id, operation, payload):
                 args={
                     **payload,
                     'operation': operation,
-                    'explicit': bool(ids)
+                    'explicit': listed
                     or id_filter
                     or updates is not None
                     or (
@@ -496,6 +537,7 @@ async def submit(pool, dataset_id, user_id, operation, payload):
                     ),
                     'predicate': predicate,
                     'typed_predicate_args': _freeze_value(args),
+                    **({'filter_accepted': True} if payload.get('filters') else {}),  # _require_accepted
                     **own,
                     **(
                         {'kinds_predicate': kinds_predicate, 'typed_kinds_predicate_args': _freeze_value(kinds_args)}
@@ -1324,6 +1366,7 @@ def handler(pool):
     async def measure(job):
         if job['kind'] != KIND or job['lane'] != 'user':
             raise ValueError('Bulk mutations require the user lane')
+        _require_accepted(job)
         if _undecided(job):
             return await _find(pool, job)
         request = job['args']

@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import asyncpg
 from fastapi import HTTPException
 
-from . import follower_sync, sample_ids
+from . import bulk_jobs, follower_sync, sample_ids
 from .routers import datasets as datasets_router
 from .routers import followers
 
@@ -64,31 +64,37 @@ async def send(client, mirror: dict, method: str, path: str, body=None):
 
 async def forward_tags(source, dataset_id: int, request, user: dict) -> dict:
     """A bulk tag edit on a mirror, by ids, a selection or filters: sent to the primary for the same samples there,
-    saying who made it here (made_by: shown there, never used for access)."""
+    saying who made it here (made_by: shown there, never used for access). The samples are those a bulk job would take:
+    no job is made here, so what one asks of its filter (bulk_jobs.submit) is asked here."""
     mirror = await mirror_of(source, dataset_id)
     assert mirror is not None
     require_both_ways(mirror, 'tags', 'tags')
-    if request.filters is not None:
-        args: list = []
-        predicate, _ = datasets_router.parse_filter_node(
+    selections = bulk_jobs.selection_tokens(request.filters)
+    args: list = []
+    where = 'TRUE'
+    if request.filters:
+        array_columns = await datasets_router.get_dataset_array_columns(dataset_id)
+        bulk_jobs._require_complete(request.filters, dataset_id, array_columns, 'tag')
+        where, _ = datasets_router.parse_filter_node(
             request.filters,
             args,
             1,
             None,
             None,
             dataset_id,
-            array_columns=await datasets_router.get_dataset_array_columns(dataset_id),
+            array_columns=array_columns,
         )
-        args.append(dataset_id)
-        target = f'({predicate}) AND dataset_id = ${len(args)}'
-    else:
-        target, args = datasets_router._bulk_target_predicate(request, dataset_id, start_index=1)
+    target, named = datasets_router._bulk_target_predicate(request, dataset_id, start_index=len(args) + 1)
+    args += named
     rows = await source.fetch(
         f"""SELECT origin_id FROM mirror_samples WHERE dataset_id = ${len(args) + 1}
-            AND sample_id IN (SELECT id FROM samples WHERE {target}) ORDER BY 1""",
+            AND sample_id IN (SELECT id FROM samples WHERE ({where}) AND {target}) ORDER BY 1""",
         *args,
         dataset_id,
     )
+    # After the read: alive now, they were alive when it read them. A NOT of one that had expired is every sample.
+    for token in {*selections, request.selection_token}:
+        await datasets_router._require_live_selection(token, source)
     origin_ids = [row['origin_id'] for row in rows]
     updated = queued = skipped = 0
     async with follower_sync.connect(mirror, await follower_sync.installation_id(source)) as client:

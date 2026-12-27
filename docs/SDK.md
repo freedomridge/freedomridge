@@ -826,6 +826,9 @@ for sample in dataset.filter(scene="highway").iter_samples(autosave=True):
     # No need to call sample.save() - it's automatic!
 ```
 
+The loop saves every sample the view reads, and a condition without a value narrows nothing there
+([Bulk Edits by a View](#bulk-edits-by-a-view)).
+
 ##### Batch Size Tuning
 
 A view's `iter_samples()` fetches pages of the view's `limit()` if one is set,
@@ -1040,6 +1043,40 @@ dataset.set_values(view.ids(), "reviewed", True)
 # Set a DIFFERENT value per sample (e.g. scores)
 dataset.set_values_per_sample("priority", {12: 0.9, 15: 0.3, 21: 0.7})
 ```
+
+### Bulk Edits by a View
+
+```python
+dataset.filter(scene="highway").tag_samples(["processed"])     # and untag_samples
+dataset.filter(scene="highway").set_values("reviewed", True)
+dataset.all().tag_samples(["seen"])                            # every sample of the dataset
+```
+
+A view with no filter means every sample. The filter of any other view must be complete, as
+[a delete's must](#deleting-samples-by-a-view), where the values that count are listed: an edit by a filter with a
+condition that has no value is refused (400, raised as the usual `requests.HTTPError`), the message names the condition,
+and nothing is changed. It holds for `tag_samples`, `untag_samples`, `set_values`, `delete_samples` and
+`delete_embeddings`, on a mirror too. Three calls that a script may hold:
+
+```python
+# An exclusion that came out empty. It leaves nothing out, so leave it out:
+view = dataset.all()
+if done:                                              # view.exclude(F("id").is_in([])) is refused
+    view = view.exclude(F("id").is_in(done))
+view.tag_samples(["todo"])
+
+# "Has a value" is exists(), not a comparison with None:
+dataset.filter(F("farm").exists()).tag_samples(["known"])    # F("farm") != None is refused
+
+# A saved view with a card that is not filled in: on the page the card narrows nothing. Fill it in or take it out,
+# and save the view again:
+dataset.load_view("to review").tag_samples(["done"])
+```
+
+What the server is not told to write, it can't check: a view that is only read may have such a filter, and a condition
+without a value then narrows nothing. A script that reads by it and writes what it read changes more than was meant,
+without an error: a loop with `iter_samples(autosave=True)`, or `other.add_samples_from(view)`, which copies every
+sample. Where a threshold or a list is computed, check that it is not empty first.
 
 ## Sharing a dataset
 
@@ -2134,7 +2171,7 @@ image) is decided once, when the job begins and before it changes anything
 
 A selection the filter names (`in_selection`, made in the app) is looked up when the delete is asked for, wherever it
 stands in the filter: one that has expired is refused with 410, and one that is live is kept until the job is done with
-it. The same holds for a bulk tag or metadata edit of a dataset's own samples and for deleting a field's vectors.
+it. The same holds for a bulk tag or metadata edit and for deleting a field's vectors.
 
 ### Deleting a field's vectors
 

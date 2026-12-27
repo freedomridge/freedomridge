@@ -23,6 +23,33 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 - **Upgrade the compute workers too** (`python -m fridge.worker`), in either order with the server. A worker of an
   earlier release goes on calling an image "too large" when the machine was only busy, until it is upgraded; a new
   worker beside a server of an earlier release works.
+- **Three bulk edits that a script may hold are refused now, and have to be written differently.** They are a tag, a set
+  or a delete of vectors by a filter with a condition that has no value (Fixed, below). The server answers 400, the SDK
+  raises `requests.HTTPError`, and nothing is changed. A bulk delete of samples has refused the same since 3.4.0.
+
+  ```python
+  # 1. An exclusion that came out empty. On the night nothing was done yet, `done` is []:
+  view.exclude(F("id").is_in(done)).tag_samples(["todo"])          # before: tagged every sample of the view
+  if done:                                                         # now: leave the exclusion out when it is empty
+      view = view.exclude(F("id").is_in(done))
+  view.tag_samples(["todo"])
+
+  # 2. A comparison with None for "has a value":
+  view.match(F("farm") != None).tag_samples(["known"])             # before: missed a farm called "None"
+  view.match(F("farm").exists()).tag_samples(["known"])            # now
+
+  # 3. A saved view with a filter card that is not filled in:
+  dataset.load_view("to review").tag_samples(["done"])             # before: as if the card were not there
+  # now: open the view on the page, fill the card in or take it out, and save the view again. The refusal names the
+  # card: "The condition 'score >' has an empty text for its value".
+  ```
+
+  A request made without the SDK is also refused when it holds a key the request does not take, a key of your own such
+  as `dry_run` or a note included, or an empty `selection_token` (leave the key out, or send `null`).
+- **A bulk edit still waiting from before the upgrade** is refused as well if its filter has a condition without a
+  value: a queued one when its turn comes, a stopped one when it is resumed, one that was under way when it goes on.
+  What it had changed stays, nothing more is changed, and its error in Job history says to discard it. Other waiting
+  jobs go on.
 
 ### Added
 
@@ -179,6 +206,37 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   Three things can still be slow: a patch map that was just uploaded, until the database has analysed it; the first
   page for a lasso around a small part of a whole-image map, the slower the more points are inside (0.4 seconds for
   400, 2 for 3,200); and a small dataset beside a much larger one, some of whose samples are read with it.
+- **A bulk edit no longer changes every sample because something in its filter came out empty.** 3.4.0 mended this for a
+  bulk delete; a tag, a set and a delete of a field's vectors went on reading a condition without a value as no
+  condition. `view.match(F('score') < threshold).tag_samples(['low'])` with a threshold of `None` tagged every sample
+  of the dataset, and said that it had succeeded; beside other conditions it tagged all that those select. Now the
+  server answers 400, names the condition, says what to write instead and changes nothing
+  ([Bulk Edits by a View](docs/SDK.md#bulk-edits-by-a-view)). It holds for a mirror's own fields too. The empty filter
+  `{}` (a view with no filter) still means every sample, and `is_in([])` by itself still none. The page sends no such
+  filter with an edit. Not covered: a script that reads by such a view and writes what it read, with
+  `iter_samples(autosave=True)` or `add_samples_from`.
+- **A mirror's tag edit by a filter keeps to what was asked.** Where a mirror's tags go to its primary, the edit
+  checked nothing. A filter that names an expired selection, turned around by a NOT, tagged every sample there; so did
+  one with a condition without a value; and `sample_ids`, a `selection_token` or `excluded_ids` sent with a filter were
+  ignored, so the samples to be spared were tagged. All of it is as in a dataset of your own now.
+- **`filters: {}` works in a mirror's tag edit.** It is every sample, as in every other bulk edit, and was refused
+  there. So `dataset.all().tag_samples([...])` on a mirror whose tags go to its primary now tags every sample of the
+  primary's dataset, at the access any tag edit from the mirror has there.
+- **A bulk request does what each of its keys says, or is refused, with one exception (`updates`, below).**
+  `excluded_ids` sent with a short list of ids, or with `updates`, spared nobody; `sample_ids` sent with a small
+  selection to tag did not narrow it; and an empty `selection_token` was read as none, so that the rest of the request
+  alone decided what was changed or deleted. The first two are honoured now, whether the edit is made at once or as a
+  job, and an empty token is refused. A key that a bulk tag, set, delete or delete of vectors does not know is refused
+  too, with the names of those it takes: with `excluded_id` for `excluded_ids` the samples to be spared were changed
+  or deleted, and `dry_run` deleted for real. No release of the app or the SDK sends such a key. For these four this
+  ends the known limit of 3.4.0; a rename, clone or clear of a field still ignores a filter sent with it.
+  The exception is `updates`, which gives each sample a value of its own: `sample_ids`, `metadata` and
+  `remove_metadata_keys` sent beside it are still ignored, and its items alone say which samples change. So with
+  `sample_ids: [1]` and `updates` for samples 1 and 2, both change. Send only the items you mean, or name those to spare
+  in `excluded_ids`.
+- **Select All over 50,000 samples no longer takes everything once a selection in the filter has expired.** Where the
+  filter leaves a selection out, an expired one counted as empty, and every sample was selected. Now it is refused, in
+  words that say the selection has expired.
 
 ## 3.4.0 (2026-12-24)
 

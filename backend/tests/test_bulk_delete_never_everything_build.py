@@ -492,16 +492,14 @@ def test_what_a_complete_target_names_is_deleted_as_before(registry_database):
 
 
 @postgres
-def test_only_a_delete_of_samples_asks_for_a_complete_filter(registry_database):
-    """The other operations are as they were: vectors have a refusal of their own, and an edit goes ahead."""
+def test_every_bulk_write_asks_for_a_complete_filter(registry_database):
+    """Not the delete of samples alone: each refusal names the condition, and nothing is done."""
 
     async def scenario(database):
         await fill(database)
         filters = leaf('score', '<', None)
-        assert 'delete_embedding_field' in await refused(database, 400, 'delete_embeddings', filters=filters)
-        for operation in ('tag', 'set'):
-            submitted(await ask(operation, filters=filters))
-            assert (await finish(database))['result']['updated_count'] == len(EVERYTHING)
+        for operation in OPERATIONS:
+            assert "'score <'" in await refused(database, 400, operation, filters=filters), operation
 
     registry_database(bounded(scenario))
 

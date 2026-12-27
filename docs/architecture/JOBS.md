@@ -1638,6 +1638,11 @@ explicit-ID edits keep their synchronous result; `background: true` forces a job
 Tag and metadata targets accept `sample_ids`, `selection_token`, `excluded_ids`,
 and a frozen `filters` object; `{}` explicitly selects the dataset. Delete requires
 one of these targets and uses the same administrator policy as single delete.
+Keys sent together narrow each other, in an edit made at once as in a job: the samples are those of the filter,
+within the ids and the selection sent with it, less `excluded_ids`. An ID that is spared is not staged, and a value
+sent for it is not judged. The exception is `updates`: the items of `updates` alone say which samples change, narrowed
+by a filter, a selection and `excluded_ids`, but `sample_ids`, `metadata` and `remove_metadata_keys` sent beside it are
+ignored. With `sample_ids: [1]` and `updates` for samples 1 and 2, both change.
 
 `POST /datasets/{id}/embeddings/{field}/delete` takes the same target and administrator policy and
 submits a `bulk_mutation` job with operation `delete_embeddings`, whose result is `{deleted: n}`. Each unit
@@ -1645,9 +1650,37 @@ locks its samples `FOR NO KEY UPDATE`, takes the lifecycle gate and the dataset 
 shared like sample deletion, and deletes the field's rows from `embeddings`; coordinates, projection
 queue, rank rows and counts follow by cascade and trigger. Nothing else is removed, also when the field is
 emptied: its `embedding_map_state` and `embedding_viz_meta` rows stay. Only `filters: {}` selects the whole
-field: a non-empty filter that compiles to match every sample (its conditions have no value, so
-`parse_filter_node` gives `TRUE`) is refused with 400. Resuming it requires an administrator, like sample
-deletion.
+field. Resuming it requires an administrator, like sample deletion.
+
+**A write by a filter is never a silent everything** (`_incomplete` in `backend/bulk_jobs.py`). `filters: {}` is how
+to ask for every sample. Any other filter must be complete: each condition, at any depth, has a value where its
+operator needs one, no group is empty, and no empty list is turned around by a NOT ([which values
+count](../SDK.md#deleting-samples-by-a-view)). The filter compiler reads a condition without a value as no condition,
+because a card of the page that is not filled in yet has to leave the grid as it is; a write by such a filter changed
+every sample. One function decides it for each write by a filter: a tag, a set, a delete, a delete of a field's
+vectors, the tag and the set of a mirror's own fields, and a mirror's tag edit, which its primary makes. It is asked
+in three places:
+
+- *Where a job is asked for* (`submit`): 400, naming the condition and what to write instead; no job is made.
+- *In a mirror's tag edit* (`mirror_writes.forward_tags`), which makes no job here: the same 400, and nothing is sent.
+- *Where the runner takes a job up*, at its beginning and each time it goes on, after a restart or a resume
+  (`_require_accepted`). It is for jobs an earlier release queued. A job accepted here carries that in its arguments
+  (`filter_accepted`) and is not asked again: a field may have become a list, or taken another type, while it waited,
+  and the same condition would now be refused, half way through. A job without it ends with the error
+  `FilterNotComplete` if its filter is not complete: nothing, or nothing more, is changed. Resumed, it ends the same
+  way: discard it. Whatever else the compiler would say about that filter today is let through: such a job runs what
+  it stored. The two are told apart by kind and not by words: `_incomplete` returns what a condition lacks, and the
+  compiler raises.
+
+The selections a filter names are looked up apart (`selection_tokens`, then alive or 410), and making a Select-All
+token (`POST /datasets/{id}/selection_token`) asks that too, after it has read the samples and in the same transaction,
+so a selection that expired meanwhile leaves no token. It does not ask that the filter is complete: Select All takes
+what the grid shows, a card that is not filled in included, and the page shows how many samples that is.
+
+The four routes that write by a target (`bulk-tag`, `bulk-set`, `bulk-delete` and `embeddings/{field}/delete`) refuse
+a key they do not take (`KnownKeys` in `backend/validation.py`), also inside an item of `updates`: 400, naming the key
+and the keys they take. So is an empty `selection_token`; `null` is no token. The route a follower sends its tag edits
+to takes keys it does not know, since the two servers may run different releases.
 
 Submission polls the lifecycle gate for up to two seconds before capturing the maximum
 committed sample ID. Ingest allocates IDs under the shared gate, so submission waits
