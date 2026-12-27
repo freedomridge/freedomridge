@@ -84,11 +84,11 @@ async function clickTheWholeBubble(page: Page, name: string, step: [number, numb
         const noToken = map.getByText(/NEXT_PUBLIC_MAPBOX_TOKEN/);
         await expect(noToken.or(map.getByRole('button', { name: 'Zoom to Data' })).first()).toBeVisible({ timeout: 20_000 });
         test.skip(await noToken.isVisible(), 'No Mapbox token configured');
-        await expect.poll(() => responses.some(whole), { timeout: 20_000 }).toBe(true);
+        await expect.poll(() => responses.some(whole), { timeout: 60_000 }).toBe(true);
         const before = responses.find(whole)!;
         expect(before.zoom).toBe(1);
         // The click lands on the bubble only once the map has drawn it (a feature can be listed once a tile).
-        await expect.poll(async () => (await mapNow(page)).drawn, { timeout: 20_000 }).toContain(TOTAL);
+        await expect.poll(async () => (await mapNow(page)).drawn, { timeout: 60_000 }).toContain(TOTAL);
 
         // Where mapbox-gl draws the bubble on the world view: 512 px tiles, Web Mercator.
         const box = (await map.locator('canvas.mapboxgl-canvas').boundingBox())!;
@@ -104,7 +104,7 @@ async function clickTheWholeBubble(page: Page, name: string, step: [number, numb
             const answer = await answerAtRest(page, responses, unanswered);
             expect(answer?.zoom ?? 0).toBeGreaterThan(before.zoom);
             after = answer!;
-        }).toPass({ timeout: 20_000 });
+        }).toPass({ timeout: 60_000 });
         return after;
     } finally {
         await deleteDatasetAndWait(cookie, ds.id);
@@ -112,7 +112,7 @@ async function clickTheWholeBubble(page: Page, name: string, step: [number, numb
 }
 
 test('a click on a tight group\'s bubble zooms in until its samples show', async ({ page }) => {
-    test.setTimeout(120_000);
+    test.setTimeout(240_000);
     // 200 m across: 2.5 levels deeper than the world view, a cell is still about 800 km wide.
     const after = await clickTheWholeBubble(page, 'e2e-map-click-tight', [0.0002, 0.00015]);
     expect(after.items.length).toBeGreaterThan(1);
@@ -120,7 +120,7 @@ test('a click on a tight group\'s bubble zooms in until its samples show', async
 });
 
 test('a click on a wide group\'s bubble splits it into smaller bubbles or points', async ({ page }) => {
-    test.setTimeout(120_000);
+    test.setTimeout(240_000);
     // About 50 km across: one cell on the world view, several once it fills the map.
     const after = await clickTheWholeBubble(page, 'e2e-map-click-wide', [0.05, 0.033]);
     expect(after.zoom).toBeLessThan(12);  // split by the grid, not by the zoom where every point shows

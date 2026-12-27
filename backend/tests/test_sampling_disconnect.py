@@ -15,6 +15,19 @@ from backend.database import db
 from backend.routers import sampling
 from backend.routers.auth import get_optional_user
 
+# Seconds; each only ends a test that fails. A worker nobody tells to stop gives up before the test does, and the
+# budget is longer than the wait for the worker and the worker's own together: it runs out when the test says so.
+CEILING, WORKER_CEILING, BUDGET = 60, 30, 120
+
+
+async def until(condition, what):
+    try:
+        async with asyncio.timeout(CEILING):
+            while not condition():
+                await asyncio.sleep(0.005)
+    except TimeoutError:
+        pytest.fail(f'Waited {CEILING} s for {what}')
+
 
 @pytest.mark.parametrize(
     'role,env,demo,disconnect',
@@ -30,15 +43,16 @@ async def test_sampling_stops_through_real_middleware(monkeypatch, role, env, de
     monkeypatch.setattr(sampling, '_SAMPLING_SLOTS', asyncio.Semaphore(1))
     monkeypatch.setenv('FRIDGE_ENV', env)
     monkeypatch.setenv('DEMO_MODE', demo)
-    monkeypatch.setenv('FRIDGE_SAMPLING_BUDGET_SECONDS', '3' if disconnect else '0.2')
+    monkeypatch.setenv('FRIDGE_SAMPLING_BUDGET_SECONDS', str(BUDGET))
     monkeypatch.setattr(sampling, 'get_dataset_array_columns', AsyncMock(return_value=[]))
     monkeypatch.setattr(db, 'fetch', AsyncMock(return_value=[{'id': 1, 'meta_score': '2'}]))
-    started, finished = threading.Event(), threading.Event()
+    started, told_to_stop, finished = threading.Event(), threading.Event(), threading.Event()
 
     def calculate(rows, dimensions, request, stop, t0):
         started.set()
         try:
-            assert stop.wait(5), 'Worker outlived disconnect/budget'
+            assert stop.wait(WORKER_CEILING), 'Worker outlived disconnect/budget'
+            told_to_stop.set()
             sampling._check_cancelled(stop)
         finally:
             finished.set()
@@ -46,30 +60,42 @@ async def test_sampling_stops_through_real_middleware(monkeypatch, role, env, de
     monkeypatch.setattr(sampling, '_calculate_sample', calculate)
     monkeypatch.setitem(main.app.dependency_overrides, require_dataset_access, lambda: None)
     monkeypatch.setitem(main.app.dependency_overrides, get_optional_user, lambda: {'role': role})
-    server = uvicorn.Server(uvicorn.Config(main.app, lifespan='off', log_level='error'))
+    # The idle connection stays open for the next request, however long this test takes to send it.
+    config = uvicorn.Config(main.app, lifespan='off', log_level='error', timeout_keep_alive=BUDGET)
+    server = uvicorn.Server(config)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
         task = asyncio.create_task(server.serve(sockets=[listener]))
         try:
-            async with asyncio.timeout(3):
-                while not server.started:
-                    await asyncio.sleep(0.01)
-            async with httpx.AsyncClient(base_url=f'http://127.0.0.1:{port}') as client:
+            await until(lambda: server.started, 'the server to listen')
+            async with httpx.AsyncClient(base_url=f'http://127.0.0.1:{port}', timeout=CEILING) as client:
                 request = {'fields': ['score'], 'count': 1}
+                # Without a limit of the client's own: the waits below are its ceilings.
+                post = asyncio.create_task(client.post('/api/datasets/1/sparse-sample', json=request, timeout=None))
+                await until(lambda: started.is_set() or post.done(), 'the worker to start')
+                assert started.is_set(), f'The request ended before its worker started: {post}'
                 if disconnect:
-                    with pytest.raises(httpx.ReadTimeout):
-                        await client.post('/api/datasets/1/sparse-sample', json=request, timeout=0.3)
+                    # The client closes its socket on the unanswered request, as it does when its read times out.
+                    post.cancel()
+                    await asyncio.wait({post}, timeout=CEILING)
+                    assert post.cancelled()
                 else:
-                    response = await client.post('/api/datasets/1/sparse-sample', json=request, timeout=2)
+                    # The budget is a timer of the event loop, which the server shares with this test: move the loop's
+                    # clock on by the budget, now that the worker runs.
+                    loop = asyncio.get_running_loop()
+                    now = loop.time
+                    monkeypatch.setattr(loop, 'time', lambda: now() + BUDGET)
+                    await asyncio.wait({post}, timeout=CEILING)
+                    assert post.done(), 'The budget did not end the request'
+                    response = post.result()
                     assert response.status_code == 503
                     assert response.json()['detail'] == 'Sparse sample took too long; try a smaller count or percentage'
                     assert response.headers['Retry-After'] == '5'
-                assert started.is_set()
-                async with asyncio.timeout(1):
-                    while not finished.is_set() or sampling._SAMPLING_SLOTS.locked():
-                        await asyncio.sleep(0.005)
+                await until(finished.is_set, 'the worker to end')
+                assert told_to_stop.is_set(), 'Worker outlived disconnect/budget'
+                await until(lambda: not sampling._SAMPLING_SLOTS.locked(), 'the slot to be free')
                 monkeypatch.setattr(sampling, '_calculate_sample', lambda *args: {'sample_ids': [1], 'count': 1})
                 response = await client.post('/api/datasets/1/sparse-sample', json=request)
                 assert response.status_code == 200 and response.json()['sample_ids'] == [1]
