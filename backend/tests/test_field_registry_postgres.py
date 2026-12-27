@@ -14,6 +14,7 @@ import pytest
 from fastapi import HTTPException
 
 from backend.database import PLANNING, Database, init_connection
+from backend.request_limits import RequestConnection
 from backend.routers import datasets, embeddings, quality, versions
 from backend.tests.map_answers import json_answer
 from backend.tests.statistics_helpers import run_refresh
@@ -55,6 +56,7 @@ def registry_database(monkeypatch):
                     min_size=1,
                     max_size=pool_size,
                     init=init_connection,
+                    connection_class=RequestConnection,  # the app's: it plans a statement on a map's points its own way
                     server_settings={'search_path': f'{namespace},public', 'statement_timeout': '10000', **PLANNING},
                 )
                 await database.execute((Path(datasets.__file__).parents[1] / 'db/schema.sql').read_text())

@@ -171,6 +171,14 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   everything takes about as long, and one by a view with "Collapse duplicates" on, over images with hardly any
   copies, takes a fifth to a quarter longer. While it runs, such a job keeps a list of the samples it found, 93 MB
   for a million. The figures, and the load they were taken at, are under "What it costs" there.
+- **A lasso on a patch map no longer keeps the count, the grid, the map or a bulk job waiting in a small installation.**
+  The database could compare every image with every point inside the lasso. Counting a lasso around a quarter of a 4x4
+  patch map of 10,000 images took over 3 seconds and now takes 0.03, and in a large dataset a page could run into its
+  time limit. The same samples are selected.
+
+  Three things can still be slow: a patch map that was just uploaded, until the database has analysed it; the first
+  page for a lasso around a small part of a whole-image map, the slower the more points are inside (0.4 seconds for
+  400, 2 for 3,200); and a small dataset beside a much larger one, some of whose samples are read with it.
 
 ## 3.4.0 (2026-12-24)
 

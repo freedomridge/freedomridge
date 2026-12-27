@@ -27,6 +27,7 @@ from .job_heartbeat import (
 )
 from .job_queue import JobPolicy
 from .job_tasks import FailureBackoff, run_isolated
+from .request_limits import RequestConnection
 
 logger = logging.getLogger(__name__)
 
@@ -427,6 +428,7 @@ async def local_runner(
         max_size=maximum + 1,
         command_timeout=300,
         init=init_connection,
+        connection_class=RequestConnection,  # a bulk job's filter may ask about a map's points
         server_settings=server_settings,
     )
     try:

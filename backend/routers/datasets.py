@@ -123,7 +123,7 @@ from ..dataset_creation import blockers_message, creation_blockers, refusal_mess
 from ..diskspace import INGEST_ROW_BYTES, require_free_space
 from ..fields_digest import digest_and_marker
 from ..models import Dataset, Sample
-from ..request_limits import guest_heavy
+from ..request_limits import ON_A_MAP, guest_heavy
 from ..security import private_guest, production
 from ..validation import clean_name, clean_tags
 from .auth import get_current_user, get_optional_user, require_role
@@ -5251,11 +5251,40 @@ def _elements_sql(field: str) -> str:
     return _list_sql(f"{source}->'{key}'")
 
 
+def _point_on_map_sql(
+    field: str,
+    id_col: str,
+    args: List[Any],
+    arg_idx: int,
+    *,
+    match: Optional[str] = None,
+    box: Optional[str] = None,
+    test: Optional[str] = None,
+) -> tuple[str, int]:
+    """The row (its id column `id_col`) has a point on the field's embedding map for which `box` and `test` hold: the
+    one place that writes this condition, for every filter that asks something of a map's points.
+
+    All three are SQL about the point, a row of embedding_coordinates named `ep`. `test` is what decides, as it comes
+    (an outline's ST_Contains). `box` is what an index and the statistics can answer (ranges of ep.x and ep.y,
+    `ep.x3 IS NOT NULL`). `match` says which points are the map's, where the caller has its own way to say it (its
+    parameters already in `args`), and may say all that is asked of them, as a 3D region's does (region_points_sql);
+    without it, _lasso_field_match does.
+
+    The condition ends with a mark, ON_A_MAP, by which the connection plans the whole statement without PostgreSQL's
+    Materialize step (request_limits.planned_for_a_map, which says why). The mark goes wherever the text goes, so no
+    caller has to know: a condition on a map's points written anywhere else has no mark, and is planned as it was."""
+    if match is None:
+        match, arg_idx = _lasso_field_match(field, args, arg_idx)
+    asked = " AND ".join(part for part in (match, box, test) if part is not None)
+    return (
+        f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {id_col} AND {asked} {ON_A_MAP})"
+    ), arg_idx
+
+
 def _points_sql(field: str, id_col: str, args: List[Any], arg_idx: int) -> tuple[str, int]:
     """The row (its id column `id_col`) has a point on the field's embedding map: what an excluded lasso, and a NOT
     around a lasso, need (backend/negation.py)."""
-    match, arg_idx = _lasso_field_match(field, args, arg_idx)
-    return f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {id_col} AND {match})", arg_idx
+    return _point_on_map_sql(field, id_col, args, arg_idx)
 
 
 def _region_field_match(field: str, args: List[Any], arg_idx: int, row: str = 'ep') -> tuple[str, int]:
@@ -5291,10 +5320,7 @@ def _places3_sql(field: str, id_col: str, args: List[Any], arg_idx: int) -> tupl
     """The row (its id column `id_col`) has a place in the field's 3D layout: what a NOT around a region of that layout
     needs (backend/negation.py)."""
     match, arg_idx = _region_field_match(field, args, arg_idx)
-    return (
-        f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {id_col} "
-        f"AND {match} AND ep.x3 IS NOT NULL)"
-    ), arg_idx
+    return _point_on_map_sql(field, id_col, args, arg_idx, match=match, box="ep.x3 IS NOT NULL")
 
 
 _REGION_3D_SHAPE = (
@@ -7117,30 +7143,29 @@ def _compile_filter_node(
             layout = node.get('layout_id')
             if layout is not None and (not isinstance(layout, str) or len(layout) > 64):
                 raise HTTPException(status_code=400, detail="embedding_polygon layout_id must be a string or null")
-            field_match, arg_idx = _lasso_field_match(field, args, arg_idx)
-            in_polygon = (
-                f"ep.x BETWEEN {min(xs)} AND {max(xs)} AND ep.y BETWEEN {min(ys)} AND {max(ys)} "  # bbox pre-filter (index)  # noqa: E501
-                f"AND ST_Contains(ST_GeomFromText('{wkt}', 0), ST_SetSRID(ST_MakePoint(ep.x, ep.y), 0))"
-            )
+            # bbox pre-filter (index), then the outline itself.
+            box = f"ep.x BETWEEN {min(xs)} AND {max(xs)} AND ep.y BETWEEN {min(ys)} AND {max(ys)}"
+            in_outline = f"ST_Contains(ST_GeomFromText('{wkt}', 0), ST_SetSRID(ST_MakePoint(ep.x, ep.y), 0))"
+            if op == 'embedding_polygon_exclude' and not _PATCH_FIELD.search(field):
+                # Exclude is the NOT of the lasso (backend/negation.py): a sample with a point on this map, none of
+                # its points inside (as geo_polygon_exclude needs a location). A whole-image or object field has one
+                # point per sample (the table's key is the sample and the field), so that is one probe: its point,
+                # outside the polygon. A patch-scale field has a point per tile: one of them, and none inside (below).
+                return _point_on_map_sql(field, outer_id, args, arg_idx, test=f"NOT ({box} AND {in_outline})")
             # Match samples whose embedding point for `field` is inside the polygon. This
             # operator matches only rows that CARRY the field (objects for clip_obj, images
             # for clip_img/patch); cross-grain linking (object<->image) is applied uniformly
             # one level up by withGrain's parent_matches/has_matching_object wrappers, so it
             # is NOT duplicated here.
-            inside = (
-                f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {outer_id} "
-                f"AND {field_match} AND ep.x IS NOT NULL AND {in_polygon})"
+            inside, arg_idx = _point_on_map_sql(
+                field,
+                outer_id,
+                args,
+                arg_idx,
+                box=f"ep.x IS NOT NULL AND {box}",
+                test=in_outline,
             )
             if op == 'embedding_polygon_exclude':
-                # Exclude is the NOT of the lasso (backend/negation.py): a sample with a point on this map, none of
-                # its points inside (as geo_polygon_exclude needs a location). A whole-image or object field has one
-                # point per sample (the table's key is the sample and the field), so that is one probe: its point,
-                # outside the polygon. A patch-scale field has a point per tile: one of them, and none inside.
-                if not _PATCH_FIELD.search(field):
-                    return (
-                        f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {outer_id} "
-                        f"AND {field_match} AND NOT ({in_polygon}))"
-                    ), arg_idx
                 has_point, arg_idx = _points_sql(field, outer_id, args, arg_idx)
                 return f"({has_point} AND NOT {inside})", arg_idx
             return inside, arg_idx
@@ -7169,9 +7194,7 @@ def _compile_filter_node(
                 return "FALSE", arg_idx
             outer_id = field_mapping['id'] if (field_mapping and 'id' in field_mapping) else 'samples.id'
             inside, arg_idx = region_points_sql(field, cuts, args, arg_idx)
-            return (
-                f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {outer_id} AND {inside})"
-            ), arg_idx
+            return _point_on_map_sql(field, outer_id, args, arg_idx, match=inside)
 
         else:
             # A field leaf with an unrecognized operator must not silently match
