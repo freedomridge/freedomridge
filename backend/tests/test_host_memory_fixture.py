@@ -1,10 +1,14 @@
-"""conftest.py's fixed_host_memory is in force: a re-fit in a test runs whatever memory this machine has available."""
+"""conftest.py's fixed_host_memory is in force: in a test a re-fit runs, and the SDK's worker takes an image, whatever
+memory this machine has available."""
 
 import inspect
 import io
 import os
+import sys
+from unittest.mock import Mock
 
 import pytest
+from fridge import image_metrics_worker
 
 from backend import map_refit
 from backend.map_artifacts import LocalArtifactStore
@@ -18,14 +22,16 @@ GB = 1024**3
 
 @pytest.fixture
 def little_memory(monkeypatch):
-    """The real host_memory answers a machine with 100 MB more available than the fifth a re-fit keeps free."""
+    """The real look-ups answer a machine with 100 MB more available than the fifth that is kept free."""
     total, kept_free = 64 * GB, int(map_refit.KEEP_FREE_FRACTION * 64 * GB)
     meminfo = f'MemTotal: {total // 1024} kB\nMemAvailable: {kept_free // 1024 + 100 * 1024} kB\nSwapTotal: 0 kB\n'
 
     def opened(path, *args, **kwargs):
         return io.StringIO(meminfo) if path == '/proc/meminfo' else open(path, *args, **kwargs)
 
-    monkeypatch.setattr(map_refit, 'open', opened, raising=False)  # map_refit's own name for it, no other module's
+    monkeypatch.setitem(sys.modules, 'psutil', None)  # the SDK asks it first where it is installed
+    for module in (map_refit, image_metrics_worker):
+        monkeypatch.setattr(module, 'open', opened, raising=False)  # the module's own name for it, no other's
 
 
 @pytest.mark.skipif(not os.getenv('FRIDGE_TEST_POSTGRES_DSN'), reason='Disposable PostgreSQL required')
@@ -55,10 +61,25 @@ def test_a_re_fit_in_a_test_runs_although_the_machine_has_little_memory(
     registry_database(scenario)
 
 
-def test_a_tests_own_machine_wins_and_its_undo_brings_the_fixed_one_back(monkeypatch):
-    fixed = map_refit.host_memory
+def test_the_sdks_worker_takes_an_image_although_the_machine_has_little_memory(monkeypatch, little_memory):
+    memory = image_metrics_worker._Memory(Mock(), wait_seconds=0)
+    # What the machine itself would have made of it: the image waits.
+    with monkeypatch.context() as patch:
+        patch.setattr(image_metrics_worker, '_host_memory', inspect.unwrap(image_metrics_worker._host_memory))
+        assert not memory.try_take(GB)
+
+    assert memory.try_take(GB)
+
+
+@pytest.mark.parametrize(
+    ('module', 'name'),
+    [(map_refit, 'host_memory'), (image_metrics_worker, '_host_memory')],
+    ids=['map_refit', 'image_metrics_worker'],
+)
+def test_a_tests_own_machine_wins_and_its_undo_brings_the_fixed_one_back(monkeypatch, module, name):
+    fixed = getattr(module, name)
     assert inspect.unwrap(fixed) is not fixed  # not the real one
-    monkeypatch.setattr(map_refit, 'host_memory', lambda: (8 * GB, GB))
-    assert map_refit.host_memory() == (8 * GB, GB)
+    monkeypatch.setattr(module, name, lambda: (8 * GB, GB))
+    assert getattr(module, name)() == (8 * GB, GB)
     monkeypatch.undo()
-    assert map_refit.host_memory is fixed
+    assert getattr(module, name) is fixed

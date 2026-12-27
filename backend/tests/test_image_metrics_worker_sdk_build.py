@@ -577,6 +577,14 @@ def test_a_cancel_reaches_the_worker_which_gives_the_job_back_and_writes_nothing
     async def scenario(r):
         await built.world(r, 4)
         r.monkeypatch.setattr(image_metrics_worker, 'compute_step', slow)
+        waited: list = []  # the images that wait for memory: they are not being computed when the cancel comes
+        take = image_metrics_worker._Memory.take
+
+        def noted(memory, *sample):
+            waited.append(sample)
+            return take(memory, *sample)
+
+        r.monkeypatch.setattr(image_metrics_worker._Memory, 'take', noted)
         client = await sdk.make(r)
         worker_id = await register(client)
         job_id = await built.start(r)
@@ -587,6 +595,7 @@ def test_a_cancel_reaches_the_worker_which_gives_the_job_back_and_writes_nothing
         assert (await r.call(ADMIN, 'POST', f'/api/jobs/{job_id}/cancel')).status_code in (200, 202)
         await working
         assert (await built.job_row(r, job_id))['state'] == 'cancelled'
+        assert waited == []
         assert all(not values for values in (await built.numbers(r)).values())
 
     regions_world(scenario)

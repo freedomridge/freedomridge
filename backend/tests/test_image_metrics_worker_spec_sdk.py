@@ -312,6 +312,8 @@ def test_t22_a_link_past_half_its_life_is_never_used_the_worker_asks_again(regio
         asked = [json.loads(call.sent)['ids'] for call in run.transport.of('/links')]
         assert sum(len(ids) for ids in asked) > len(keys), 'no link was asked for again'
         all_answered_by_the_worker(run.transport, list(f.ids.values()))
+        found, _ = await ended(r, run.job_id)
+        assert found.computed == len(keys), found
 
     regions_world(scenario)
 
@@ -632,5 +634,7 @@ def test_t34_the_sdk_worker_keeps_to_the_bound_of_reads_through_the_server(regio
         all_answered_by_the_worker(run.transport, list(f.ids.values()))
         assert run.transport.most_in_flight.get('media', 0) <= 2, run.transport.most_in_flight
         assert store.most_in_flight <= 2, store.most_in_flight
+        found, _ = await ended(r, run.job_id)
+        assert found.computed == len(keys), found
 
     regions_world(scenario)
