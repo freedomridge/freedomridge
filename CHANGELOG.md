@@ -237,6 +237,14 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 - **Select All over 50,000 samples no longer takes everything once a selection in the filter has expired.** Where the
   filter leaves a selection out, an expired one counted as empty, and every sample was selected. Now it is refused, in
   words that say the selection has expired.
+- **A save no longer fails because a deleted dataset is being cleaned up.** Within a minute or so of a dataset's
+  deletion the server removes the emptied table that held its vectors. Two kinds of save, in any other dataset, could be
+  answered with an error (HTTP 500) when they met it, and nothing of them was saved: a save of samples (a change of a
+  field's type, an edit of metadata) and a save of a map's points. Each had read what it was about to write, and at that
+  very moment the clean-up asked for the same table, so it was rare. The clean-up now gets hold of everything it needs
+  before it begins: such a save goes through, held up for a moment. When the database is too busy for it, the clean-up
+  lets go and tries again a minute later. The emptied table also waits for a long read or an index build to end, on
+  whatever dataset, before it is removed.
 
 ## 3.4.0 (2026-12-24)
 

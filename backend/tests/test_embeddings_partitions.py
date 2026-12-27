@@ -12,6 +12,7 @@ from backend import dataset_deletion, index_jobs, sample_ingest
 from backend.routers import datasets
 from backend.routers.datasets import DatasetCreate
 from backend.tests import test_field_registry_postgres
+from backend.tests.partition_sweep_helpers import dropped_by_the_sweep
 from backend.tests.test_dataset_deletion import finish
 from backend.tests.test_field_registry_postgres import USER, ingest
 
@@ -23,6 +24,11 @@ async def create(database, name):
     # The fixture's datasets have explicit ids, so the sequence starts past them first.
     await database.execute("SELECT setval(pg_get_serial_sequence('datasets', 'id'), 10)")
     return await datasets.create_dataset(DatasetCreate(name=name), user=USER)
+
+
+async def swept(database, partition):
+    """What the sweep that takes the partition drops, once nobody in the database is in its way."""
+    return await dropped_by_the_sweep(lambda: dataset_deletion.sweep_partitions(database.pool), database, partition)
 
 
 async def partitions(database):
@@ -80,7 +86,7 @@ def test_the_sweeper_drops_a_deleted_datasets_emptied_partition_and_nothing_else
         await dataset_deletion.submit(database.pool, dataset['id'], USER['id'])
         await finish(database)
         assert await database.fetchval('SELECT count(*) FROM datasets WHERE id = $1', dataset['id']) == 0
-        assert await dataset_deletion.sweep_partitions(database.pool) == [f'embeddings_d{dataset['id']}']
+        assert await swept(database, f'embeddings_d{dataset['id']}') == [f'embeddings_d{dataset['id']}']
         assert await partitions(database) == ['embeddings_d1', 'embeddings_d2']
         assert await database.fetchval("SELECT to_regclass($1)", f'embeddings_d{dataset['id']}') is None
         assert await dataset_deletion.sweep_partitions(database.pool) == []
@@ -101,7 +107,7 @@ def test_the_sweeper_leaves_a_partition_it_cant_lock_for_the_next_sweep(registry
                 assert await dataset_deletion.sweep_partitions(database.pool) == []
         finally:
             await database.pool.release(reader)
-        assert await dataset_deletion.sweep_partitions(database.pool) == [f'embeddings_d{dataset['id']}']
+        assert await swept(database, f'embeddings_d{dataset['id']}') == [f'embeddings_d{dataset['id']}']
 
     registry_database(scenario)
 

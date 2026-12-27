@@ -63,8 +63,8 @@ LEANS_ON: Dict[str, str] = {
     ),
     'backend.dataset_deletion.sweep_partitions': (
         "sweep_partitions(pool): the product's partition sweep; it takes each partition's connection with "
-        'pool.acquire() and runs its DETACH, DROP and commit in connection.transaction() (start, then commit), where '
-        'the forcing holds it'
+        'pool.acquire() and runs its DETACH, DROP and commit in one connection.transaction(), each sent with '
+        'connection.execute(), where the forcing holds it; whatever it does in transactions before that one is let pass'
     ),
 }
 # Not names, also leaned on, each checked where it is used and failing with these words:
@@ -448,18 +448,31 @@ class _Lent:
         return self._owner.watch(await self._context)
 
 
+# The first statement of the transaction that detaches and drops: the DETACH, or a lock on the tables it needs. A lock
+# on the partition alone (embeddings_d5) is not one.
+DETACHES = re.compile(r'\bDETACH\b|\bLOCK\b.*\b(embeddings|samples)\b', re.IGNORECASE | re.DOTALL)
+
+
 class SweepHold:
     """A pool for dataset_deletion.sweep_partitions that forwards everything and holds the transaction in which the
-    sweep drops a partition. `at='start'`: the transaction takes the partition's lock first and waits there; the
-    sweep's own DETACH, DROP and commit follow once `go` is set. `at='commit'`: it waits just before its commit."""
+    sweep detaches and drops a partition, known by what it sends and not by its place among the sweep's transactions.
+    `at='detach'`: just before the first statement that asks for the tables of the DETACH, the transaction takes the
+    partition's lock and waits there; the sweep's own locks, DETACH, DROP and commit follow once `go` is set.
+    `at='commit'`: it waits just before the commit that follows its DROP TABLE."""
 
     def __init__(self, pool: Any, *, at: str, partition: str):
         self.pool = pool
         self.at = at
         self.partition = partition
+        self.dropped = False
         self.reached = asyncio.Event()
         self.go = asyncio.Event()
         self.pid: Optional[int] = None
+
+    async def pause(self, connection: Any) -> None:
+        self.pid = connection.get_server_pid()
+        self.reached.set()
+        await self.go.wait()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.pool, name)
@@ -487,6 +500,15 @@ class _SweepConnection:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._connection, name)
 
+    async def execute(self, query: str, *args: Any, **options: Any) -> Any:
+        if self._hold.at == 'detach' and not self._hold.reached.is_set() and DETACHES.search(query):
+            await self._connection.execute(f'LOCK TABLE "{self._hold.partition}" IN ACCESS EXCLUSIVE MODE')
+            await self._hold.pause(self._connection)
+        status = await self._connection.execute(query, *args, **options)
+        if 'DROP TABLE' in query.upper() and self._hold.partition in query:
+            self._hold.dropped = True
+        return status
+
     def transaction(self, **options: Any) -> '_HeldTransaction':
         return _HeldTransaction(self._hold, self._connection, self._connection.transaction(**options))
 
@@ -500,20 +522,12 @@ class _HeldTransaction:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._transaction, name)
 
-    async def _pause(self) -> None:
-        self._hold.pid = self._connection.get_server_pid()
-        self._hold.reached.set()
-        await self._hold.go.wait()
-
     async def start(self) -> None:
         await self._transaction.start()
-        if self._hold.at == 'start':
-            await self._connection.execute(f'LOCK TABLE "{self._hold.partition}" IN ACCESS EXCLUSIVE MODE')
-            await self._pause()
 
     async def commit(self) -> None:
-        if self._hold.at == 'commit':
-            await self._pause()
+        if self._hold.at == 'commit' and self._hold.dropped:
+            await self._hold.pause(self._connection)
         await self._transaction.commit()
 
     async def rollback(self) -> None:
@@ -974,16 +988,18 @@ def test_a_review_survives_a_table_dropped_while_its_listing_waits_for_the_table
 @pytest.mark.parametrize('hnsw', [True, False], ids=['partial HNSW index', 'only its keys'])
 @pytest.mark.parametrize('scope', list(SCOPES))
 def test_a_review_survives_the_sweep_dropping_a_partition_while_the_listing_is_under_way(spec_database, scope, hnsw):
-    """The product's sweep (its real DETACH, DROP and commit) begins while the listing is under way: its transaction
-    takes the partition's lock first, the review waits on the partition, and then the sweep goes on and commits."""
+    """The product's sweep (its real DETACH, DROP and commit) is under way with the listing: the transaction that
+    detaches and drops takes the partition's lock first, the review waits on the partition, and then the sweep goes on
+    and commits. Where the sweep drops the partition's vector index in a step before, that index has gone when the
+    review begins, and the two kinds of partition differ in nothing but that."""
 
     async def scenario(spec):
         gone = await swept_partition(spec, hnsw=hnsw)
         partition = f'embeddings_d{SWEPT}'
         watcher = await spec.connect()
-        hold = SweepHold(spec.db.pool, at='start', partition=partition)
+        hold = SweepHold(spec.db.pool, at='detach', partition=partition)
         sweep = spec.task(lean('backend.dataset_deletion.sweep_partitions')(hold))
-        await reached(hold, sweep, 'the sweep holds the partition at the start of its transaction')
+        await reached(hold, sweep, 'the sweep holds the partition and is about to detach it')
         first = len(spec.snapshots)
         running = await start_review(spec, SCOPES[scope])
         waited = await waits_on(
@@ -1010,8 +1026,8 @@ def test_a_review_survives_the_sweep_dropping_a_partition_while_the_listing_is_u
 @requires_database
 @pytest.mark.parametrize('scope', ['system', 'dataset'])
 def test_a_review_survives_the_sweep_committing_while_the_review_waits_on_its_tables(spec_database, scope):
-    """The product's sweep held at its commit before the review starts: the review waits on a table the sweep's
-    DETACH and DROP locked (samples, by the contract), then the sweep commits."""
+    """The product's sweep held at the commit of its DETACH and DROP before the review starts: the review waits on a
+    table those locked (samples, by the contract), then the sweep commits."""
 
     async def scenario(spec):
         gone = await swept_partition(spec, hnsw=True)

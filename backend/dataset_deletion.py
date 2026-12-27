@@ -441,11 +441,58 @@ def handler(pool):
 
 
 # A deleted dataset's embeddings partition, emptied by its deletion job, is dropped by this sweep beside the job
-# service's other cleanups. The DETACH takes ACCESS EXCLUSIVE on embeddings and the DROP takes it on samples (the
-# partition's FK), so each wait gives up after 100 ms: at most about 200 ms of queued queries per attempt, and the next
-# sweep tries again (a running backup holds both until it ends). Keep lock_timeout below deadlock_timeout (1 s): an
-# ingest that holds samples and then writes vectors takes the two locks in the other order, and this side must be the
-# one that just fails and retries.
+# service's other cleanups. Three steps:
+#
+# 1. Its vector indexes go: a vacuum would spend most of its time cleaning them, only for them to be dropped. First a
+#    look for a vector left, with no lock but a reader's: over a second for 10 million dead rows, and not every request
+#    keeps to its own dataset's partition. A vector changed whose sample is on the map locks them all, and so does an
+#    index review: they would wait for an exclusive lock that long. A partition that holds vectors is left as it is.
+#    Then the partition alone is locked, for milliseconds: whoever is at it (an automatic vacuum, a backup) keeps the
+#    sweep out here, before it has stood in anyone's way. Between the two a vector can only come with its dataset (it
+#    needs its sample, and that its dataset), so the dataset's row is what is asked under this lock. It guards the
+#    index alone: step 3 asks both again before anything else goes.
+# 2. A VACUUM takes the dead rows out. The DETACH checks that no coordinates and no pending rows point at the partition,
+#    and reads the dead rows for it, twice, with samples locked: a quarter of a second for 2 million. While the planner
+#    takes the partition for full it reads every dataset's points besides: half a second for 12 million. Vacuumed, the
+#    partition is counted empty and there is nothing to read. PROCESS_TOAST FALSE: vectors stored outside their rows
+#    go with the DROP. INDEX_CLEANUP ON: by itself a VACUUM that finds few dead rows (a last batch, after autovacuum had
+#    the rest) leaves them, and with them every empty page and the old count. TRUNCATE ON: also where the installation
+#    turned that off. PARALLEL 0: with two indexes over 512 kB a VACUUM takes a worker by itself and keeps the list of
+#    dead rows in shared memory. Where that is nearly full (a container has 64 MB by default) it fails, and the whole
+#    sweep with it. SKIP_LOCKED, as a VACUUM runs outside a transaction and has no limit of its own on its wait. It has
+#    5 s, as the job service's cleanups run one after another; what it did until then stays done.
+#    With a page left, step 3 would read under everyone's locks after all, so it waits for a sweep that leaves none:
+#    beside a long read that began before the deletion (it need not touch embeddings; the VACUUM can't take out what its
+#    snapshot may still see), or when somebody else had the partition just then. The size is asked, not the count: a
+#    VACUUM that was skipped leaves an old count.
+# 3. DETACH and DROP, which need ACCESS EXCLUSIVE on embeddings, on the partition and on every table a foreign key ties
+#    to it: the coordinates and pending rows, which reference it, and samples, which it references. The sweep takes them
+#    all, in that mode, before it does anything else. Never hold a weaker lock here and raise it later: the DETACH left
+#    the sweep with SHARE ROW EXCLUSIVE on samples and the DROP asked for the rest, and a request that had read samples
+#    and now wrote them then waited for the sweep as the sweep waited for it. PostgreSQL sees that as the request joins
+#    the queue and fails it at once ("deadlock detected"), waiting for neither deadlock_timeout nor this side's
+#    lock_timeout. A new foreign key to or from embeddings puts its table in this list
+#    (test_partition_sweep_locks_build reads the locks and says so).
+#    ONLY: without it the lock reaches every dataset's partition, and an index build on any of them keeps the sweep out.
+#    samples last: every request reads it, so nobody waits for it while the sweep waits for the others.
+#
+# The limits of step 3 are short, since everyone waits for it: 100 ms a wait and 250 ms a statement. Both are the
+# database's own, which ends a statement that reaches one and with it the locks, and SET LOCAL, so that they end with
+# the transaction whatever the connection does next. The five waits of the LOCK are one statement, so 250 ms together. A
+# sixth is the partition's own TOAST table (with its index), which the DROP takes and LOCK TABLE can't name: nothing
+# weaker is held on it before, so nothing is raised there. Keep the waits together below deadlock_timeout (1 s): a
+# request that holds one of the tables and waits for another looks for a deadlock once it has waited that long, and by
+# then the sweep has given up.
+#
+# A sweep that gave up leaves the database as it found it, but for the orphan's own vector indexes and dead rows, which
+# the first two steps may have taken. The next one tries again: a running backup, say, holds every table until it ends.
+_SWEEP_LOCK = (
+    'LOCK TABLE ONLY embeddings, "{partition}", embedding_coordinates, embedding_projection_pending, samples '
+    'IN ACCESS EXCLUSIVE MODE'
+)
+_VECTOR_INDEXES = """
+    SELECT i.indexrelid::regclass::text AS name FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_am am ON am.oid = c.relam WHERE i.indrelid = to_regclass($1) AND am.amname IN ('hnsw', 'ivfflat')"""
 _ORPHAN_PARTITIONS = r"""
     SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
     WHERE i.inhparent = to_regclass('embeddings') AND c.relname ~ '^embeddings_d[0-9]+$'
@@ -459,33 +506,53 @@ async def sweep_partitions(pool, limit=2):
         names = [row['relname'] for row in await connection.fetch(_ORPHAN_PARTITIONS, limit, timeout=5)]
     dropped = []
     for name in names:
-        dataset_id = int(name.removeprefix('embeddings_d'))  # the query matches ^embeddings_d[0-9]+$
         async with pool.acquire(timeout=1) as connection:
-            transaction = connection.transaction()
-            await transaction.start()
             try:
-                await connection.execute("SET LOCAL lock_timeout = '100ms'", timeout=5)
-                await connection.execute(f'ALTER TABLE embeddings DETACH PARTITION "{name}"', timeout=5)
-                # Checked again under the lock: a partition is made again for a dataset with its id (the trigger
-                # attaches one that's there), and vectors are never dropped here.
-                if await connection.fetchval('SELECT 1 FROM datasets WHERE id = $1', dataset_id, timeout=5):
-                    await transaction.rollback()
-                    continue
-                if await connection.fetchval(f'SELECT 1 FROM "{name}" LIMIT 1', timeout=5):
-                    logger.warning(
-                        '%s outlived dataset %s but still holds vectors; it was left in place',
-                        name,
-                        dataset_id,
-                    )
-                    await transaction.rollback()
-                    continue
-                await connection.execute(f'DROP TABLE "{name}"', timeout=5)
-                await transaction.commit()
-                dropped.append(name)
-            except (asyncpg.LockNotAvailableError, asyncio.TimeoutError, TimeoutError) as error:
-                await transaction.rollback()
+                if await _sweep_partition(connection, name):
+                    dropped.append(name)
+            except (
+                asyncpg.LockNotAvailableError,
+                asyncpg.QueryCanceledError,
+                asyncio.TimeoutError,
+                TimeoutError,
+            ) as error:
                 logger.info('%s is busy; the next sweep drops it: %s', name, error)
-            except BaseException:
-                await transaction.rollback()
-                raise
     return dropped
+
+
+async def _sweep_partition(connection, name):
+    if await _holds_vectors(connection, name):
+        return False
+    async with connection.transaction():
+        await connection.execute("SET LOCAL lock_timeout = '100ms'", timeout=5)
+        await connection.execute(f'LOCK TABLE "{name}" IN ACCESS EXCLUSIVE MODE', timeout=5)
+        if await _has_dataset(connection, name):
+            return False
+        for index in await connection.fetch(_VECTOR_INDEXES, name, timeout=5):
+            await connection.execute(f'DROP INDEX {index["name"]}', timeout=5)
+    options = 'SKIP_LOCKED, PROCESS_TOAST FALSE, INDEX_CLEANUP ON, TRUNCATE ON, PARALLEL 0'
+    await connection.execute(f'VACUUM ({options}) "{name}"', timeout=5)
+    if await connection.fetchval('SELECT pg_relation_size(to_regclass($1))', name, timeout=5):
+        logger.info('%s still has pages after its vacuum; the next sweep tries again', name)
+        return False
+    async with connection.transaction():
+        await connection.execute("SET LOCAL lock_timeout = '100ms'; SET LOCAL statement_timeout = '250ms'", timeout=5)
+        await connection.execute(_SWEEP_LOCK.format(partition=name), timeout=5)
+        if await _has_dataset(connection, name) or await _holds_vectors(connection, name):
+            return False
+        await connection.execute(f'ALTER TABLE embeddings DETACH PARTITION "{name}"', timeout=5)
+        await connection.execute(f'DROP TABLE "{name}"', timeout=5)
+    return True
+
+
+async def _has_dataset(connection, name):
+    """A partition is made again for a dataset with its id (the trigger attaches one that's there)."""
+    dataset_id = int(name.removeprefix('embeddings_d'))  # the query matches ^embeddings_d[0-9]+$
+    return await connection.fetchval('SELECT 1 FROM datasets WHERE id = $1', dataset_id, timeout=5) is not None
+
+
+async def _holds_vectors(connection, name):
+    if await connection.fetchval(f'SELECT 1 FROM "{name}" LIMIT 1', timeout=5) is None:
+        return False
+    logger.warning('%s outlived its dataset but still holds vectors; it was left in place', name)
+    return True
