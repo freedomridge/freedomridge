@@ -112,11 +112,15 @@ jobs:
         # temporary init server answers on the socket BEFORE it has created the `freedomridge`
         # database, and it never listens on TCP. The old runtime `apt-get install` hid that
         # race behind ~15s of delay; without it, psql hit `database "freedomridge" does not exist`.
+        # --shm-size: the compose files' shm_size (backend/tests/test_ci_harness.py). With Docker's own 64 MB a
+        # parallel hash join fails here ("could not resize shared memory segment") that an installation runs.
+        # The port lies below the ones Linux hands out by itself (from 32768): one of those, 55494, was already
+        # taken on a runner, and the job failed before any test.
         run: |
           docker build -q -f Dockerfile.db -t freedomridge-ci-db .
-          docker run -d --name ci-db \
+          docker run -d --name ci-db --shm-size=1g \
             -e POSTGRES_USER=freedomridge -e POSTGRES_PASSWORD=password -e POSTGRES_DB=freedomridge \
-            -p 127.0.0.1:55494:5432 freedomridge-ci-db
+            -p 127.0.0.1:11594:5432 freedomridge-ci-db
           timeout 90 bash -c 'until docker exec -e PGPASSWORD=password ci-db psql -h 127.0.0.1 -U freedomridge -d freedomridge -c "SELECT 1" >/dev/null 2>&1; do sleep 1; done'
           docker exec -i ci-db psql -U freedomridge -d freedomridge -v ON_ERROR_STOP=1 -q < backend/db/schema.sql
       - name: Install backend + SDK
@@ -124,7 +128,7 @@ jobs:
         run: uv sync --frozen --no-default-groups --group dev
       - name: Backend unit and PostgreSQL contract tests (shard ${{ matrix.shard }} of 4)
         env:
-          FRIDGE_TEST_POSTGRES_DSN: postgres://freedomridge:password@127.0.0.1:55494/freedomridge
+          FRIDGE_TEST_POSTGRES_DSN: postgres://freedomridge:password@127.0.0.1:11594/freedomridge
           FRIDGE_TEST_POSTGRES_CONTAINER: ci-db
           FRIDGE_DB_CONTAINER: ci-db
           FRIDGE_DB_USER: freedomridge
@@ -133,7 +137,7 @@ jobs:
       - name: Start backend
         if: matrix.shard == 1
         env:
-          DATABASE_URL: postgres://freedomridge:password@127.0.0.1:55494/freedomridge
+          DATABASE_URL: postgres://freedomridge:password@127.0.0.1:11594/freedomridge
           SESSION_COOKIE_SECURE: 'false'   # cookie must flow over plain HTTP in CI
           STORAGE_ENCRYPTION_KEY: ci-only-not-a-secret
         run: |
@@ -219,7 +223,7 @@ jobs:
         # more without their values, its own autovacuum work of 250 ms or more and checkpoints.
         run: |
           docker build -q -f Dockerfile.db -t freedomridge-ci-db .
-          docker run -d --name ci-db \
+          docker run -d --name ci-db --shm-size=1g \
             -e POSTGRES_USER=freedomridge -e POSTGRES_PASSWORD=password -e POSTGRES_DB=freedomridge \
             -p 5432:5432 freedomridge-ci-db \
             -c 'log_line_prefix=%m [%p] %a: ' -c log_timezone=UTC -c log_lock_waits=on \
@@ -303,7 +307,7 @@ jobs:
         # docker-compose.prod.yml mounts schema.sql into the db container's initdb.
         run: |
           docker build -q -f Dockerfile.db -t freedomridge-ci-db .
-          docker run -d --name ci-db \
+          docker run -d --name ci-db --shm-size=1g \
             -e POSTGRES_USER=freedomridge -e POSTGRES_PASSWORD=password -e POSTGRES_DB=freedomridge \
             -p 5432:5432 freedomridge-ci-db
           timeout 90 bash -c 'until docker exec -e PGPASSWORD=password ci-db psql -h 127.0.0.1 -U freedomridge -d freedomridge -c "SELECT 1" >/dev/null 2>&1; do sleep 1; done'

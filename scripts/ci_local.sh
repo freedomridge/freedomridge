@@ -12,9 +12,10 @@
 #   CI_LOCAL_DIR     where the clone and its logs go (default: ${TMPDIR:-/tmp}/freedomridge-ci). A clone
 #                    with its environments and node_modules takes about 3 GB; delete it once you have
 #                    read the logs.
-#   CI_LOCAL_PORT    two digits NN: the run's database, API and frontend listen on loopback ports 554NN,
-#                    80NN and 30NN, and backend-tests' shards from the second on their databases on 562NN,
-#                    563NN and so on, 56KNN for shard K (default 93).
+#   CI_LOCAL_PORT    two digits NN: the run's database, API and frontend listen on loopback ports 115NN,
+#                    80NN and 30NN, and backend-tests' shards from the second on their databases on 125NN,
+#                    135NN and so on, 1K5NN for shard K (default 93). All lie below the ports Linux hands out by
+#                    itself (net.ipv4.ip_local_port_range, from 32768): any program may hold one of those.
 #                    Give runs at the same time different values.
 #   NODE_BIN         a directory to put first on PATH, for the Node major version that ci.yml sets up.
 #   MAPBOX_ENV_FILE  an .env file with NEXT_PUBLIC_MAPBOX_TOKEN, so the map e2e test runs instead of
@@ -53,18 +54,19 @@
 #
 # The steps follow ci.yml. When ci.yml changes, update them to match and set CI_YML_SHA256 to its
 # `sha256sum`; a run stops while the two disagree.
-CI_YML_SHA256=064bac1df2d1ebbf050ee377ca02436ca0ff71657dce99227e807c37ea9b90dc
+CI_YML_SHA256=f5c1d7941d94e4b012d39c9dd8594920fc8639b001a341c2a8f2be0879de4f9f
 set -u
 
 JOBS=${2:-lint,example-tests,backend-tests,db-recovery,frontend,quality,e2e}
 P=${CI_LOCAL_PORT:-93}
 [[ $P =~ ^[0-9][0-9]$ ]] || { echo "CI_LOCAL_PORT must be two digits" >&2; exit 2; }
-DBPORT=554$P APIPORT=80$P FEPORT=30$P
-# Backend-test shards from the second on get their own databases on 56KNN (shard 1 uses the run's database).
+db_port() { echo "1${1}5$P"; } # db_port <K>: the loopback port of backend-test shard K's database
+# Shard 1 uses the run's database; the shards from the second on get their own.
+DBPORT=$(db_port 1) APIPORT=80$P FEPORT=30$P
 NSHARDS=${CI_LOCAL_SHARDS:-4}
 [[ $NSHARDS =~ ^[1-9]$ ]] || { echo "CI_LOCAL_SHARDS must be 1 to 9" >&2; exit 2; }
 SHARDS=$(seq -s ' ' 1 "$NSHARDS") SHARD_PORTS=
-for k in $(seq 2 "$NSHARDS"); do SHARD_PORTS+="56$k$P "; done
+for k in $(seq 2 "$NSHARDS"); do SHARD_PORTS+="$(db_port "$k") "; done
 for port in "$DBPORT" "$APIPORT" "$FEPORT" $SHARD_PORTS; do
   if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
     echo "Port $port is in use; choose another CI_LOCAL_PORT" >&2
@@ -98,6 +100,19 @@ for k in $(seq 2 "$NSHARDS"); do SHARD_DBS+="$DB-s$k "; done
 cd "$W" || exit 1
 mkdir -p "$L" "$W/data"
 : > "$L/summary"
+
+# Some tests read a release from git by its tag, and take the newest tag for the newest release: without that release's
+# own tag they test against an older one, and pass. The clone's tags are those of the clone it was made from. The
+# newest release is VERSION's, once CHANGELOG.md names it. While it is being cut it has no tag yet, in the very runs
+# that decide on the tag; CHANGELOG.md has no Unreleased section then, and nothing is asked.
+version=$(tr -d '[:space:]' < VERSION)
+if grep -qE "^## ${version//./\\.} \([0-9]{4}-[0-9]{2}-[0-9]{2}\)[[:space:]]*$" CHANGELOG.md &&
+  grep -qx '## Unreleased' CHANGELOG.md && ! git show-ref --verify --quiet "refs/tags/v$version"; then
+  echo "CHANGELOG.md names release $version, but the clone this run was started from has no tag v$version, so the tests" >&2
+  echo "that read the newest release from git would take an older one for it. Fetch its tags, then start again:" >&2
+  echo "  git fetch origin --tags    (in a fork: git fetch upstream --tags)" >&2
+  exit 2
+fi
 
 actual=$(sha256sum .github/workflows/ci.yml | cut -d' ' -f1)
 if [ "$actual" != "$CI_YML_SHA256" ]; then
@@ -167,10 +182,11 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
 start_db() { # start_db [container] [port] [server option ...]: a fresh database from schema.sql, as each ci.yml job starts one
+  # --shm-size is what an installation's database has (shm_size in the compose files), not Docker's own 64 MB.
   local name=${1:-$DB} port=${2:-$DBPORT}
   shift $(($# < 2 ? $# : 2))
   docker rm -fv "$name" > /dev/null 2>&1
-  docker run -d --name "$name" --tmpfs /var/lib/postgresql/data:rw,size=12g \
+  docker run -d --name "$name" --shm-size=1g --tmpfs /var/lib/postgresql/data:rw,size=12g \
     -e POSTGRES_USER=freedomridge -e POSTGRES_PASSWORD=password -e POSTGRES_DB=freedomridge \
     -p "127.0.0.1:$port:5432" "$IMAGE" "$@" > /dev/null &&
     timeout 90 bash -c "until docker exec -e PGPASSWORD=password $name psql -h 127.0.0.1 -U freedomridge -d freedomridge -c 'SELECT 1' >/dev/null 2>&1; do sleep 1; done" &&
@@ -341,7 +357,7 @@ elif want backend-tests; then
   pids=()
   for k in $SHARDS; do
     name=$DB port=$DBPORT data=$W/data
-    [ "$k" = 1 ] || { name=$DB-s$k port=56$k$P data=$W/data-s$k; }
+    [ "$k" = 1 ] || { name=$DB-s$k port=$(db_port "$k") data=$W/data-s$k; }
     mkdir -p "$data"
     (
       start_db "$name" "$port" > "$L/backend-tests-db-s$k.log" 2>&1 || { echo "shard $k: its database didn't start"; exit 2; }
