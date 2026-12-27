@@ -290,6 +290,10 @@ def test_an_image_left_to_stay_is_left_by_every_later_unit(bounded, monkeypatch)
     bounded(scenario)
 
 
+# A delete by such a filter that a release from before began unit by unit, which `cursor` in its checkpoint says, writes
+# down the images it leaves (docs/architecture/JOBS.md). A new one decides first (test_bulk_decided_once_build.py).
+
+
 async def spared(database):
     rows = await database.fetch('SELECT sample_id FROM bulk_job_targets ORDER BY sample_id')
     mark = await database.fetchval("SELECT checkpoint -> 'spared' FROM jobs")
@@ -303,7 +307,7 @@ def test_the_images_left_to_stay_are_kept_as_long_as_the_job_can_go_on(bounded, 
     async def scenario(database):
         await mixed(database)
         job_id = await ask(filters=NONE_RARE)
-        job, rows = await unit(database, await claimed(database), clock)
+        job, rows = await unit(database, await claimed(database, cursor=0), clock)
         assert (rows, await spared(database)) == (1, ([10], True))
         await database.execute(
             "UPDATE jobs SET state = 'failed', failures = 5, lease_token = NULL, lease_expires_at = NULL, "
@@ -329,7 +333,7 @@ def test_the_images_left_to_stay_and_the_mark_that_there_are_some_commit_togethe
     async def scenario(database):
         await mixed(database)
         await ask(filters=NONE_RARE)
-        job = await claimed(database)
+        job = await claimed(database, cursor=0)
         lost = "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second'"
         if case == 'committed, its runner lost':
             await unit(database, job, clock)
@@ -372,7 +376,7 @@ def test_a_unit_of_images_left_to_stay_passes_them_and_leaves_the_size(bounded, 
         images = range(101, 109)
         await place(database, [(i, None, '') for i in images] + [(i - 100, i, 'rare') for i in images])
         await ask(filters=NONE_RARE)
-        job, rows = await unit(database, await claimed(database, size=8, window=8), clock, took=3)
+        job, rows = await unit(database, await claimed(database, size=8, window=8, cursor=0), clock, took=3)
         assert (rows, (await spared(database))[0]) == (8, list(images))
         job, rows = await unit(database, job, clock)
         assert (rows, job['checkpoint']['cursor'], job['failures']) == (0, 108, 0)
@@ -387,9 +391,9 @@ def test_a_delete_cancelled_between_an_object_s_unit_and_its_image_s_leaves_both
     async def scenario(database):
         await mixed(database)
         job_id = await ask(filters=EITHER)
-        job, _ = await unit(database, await claimed(database), clock)
+        job, _ = await unit(database, await claimed(database), clock)  # finds the samples
         job, _ = await unit(database, job, clock)
-        assert job['checkpoint']['cursor'] == 4
+        assert job['checkpoint']['cursor'] == 3
         await job_queue.cancel_job(database.pool, job_id)
         job, _ = await unit(database, job, clock)
         assert job['state'] == 'cancelled'
@@ -430,7 +434,7 @@ def test_only_a_unit_with_objects_before_their_images_asks_about_the_images(boun
         await mixed(database)
         await ask(filters=RARE)
         job, rows = await unit(database, await claimed(database, window=4), clock)
-        assert (rows, asked, kept) == (1, [[10]], [[10]])  # object 3, whose image the job doesn't delete
+        assert (rows, asked, kept) == (1, [[10]], [])  # object 3, whose image the job doesn't delete
 
     bounded(scenario)
 

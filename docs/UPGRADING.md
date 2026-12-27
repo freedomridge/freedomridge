@@ -388,6 +388,10 @@ Don't run an older version against the upgraded database: its migration runner a
 the same holds: once 3.x's runner has recorded its baseline, 2.14.0 reports the database as not created
 from `schema.sql`, so going back is restoring the backup there too.
 
+A release up to 3.4.0 doesn't know the samples a newer one found for a bulk edit or delete (by a filter that looks at an
+image's objects, say, or at an object's image). Left unfinished to such a release, the job asks its filter again in each
+step, and may leave out samples it had found or change others: discard it in Job history and ask for it again.
+
 ## A development checkout
 
 ```bash

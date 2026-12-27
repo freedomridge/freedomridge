@@ -9757,9 +9757,9 @@ async def delete_unlinked_objects(
     user: dict = Depends(require_level('edit')),
 ):
     """Delete the object samples with no image of the kinds named (by default only those whose image is gone), as a
-    bulk delete of their filter: resumable units, logged for followers and statistics like any delete, each unit
-    deleting only what still matches. Never automatic. The objects are linked first, so one whose image is there is
-    never deleted. Refused on a mirror: its objects change only through its sync."""
+    bulk delete of their filter: resumable units, logged for followers and statistics like any delete, deleting what
+    matched when the job began and still has no image. Never automatic. The objects are linked first, so one whose
+    image is there is never deleted. Refused on a mirror: its objects change only through its sync."""
     if not request.kinds:
         raise HTTPException(status_code=400, detail=f'Name the kinds to delete: {", ".join(unlinked_objects.KINDS)}')
     try:

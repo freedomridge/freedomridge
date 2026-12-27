@@ -67,6 +67,38 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   navigation made while an earlier check was under way (behind a page full of pictures, for instance) got no check of
   its own, and now one follows the earlier one. And a check that is not answered within 30 seconds is given up and
   made again 5 seconds later, where one that never came back stopped every check after it until the page was reloaded.
+- **A bulk edit or delete by a filter that looks at other samples now changes what matched, no more and no less.**
+  Such a filter asks about an image's objects, an object's image, collapsed duplicates, or objects with no image. A
+  bulk job works in steps and asked its filter again in each, so its own work changed the answer for the samples after
+  it, and the job said it had succeeded. The first three known limits of 3.4.0's notes are gone with this:
+  - *A bulk edit by a filter that reaches from images to their objects can leave some of them unchanged and still say it
+    succeeded.* "Take the tag x from the images that have it and from the objects of those images": each image lost the
+    tag in its step, its objects then no longer matched in theirs, and kept it. With 1,200 tagged images and an object
+    of each, added after them, all 1,200 objects were left out. Adding a tag, setting a value and deleting a field's
+    vectors did the same.
+  - *A bulk delete by a view with "Collapse duplicates" on can also delete the hidden copies.*
+    `dataset.load_view("...").delete_samples()` could take every copy of a duplicate where the view showed one: 3,000
+    images where 1,000 matched.
+  - *Deleting the objects whose image is gone can go on to objects that name those objects.* "Delete…" beside "N
+    objects have no image", or `dataset.delete_unlinked_objects()`, took 4,500 objects where 1,500 matched. The
+    importers never write objects that name objects.
+
+  Two more deletes that were not covered are mended too: one by a list of ids sent together with such a filter, and one
+  by a filter on objects that looks at the other objects of their image.
+
+  Such a job now first finds every sample that matches, and then changes those and no others. Until its first change
+  the list of running jobs and Job history say so: "Finding the samples to change: 150,000 of 1,000,000 looked at.
+  Nothing is changed yet." Cancelled there, it has changed nothing. A sample whose own values someone edits before its
+  turn, so that it no longer matches, is still left alone. An edit of another sample no longer counts, and a filter with
+  an "or" one side of which asks only about other samples is not asked again at all: to keep a sample out of a running
+  job, cancel the job ([Bulk view mutations](docs/architecture/JOBS.md#bulk-view-mutations)).
+
+  The price is the wait for the first change: on a test machine it came after 2.4 to 2.7 seconds where 100,000 of
+  about a million samples matched, and after 7 where all of 800,000 did. A job that changes only a part of the
+  dataset is quicker than before (tagging those 100,000 took 14.9 seconds and now takes 11.0), one that changes
+  everything takes about as long, and one by a view with "Collapse duplicates" on, over images with hardly any
+  copies, takes a fifth to a quarter longer. While it runs, such a job keeps a list of the samples it found, 93 MB
+  for a million. The figures, and the load they were taken at, are under "What it costs" there.
 
 ## 3.4.0 (2026-12-24)
 

@@ -63,8 +63,9 @@ request, deleted. Each object with no image is of one kind:
   data, so a version's query refuses it (400), as it does the cross-grain operators.
 - `POST /datasets/{id}/objects/unlinked/delete` (edit) with `{"kinds": [...]}`, by default only `image_gone`,
   links first, then deletes them as a bulk delete of that filter: resumable units, logged for followers and
-  statistics like any delete, each unit deleting only what still matches (an object whose image arrived meanwhile
-  stays). The answer names the kinds and the `expected` count; the job's result has `deleted_count`. Never automatic.
+  statistics like any delete. The job deletes what matched when it began and still has no image (an object whose
+  image arrived meanwhile stays): an object that names one it deletes is of the kind `object`, and doesn't become one
+  whose image is gone for this delete. The answer names the kinds and the `expected` count; the job's result has `deleted_count`. Never automatic.
   The SDK: `dataset.delete_unlinked_objects(kinds=('image_gone',))`.
 - On a mirror the report works (its sync keeps the links, so nothing is linked there), and the delete is refused:
   its objects change only through its sync, so they go when the primary deletes them.

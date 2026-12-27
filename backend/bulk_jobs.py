@@ -8,9 +8,19 @@ from datetime import datetime
 
 from fastapi import HTTPException
 
-from . import field_kinds, field_types, image_metrics, job_queue, local_writes, negation, stale_lassos
+from . import (
+    field_kinds,
+    field_types,
+    image_metrics,
+    job_queue,
+    local_writes,
+    negation,
+    stale_lassos,
+    unlinked_objects,
+)
 from .api_errors import CodedHTTPException
 from .assistant.guard import SUB_FILTERS
+from .database import planned_for_any_values
 from .diskspace import INGEST_ROW_BYTES, require_free_space
 from .field_registry import (
     LOCAL_PREFIX,
@@ -34,6 +44,11 @@ KIND = 'bulk_mutation'
 BATCH_SIZE = 1000
 # Explicit targets are inserted after the lifecycle gate, this many per transaction.
 STAGE_BATCH_SIZE = 50000
+# The tests of a filter whose answer for a sample is read from other rows, which the job's own earlier units, or the
+# runner's upkeep beside it, may have changed by the sample's unit. A job whose filter holds one first finds every
+# sample it will change (_find), this many candidates a window, and works from that list.
+DECIDED_ONCE = frozenset({'has_matching_object', 'parent_matches', 'collapse_duplicates', unlinked_objects.OPERATOR})
+DECIDE_BATCH_SIZE = 50000
 POLICY = job_queue.JobPolicy(max_unit_seconds=15, max_failures=5, retry_seconds=2)
 _SAMPLE_IDS = range(-(2**31), 2**31)
 # The operators the empty text is no value for (_require_complete): the compiler reads such a range as every sample,
@@ -226,6 +241,64 @@ def _require_complete(filters, dataset_id, array_columns):
         )
 
 
+def _compiled(filters, args, dataset_id, array_columns):
+    """The SQL a job asks this filter with; its parameters go into `args`."""
+    from .routers import datasets
+
+    predicate, _ = datasets.parse_filter_node(
+        filters,
+        args,
+        1,
+        None,
+        None,
+        dataset_id,
+        array_columns=array_columns,
+        # Each unit tests its few samples: a region joined to the samples table would be read whole per unit.
+        region_joins=False,
+    )
+    # The job pins its selections: they outlive the two hours.
+    return predicate.replace("AND rs.created_at > statement_timestamp() - interval '2 hours'", '')
+
+
+def _decides_once(node):
+    """Whether a filter holds, at any depth, a test that is DECIDED_ONCE."""
+    return isinstance(node, dict) and (
+        str(node.get('operator', '')).lower() in DECIDED_ONCE
+        or any(_decides_once(child) for child in [*(node.get('filters') or []), node.get('value')])
+    )
+
+
+def _own_conditions(node, met=True):
+    """What of its filter a job still asks of a sample on its list, in the sample's unit: the conditions on the sample's
+    own row. Each test that is DECIDED_ONCE is taken as met, and under a NOT as not met, so a sample the filter selected
+    meets this whatever other rows say since, and only a change of its own row can spare it. The page's pair of its two
+    grids (datasets._grain_pairs) reads the two rows together: one test, taken so as a whole. An object with no image is
+    still asked that it has none, of any kind: its own row says so."""
+    from .routers import datasets
+
+    if not isinstance(node, dict):
+        return node
+    taken = {'logic': 'AND', 'filters': []} if met else {'field': 'id', 'operator': 'in', 'value': []}
+    if 'logic' in node or 'filters' in node:
+        logic, children = str(node.get('logic', 'AND')).upper(), node.get('filters') or []
+        pairs, others = datasets._grain_pairs(children) if logic == 'OR' else ([], children)
+        below = met != (logic == 'NOT')
+        return {**node, 'filters': [taken for _ in pairs] + [_own_conditions(child, below) for child in others]}
+    operator = str(node.get('operator', '')).lower()
+    if operator == unlinked_objects.OPERATOR and met:
+        return {**node, 'value': []}
+    if operator in DECIDED_ONCE:
+        return taken
+    return {**node, 'value': _own_conditions(node.get('value'), met)} if operator == 'cg_self' else node
+
+
+def _own_predicate(filters, dataset_id, array_columns):
+    """_own_conditions of a filter, compiled, as a job's args keep them."""
+    args: list = []
+    predicate = _compiled(_own_conditions(filters), args, dataset_id, array_columns)
+    return {'own_predicate': predicate, 'typed_own_args': _freeze_value(args)}
+
+
 async def submit(pool, dataset_id, user_id, operation, payload):
     from .routers import datasets
 
@@ -265,22 +338,12 @@ async def submit(pool, dataset_id, user_id, operation, payload):
     # A region this server doesn't have is refused now, not when the first unit runs.
     await datasets.require_known_regions(payload.get('filters'))
     args: list = []
-    predicate, _ = (
-        datasets.parse_filter_node(
-            payload.get('filters') or {},
-            args,
-            1,
-            None,
-            None,
-            dataset_id,
-            array_columns=await datasets.get_dataset_array_columns(dataset_id),
-            # Each unit tests its few samples: a region joined to the samples table would be read whole per unit.
-            region_joins=False,
-        )
-        if payload.get('filters')
-        else ('TRUE', 1)
-    )
-    predicate = predicate.replace("AND rs.created_at > statement_timestamp() - interval '2 hours'", '')
+    predicate, own = 'TRUE', {}
+    if payload.get('filters'):
+        array_columns = await datasets.get_dataset_array_columns(dataset_id)
+        predicate = _compiled(payload['filters'], args, dataset_id, array_columns)
+        if _decides_once(payload['filters']):
+            own = _own_predicate(payload['filters'], dataset_id, array_columns)
     # The same filter compiled with the record of which kind of row has which field (field_kinds), read now, when it is
     # compiled: on a dataset with objects it skips a kind's rows for a field the kind has never had. It starts with
     # require_field_kinds, which refuses it in a unit whose snapshot has seen a first value of a field it skips; the
@@ -290,18 +353,14 @@ async def submit(pool, dataset_id, user_id, operation, payload):
 
     async def with_record():
         nonlocal kinds_predicate
-        compiled, _ = datasets.parse_filter_node(
+        compiled = _compiled(
             payload['filters'],
             kinds_args,
-            1,
-            None,
-            None,
             dataset_id,
-            array_columns=await datasets.get_dataset_array_columns(dataset_id),
-            region_joins=False,
+            await datasets.get_dataset_array_columns(dataset_id),
         )
         if field_kinds.guarded_sql(compiled):
-            kinds_predicate = compiled.replace("AND rs.created_at > statement_timestamp() - interval '2 hours'", '')
+            kinds_predicate = compiled
 
     if payload.get('filters'):
         await field_kinds.reading(pool, dataset_id, payload['filters'], with_record)
@@ -432,6 +491,7 @@ async def submit(pool, dataset_id, user_id, operation, payload):
                     ),
                     'predicate': predicate,
                     'typed_predicate_args': _freeze_value(args),
+                    **own,
                     **(
                         {'kinds_predicate': kinds_predicate, 'typed_kinds_predicate_args': _freeze_value(kinds_args)}
                         if kinds_predicate is not None
@@ -507,13 +567,14 @@ async def _stage_targets(pool, dataset_id, job_id, ids, patches):
             async with job_queue._transaction(pool) as connection:
                 # Deletion drains job targets once sealed; stop adding any after that.
                 await connection.execute('SELECT require_writable_dataset($1)', dataset_id)
-                await connection.execute(
-                    'INSERT INTO bulk_job_targets(job_id,sample_id,patch) '
-                    'SELECT $1,id,patch FROM unnest($2::int[],$3::jsonb[]) t(id,patch)',
-                    job_id,
-                    batch,
-                    [patches[sid] for sid in batch] if patches is not None else [None] * len(batch),
-                )
+                async with planned_for_any_values(connection, 'jobs'):  # the check of each row's job
+                    await connection.execute(
+                        'INSERT INTO bulk_job_targets(job_id,sample_id,patch) '
+                        'SELECT $1,id,patch FROM unnest($2::int[],$3::jsonb[]) t(id,patch)',
+                        job_id,
+                        batch,
+                        [patches[sid] for sid in batch] if patches is not None else [None] * len(batch),
+                    )
         async with job_queue._transaction(pool) as connection:
             await connection.execute(
                 """UPDATE jobs SET available_at=clock_timestamp(),updated_at=clock_timestamp(),
@@ -608,12 +669,13 @@ async def resume(pool, job_id):
                 'for the operation again, which is judged by the type the field has now',
             )
         size, window = _sizes(job)
+        kept = {'deciding': _deciding(job)} if _undecided(job) else {'size': size, 'window': window}
         await connection.execute(
             """UPDATE jobs SET state='queued',error=NULL,failures=0,contentions=0,checkpoint=checkpoint||$2::jsonb,
                lease_token=NULL,lease_expires_at=NULL,finished_at=NULL,
                available_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1""",
             job_id,
-            {'size': size, 'window': window},  # what its failures came down to: from the top it would fail the same way
+            kept,  # what its failures came down to: from the top it would fail the same way
         )
         await connection.execute('UPDATE job_controls SET cancel_requested=FALSE WHERE job_id=$1', job_id)
         return {'job_id': str(job_id), 'state': 'queued'}
@@ -735,6 +797,21 @@ def _over_a_unit(dataset_id, sample_id, objects):
         f'The last try held only {what} and still ran out of its {job_queue.PUBLISH_TIMEOUT_SECONDS:g} seconds. '
         f'Delete it by itself with dataset.delete_sample({sample_id}) '
         f'(DELETE /api/datasets/{dataset_id}/samples/{sample_id}), then resume this job.'
+    )
+
+
+def _over_a_window(candidates):
+    """What ends a job whose last try to find samples among so many candidates (_find) ran out of time. Resume halves
+    the window once more, unless it held one."""
+    at_once = f'{candidates:,} candidates' if candidates > 1 else 'one candidate'
+    further = (
+        f'Resume goes on from here in smaller steps, {candidates // 2:,} at a time.'
+        if candidates > 1
+        else 'There is no smaller step: discard this job and ask again with a simpler filter, or with a list of ids.'
+    )
+    return (
+        f'Finding the samples to change took longer than the {job_queue.PUBLISH_TIMEOUT_SECONDS:g} seconds a step has, '
+        f'even at {at_once} at a time. Nothing has been changed. {further}'
     )
 
 
@@ -924,7 +1001,20 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None, held=None
     return count
 
 
-def _unit_variants(request):
+def _undecided(job):
+    """Whether the job has still to find what it changes (_find): its filter holds a test that is DECIDED_ONCE, and it
+    hasn't gone through all its candidates. A job that a release from before this had begun to work off (`cursor`) goes
+    on as it began, unit by unit."""
+    kept = job['checkpoint']
+    return not ('decided' in kept or 'cursor' in kept) and _decides_once(job['args'].get('filters'))
+
+
+def _listed(job):
+    """Whether bulk_job_targets holds the samples the job may change: a list of ids sent, or what it found."""
+    return job['args']['explicit'] or 'decided' in job['checkpoint']
+
+
+def _unit_variants(job):
     """The predicates a unit tries in turn (field_kinds.retrying): the one compiled with the record of which kind of row
     has which field, if the job has one, then the one that skips nothing, which nothing refuses. Each as (SQL, its
     parameters, a fresh list). Older jobs used JSON-only parameters; preserve their resumability.
@@ -933,7 +1023,12 @@ def _unit_variants(request):
     SELECT ... FOR NO KEY UPDATE waits for is rechecked against the predicate after the wait, where a skipped test is
     the constant FALSE and the guard isn't evaluated again: a row given its first value of a skipped field by a
     transaction in flight when the unit started is left out, as it would be had that write committed just after the
-    unit (READ COMMITTED). A later unit's guard sees the committed mark and runs the second predicate."""
+    unit (READ COMMITTED). A later unit's guard sees the committed mark and runs the second predicate.
+
+    Once the job has found its samples, one predicate: what is asked of them again (_own_conditions)."""
+    request = job['args']
+    if 'decided' in job['checkpoint']:
+        return [(request['own_predicate'], _restore_value(request['typed_own_args']))]
     full = (
         request['predicate'],
         _restore_value(request['typed_predicate_args'])
@@ -956,6 +1051,11 @@ def _sizes(job):
     return _halved(kept.get('size', BATCH_SIZE), job), _halved(kept.get('window', BATCH_SIZE), job)
 
 
+def _deciding(job):
+    """The most candidates the job's next window looks at (_find): kept, and halved, as a unit's sizes are."""
+    return _halved(job['checkpoint'].get('deciding', DECIDE_BATCH_SIZE), job)
+
+
 def _targets(job, variant, ids):
     """The samples among `ids` that one of the job's predicates (_unit_variants) selects: the WHERE clause, its
     parameters, and where among them the ids are."""
@@ -967,7 +1067,7 @@ def _targets(job, variant, ids):
     if request.get('selection_token'):
         args.append(request['selection_token'])
         where += f' AND id IN (SELECT sample_id FROM region_selections WHERE token=${len(args)})'
-    if job['checkpoint'].get('spared'):  # images an earlier unit judged and left to stay (publish)
+    if job['checkpoint'].get('spared'):  # images an earlier unit left to stay (_judged_before_its_objects)
         args.append(job['id'])
         where += (
             f' AND NOT EXISTS (SELECT 1 FROM bulk_job_targets t WHERE t.job_id=${len(args)} AND t.sample_id=samples.id)'
@@ -1002,7 +1102,7 @@ async def _fitting(connection, job, ids, size):
     if len(set(ids).union(*objects.values())) <= size:
         return len(ids)
     # Not all of them fit: those the job doesn't select take no room.
-    variants = _unit_variants(job['args'])
+    variants = _unit_variants(job)
     chosen = await field_kinds.retrying(variants, selected, savepoint=connection if len(variants) > 1 else None)
     if deletes and len(chosen) < len(ids):
         objects = await objects_of(sorted(chosen))
@@ -1017,33 +1117,199 @@ async def _fitting(connection, job, ids, size):
     return len(ids)
 
 
+async def _candidates(connection, job, after, limit):
+    """The next samples, in id order, that the job may change: those on its list, or the dataset's."""
+    if _listed(job):
+        return await connection.fetch(
+            'SELECT sample_id AS id FROM bulk_job_targets WHERE job_id=$1 AND sample_id>$2 '
+            'AND sample_id<=$3 ORDER BY sample_id LIMIT $4',
+            job['id'],
+            after,
+            job['barrier']['max_id'],
+            limit,
+        )
+    return await connection.fetch(
+        'SELECT id FROM samples WHERE dataset_id=$1 AND id>$2 AND id<=$3 ORDER BY id LIMIT $4',
+        job['dataset_id'],
+        after,
+        job['barrier']['max_id'],
+        limit,
+    )
+
+
+async def _begin(connection, job):
+    """What a unit, and a window of _find, takes and sets before it reads."""
+    if not await connection.fetchval('SELECT pg_try_advisory_xact_lock_shared(20261016,$1)', job['dataset_id']):
+        raise job_queue.QueueContended('Waiting for field definitions')
+    # Deleted samples and vectors cascade to map coordinates, whose triggers take the per-dataset rank
+    # fence (20261020) shared. Take it first, as they would: a full rank rebuild holds
+    # 20261016 shared and then 20261020 exclusive, so waiting inside the cascade can deadlock.
+    if job['args']['operation'] in ('delete', 'delete_embeddings') and not await connection.fetchval(
+        'SELECT pg_try_advisory_xact_lock_shared(20261020,$1)',
+        job['dataset_id'],
+    ):
+        raise job_queue.QueueContended('Waiting for a map rank rebuild')
+    # Long ID lists (exclusions, `in` filters) bind as parameters. A generic plan scans
+    # them linearly per row; a custom plan hashes them.
+    await connection.execute('SET LOCAL plan_cache_mode = force_custom_plan')
+
+
+async def _stop_on_a_stale_lasso(connection, job):
+    """The last thing a delete's unit, and its window of _find, asks: whether its filter's lassos still select what
+    they did when it was submitted."""
+    if job['args']['operation'] not in stale_lassos.DESTRUCTIVE:
+        return
+    # After the delete, in its transaction: a new layout committed before this read is seen, and the unit
+    # rolls back; one committed after it came after the delete's own reads. Jobs submitted before 2.11
+    # are checked too: their lassos carry no id, so they stop once their map is laid out again.
+    # The same for a region of a 3D layout the map lost meanwhile (its whole field was deleted).
+    filters = job['args'].get('filters')
+    stale = await stale_lassos.stale_maps(connection, job['dataset_id'], filters)
+    without_3d = await stale_lassos.maps_without_3d_layout(connection, job['dataset_id'], filters)
+    if stale or without_3d:
+        raise stale_lassos.StaleLassoRefused(stale_lassos.stopped(stale, without_3d))
+
+
+async def _count_candidates(pool, job):
+    """How many candidates the job goes through, for what it says while it finds its samples. None, and the words do
+    without, where counting a very large dataset takes longer than a statement may."""
+    listed = _listed(job)
+    with suppress(job_queue.QueueBusy):
+        async with job_queue._transaction(pool) as connection:
+            return await connection.fetchval(
+                'SELECT count(*) FROM bulk_job_targets WHERE job_id=$1 AND sample_id<=$2'
+                if listed
+                else 'SELECT count(*) FROM samples WHERE dataset_id=$1 AND id<=$2',
+                job['id'] if listed else job['dataset_id'],
+                job['barrier']['max_id'],
+            )
+    return None
+
+
+async def _find(pool, job):
+    """One window of the first phase of a job whose filter holds a test that is DECIDED_ONCE. The samples it selects
+    among the next candidates are written to bulk_job_targets in the transaction that moves the checkpoint, and nothing
+    else is; a list of ids is there already, and those it doesn't select are taken out. After the last window the job
+    works from that list. Judged unit by unit instead, a sample would match, or no longer match, by what the job itself,
+    or the runner's upkeep, changed meanwhile."""
+    request, checkpoint, limit = job['args'], dict(job['checkpoint']), _deciding(job)
+    if 'candidates' not in checkpoint:
+        checkpoint['candidates'] = await _count_candidates(pool, job)
+    at_work = False  # on the window itself, which is what out_of_time speaks of
+
+    async def publish(connection):
+        nonlocal at_work
+        began = time.monotonic()
+        await _begin(connection, job)
+        at_work = True
+        ids = [row['id'] for row in await _candidates(connection, job, checkpoint.get('looked_at', 0), limit)]
+
+        async def selected(variant):
+            where, args, _ = _targets(job, variant, ids)
+            return [row['id'] for row in await connection.fetch(f'SELECT id FROM samples WHERE {where}', *args)]
+
+        variants = _unit_variants(job)
+        savepoint = connection if len(variants) > 1 else None
+        found = await field_kinds.retrying(variants, selected, savepoint=savepoint) if ids else []
+        if request['explicit']:
+            await connection.execute(
+                'DELETE FROM bulk_job_targets WHERE job_id=$1 AND sample_id=ANY($2::int[])',
+                job['id'],
+                sorted(set(ids) - set(found)),
+            )
+        elif found:
+            async with planned_for_any_values(connection, 'jobs'):  # the check of each row's job
+                await connection.execute(
+                    'INSERT INTO bulk_job_targets(job_id,sample_id) SELECT $1,unnest($2::int[])',
+                    job['id'],
+                    found,
+                )
+        if 'own_predicate' not in request:  # a job asked for under a release from before this
+            from .routers import datasets
+
+            array_columns = await datasets.get_dataset_array_columns(job['dataset_id'], connection)
+            await connection.execute(
+                'UPDATE jobs SET args=args||$2::jsonb WHERE id=$1',
+                job['id'],
+                _own_predicate(request['filters'], job['dataset_id'], array_columns),
+            )
+        await _stop_on_a_stale_lasso(connection, job)
+        quick = time.monotonic() - began < job_queue.PUBLISH_TIMEOUT_SECONDS / 4  # as a unit's sizes grow
+        looked, total = checkpoint.get('looked', 0) + len(ids), checkpoint['candidates']
+        checkpoint.update(
+            looked=looked,
+            found=checkpoint.get('found', 0) + len(found),
+            deciding=min(DECIDE_BATCH_SIZE, limit * 2) if quick else limit,
+            **({'looked_at': ids[-1]} if len(ids) == limit else {'decided': True}),
+        )
+        # Written here and not left to the StepResult: only now is it known what the window looked at.
+        await connection.execute(
+            'UPDATE jobs SET progress_done=$2,progress_total=$3,message=$4 WHERE id=$1',
+            job['id'],
+            looked,
+            total,
+            f'Finding the samples to change: {looked:,}{"" if total is None else f" of {total:,}"} looked at. '
+            'Nothing is changed yet.',
+        )
+        at_work = False
+
+    return StepResult(
+        checkpoint=checkpoint,
+        result={_count_key(request['operation']): 0},
+        publish=publish,
+        out_of_time=lambda: _over_a_window(limit) if at_work else None,
+    )
+
+
+async def _leave_for_their_images(connection, job, objects):
+    """Notes objects of the job's list beside their images on it, which later units delete. An object goes in its
+    image's unit whatever has become of the two by then: the image may be spared, or the object moved to another."""
+    await connection.execute(
+        """UPDATE bulk_job_targets t SET patch=COALESCE(t.patch,'[]')||left_here.objects
+           FROM (SELECT image,jsonb_agg(object) AS objects FROM unnest($2::int[],$3::int[]) u(image,object)
+                 GROUP BY image) left_here
+           WHERE t.job_id=$1 AND t.sample_id=left_here.image""",
+        job['id'],
+        [row['parent_id'] for row in objects],
+        [row['id'] for row in objects],
+    )
+
+
+async def _left_for(connection, job, images):
+    """The objects earlier units left for these images (_leave_for_their_images)."""
+    rows = await connection.fetch(
+        'SELECT object::int AS id FROM bulk_job_targets t, jsonb_array_elements(t.patch) object '
+        'WHERE t.job_id=$1 AND t.sample_id=ANY($2::int[])',
+        job['id'],
+        images,
+    )
+    return {row['id'] for row in rows}
+
+
+async def _judged_before_its_objects(connection, job, images):
+    """Writes down images that stay, so that no later unit judges them once their objects are gone. Only for a delete
+    that a release from before _find began unit by unit, by a filter that looks at other rows: its list can't be made
+    any more, as some objects are gone. No new job comes here. This, and `spared` in _targets, can go at the next major
+    version, when no such job can still be waiting or resumed."""
+    await connection.execute(
+        'INSERT INTO bulk_job_targets(job_id,sample_id) SELECT $1,unnest($2::int[]) ON CONFLICT DO NOTHING',
+        job['id'],
+        sorted(images),
+    )
+
+
 def handler(pool):
     async def measure(job):
         if job['kind'] != KIND or job['lane'] != 'user':
             raise ValueError('Bulk mutations require the user lane')
+        if _undecided(job):
+            return await _find(pool, job)
         request = job['args']
         checkpoint = dict(job['checkpoint'])
-        cursor = checkpoint.get('cursor', 0)
         began = time.monotonic()
         size, window = _sizes(job)
         async with job_queue._transaction(pool) as connection:
-            if request['explicit']:
-                rows = await connection.fetch(
-                    'SELECT sample_id AS id FROM bulk_job_targets WHERE job_id=$1 AND sample_id>$2 '
-                    'AND sample_id<=$3 ORDER BY sample_id LIMIT $4',
-                    job['id'],
-                    cursor,
-                    job['barrier']['max_id'],
-                    window,
-                )
-            else:
-                rows = await connection.fetch(
-                    'SELECT id FROM samples WHERE dataset_id=$1 AND id>$2 AND id<=$3 ORDER BY id LIMIT $4',
-                    job['dataset_id'],
-                    cursor,
-                    job['barrier']['max_id'],
-                    window,
-                )
+            rows = await _candidates(connection, job, checkpoint.get('cursor', 0), window)
             if len(rows) > size or (rows and request['operation'] == 'delete'):
                 rows = rows[: await _fitting(connection, job, [row['id'] for row in rows], size)]
         if not rows:
@@ -1190,24 +1456,14 @@ def handler(pool):
         held: dict = {}  # the one sample a delete's unit is at work on (_delete), until that work is done
 
         async def publish(connection):
-            if not await connection.fetchval('SELECT pg_try_advisory_xact_lock_shared(20261016,$1)', job['dataset_id']):
-                raise job_queue.QueueContended('Waiting for field definitions')
-            # Deleted samples and vectors cascade to map coordinates, whose triggers take the per-dataset rank
-            # fence (20261020) shared. Take it first, as they would: a full rank rebuild holds
-            # 20261016 shared and then 20261020 exclusive, so waiting inside the cascade can deadlock.
-            if request['operation'] in ('delete', 'delete_embeddings') and not await connection.fetchval(
-                'SELECT pg_try_advisory_xact_lock_shared(20261020,$1)',
-                job['dataset_id'],
-            ):
-                raise job_queue.QueueContended('Waiting for a map rank rebuild')
-            # Long ID lists (exclusions, `in` filters) bind as parameters. A generic plan scans
-            # them linearly per row; a custom plan hashes them.
-            await connection.execute('SET LOCAL plan_cache_mode = force_custom_plan')
+            await _begin(connection, job)
+            found_before = request['operation'] == 'delete' and 'decided' in job['checkpoint']
+            left = await _left_for(connection, job, ids) if found_before else set()
 
             async def attempt(variant):
                 """The unit with one of the job's predicates (_unit_variants); a refused one (require_field_kinds) left
                 nothing behind (its savepoint), and the next is run."""
-                where, args, at = _targets(job, variant, ids)
+                where, args, at = _targets(job, variant, [*ids, *left])
                 # PostgreSQL rechecks row predicates after waiting for a concurrent updater.
                 # Nonmatches never get row locks (and never dirty their heap pages). Only delete changes
                 # a key: edits leave FK writers (embeddings, hashes, scores) for matching rows unblocked.
@@ -1224,33 +1480,34 @@ def handler(pool):
                     test = list(args)
                     test[at] = candidates
                     extra = f" AND id <= {int(job['barrier']['max_id'])}"
-                    if request['explicit']:
+                    if _listed(job):
                         test.append(job['id'])
                         extra += f' AND id IN (SELECT sample_id FROM bulk_job_targets WHERE job_id=${len(test)})'
                     rows = await connection.fetch(f'SELECT id FROM samples WHERE {where}{extra}', *test)
                     return {row['id'] for row in rows}
 
+                if left:
+                    # Those whose image is deleted here go with it, as its other objects do. The rest go by themselves.
+                    here = {row['id'] for row in selected}
+                    selected = [row for row in selected if row['id'] not in left or row['parent_id'] not in here]
                 images = {row['parent_id'] for row in selected if (row['parent_id'] or 0) > ids[-1]}
                 if images and request['operation'] == 'delete':
-                    # Objects whose image comes in a later unit. The filter may look at the image's objects, so the
-                    # image is judged now, while it has them. If the job deletes it, they go with it. If not, they go
-                    # now, and the image is written down, so that no later unit judges it without them.
+                    # Objects whose image comes in a later unit. If the job deletes it, they go with it, so that at
+                    # every point, a cancel's included, an image is whole or gone. If not, they go now.
                     going = await targeted(sorted(images))
+                    waiting = [row for row in selected if row['parent_id'] in going]
                     selected = [row for row in selected if row['parent_id'] not in going]
-                    if images - going and not request['explicit']:  # a list of ids has its targets in this table
-                        await connection.execute(
-                            'INSERT INTO bulk_job_targets(job_id,sample_id) SELECT $1,unnest($2::int[]) '
-                            'ON CONFLICT DO NOTHING',
-                            job['id'],
-                            sorted(images - going),
-                        )
+                    if waiting and found_before:
+                        await _leave_for_their_images(connection, job, waiting)
+                    if images - going and not _listed(job) and _decides_once(request.get('filters')):
+                        await _judged_before_its_objects(connection, job, images - going)
                         checkpoint['spared'] = True
                 if not selected:
                     return None, removed
                 ids_now = [row['id'] for row in selected]
                 return await _mutate(connection, job, ids_now, removed, targeted, held), removed
 
-            variants = _unit_variants(request)
+            variants = _unit_variants(job)
             outcome, removed_fields = await field_kinds.retrying(
                 variants,
                 attempt,
@@ -1263,19 +1520,7 @@ def handler(pool):
                     checkpoint['objects'] = checkpoint.get('objects', 0) + objects
                 else:
                     affected = outcome
-            if request['operation'] in stale_lassos.DESTRUCTIVE:
-                # After the delete, in its transaction: a new layout committed before this read is seen, and the unit
-                # rolls back; one committed after it came after the delete's own reads. Jobs submitted before 2.11
-                # are checked too: their lassos carry no id, so they stop once their map is laid out again.
-                # The same for a region of a 3D layout the map lost meanwhile (its whole field was deleted).
-                stale = await stale_lassos.stale_maps(connection, job['dataset_id'], request.get('filters'))
-                without_3d = await stale_lassos.maps_without_3d_layout(
-                    connection,
-                    job['dataset_id'],
-                    request.get('filters'),
-                )
-                if stale or without_3d:
-                    raise stale_lassos.StaleLassoRefused(stale_lassos.stopped(stale, without_3d))
+            await _stop_on_a_stale_lasso(connection, job)
             if removed_fields:
                 checkpoint['removed_fields'] = sorted(removed_fields)
             checkpoint['affected'] = checkpoint.get('affected', 0) + affected
@@ -1294,6 +1539,7 @@ def handler(pool):
         return StepResult(
             checkpoint=checkpoint,
             done=checkpoint['examined'],
+            total=checkpoint.get('found'),  # after _find, whose total was of what it looked at
             result=progress,
             message=f"{request['operation'].capitalize()}: examining captured samples",
             publish=publish,

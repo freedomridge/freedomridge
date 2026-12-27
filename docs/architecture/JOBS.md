@@ -1659,8 +1659,9 @@ grid compiles it, so cross-grain subqueries (`has_matching_object`, `parent_matc
 scoped to this dataset whatever value the filter binds first. Pure ID-membership filters
 (the SDK's id views) become explicit targets and keep no filter: membership is the target
 list, intersected with `sample_ids` when both are sent. ID values must be 32-bit integers
-(400 otherwise, before anything is queued). Explicit IDs and per-sample
-patches live in `bulk_job_targets`. The lifecycle gate is held only to capture the cutoff
+(400 otherwise, before anything is queued). `bulk_job_targets` holds the IDs a job changes: the explicit IDs with
+their per-sample patches, and the samples a job found first (below). A delete that works from a list it found notes
+there too, beside an image, the listed objects that go in the image's unit. The lifecycle gate is held only to capture the cutoff
 and queue the job; targets are then inserted after it is released, at most 50,000 per
 transaction (units ignore targets above the cutoff, so they need no gate). Until staging
 finishes the job is unclaimable (`available_at` infinity, checkpoint `staging`). If staging
@@ -1693,8 +1694,8 @@ doesn't stay with the job, and a stretch the filter leaves out is crossed in lar
 the dense stretch after it. A job checkpointed before the numbers were kept goes on at 1,000. A release from before
 that, after a rollback, ignores them and goes on as it always did: from 1,000 samples, halved for each failure in a row.
 
-Each unit evaluates the frozen filter on its candidates and locks
-only matching rows in ID order. PostgreSQL rechecks concurrently updated rows when
+Each unit evaluates the frozen filter on its candidates (of a filter that looks at other rows, what is asked again,
+below) and locks only matching rows in ID order. PostgreSQL rechecks concurrently updated rows when
 acquiring their locks; a fresh statement then rechecks the filter and its subqueries
 under those locks. Nonmatches do not acquire row locks or dirty heap pages. It atomically commits
 sample changes, the last examined ID, examined count, and actual affected count
@@ -1734,10 +1735,78 @@ in the coordinate triggers, and a full rank rebuild holds 20261016 shared then 2
 exclusive, so taking it inside the cascade could deadlock.
 
 Filter views apply to samples that existed at submission (ID at or below the captured
-cutoff) and match the filter when their unit runs; this is by design. New arrivals are never included, but an existing sample
-that is edited or re-ingested with `on_duplicate='update'` (same ID) before its unit runs
-is judged by its values at that time. Explicit IDs, pure ID views and Select-All tokens
-(everything the UI sends) are exact.
+cutoff). New arrivals are never included. A filter on the sample's own row is judged when the sample's unit runs; this
+is by design: an existing sample that is edited or re-ingested with `on_duplicate='update'` (same ID) before its unit
+runs is judged by its values at that time. A filter that looks at other rows is decided once, before the first change
+(next). Explicit IDs, pure ID views and Select-All tokens (all the UI sends, but for the delete of objects whose image
+is gone) are exact.
+
+**A filter that looks at other rows is decided once** (`_find` in `backend/bulk_jobs.py`). Four tests read other rows
+than the sample's own: `has_matching_object`, `parent_matches` (the page's pair for its two grids holds one of the two),
+`collapse_duplicates` and `unlinked_object`. The job's own units change such rows, and so does the runner's upkeep
+beside it. Judged unit by unit, an image that lost its tag made its objects, in a later unit, stop matching "objects
+whose image has the tag", and they were left; a delete of collapsed duplicates made the upkeep show the next copy,
+which then matched and went too. So a job whose filter holds one of the four, at any depth, first finds every sample
+that matches, writes its ID to `bulk_job_targets`, and then works from that list. It holds for every operation that
+takes a filter: tag, set, delete, and the delete of a field's vectors. A job whose filter holds none of the four has no
+such phase and sends the statements it always sent (`test_bulk_decided_once_build.py` compares them).
+
+- *Finding the samples.* The job goes through its candidates in windows of 50,000, as units of its own: the IDs of a
+  list sent with the filter, else the dataset's samples up to the cutoff. A window takes the locks a unit takes, then
+  reads its candidates, and writes down the IDs that match in the transaction that moves the checkpoint; the IDs of a
+  list sent that don't match are taken out of it, so each sample's own patch stays beside its ID. Nothing else is
+  written until the last window is done. The job says "Finding the samples to change: 150,000 of 1,000,000 looked at.
+  Nothing is changed yet." in the list of running jobs and in Job history, and its progress counts the candidates looked
+  at; from the first change on it counts the samples found. A window that fails halves and grows again as units do.
+  Five in a row that run out of their five seconds end the job, at 3,125 candidates from the full size: the error then
+  says that finding took too long even at so many, that nothing has been changed, and that Resume goes on at half as many.
+  Cancelled, failed or restarted here, the job has changed no sample: it goes on after the last window written, and a
+  discard drops the IDs. A delete whose map is laid out again stops at its next window, as at its next unit.
+- *When it decides.* When the job first runs, not when it was asked for: behind another job of its dataset that can be
+  much later. And the list is not one moment. Each window has its own snapshot, so another write is seen by the windows
+  after it and not by those before, and a job stopped in this phase and resumed later mixes the two moments.
+- *What is asked again.* In its unit a sample of the list is changed only if the filter's conditions on its own row
+  still hold, under the row lock and in a fresh snapshot. For that the filter is compiled a second time at submission,
+  with each of the four tests taken as met (under a NOT, as not met) and the page's pair as one test. Every sample the
+  filter selects meets this too, so only an edit of its own row can spare it. The four tests are not asked again: a
+  sample that is on the list for another row's sake, an object for its image, is changed although that row has changed
+  since. Where one side of an OR has only such a test ("images tagged x, or objects whose image is tagged x"), nothing
+  is left to ask, and no edit spares a sample of the list. To save one from a running job, cancel the job. An object
+  with no image is still asked that it has none, so one whose image arrived meanwhile stays.
+- *What it costs.* The first change waits for the whole phase: that is the price. Measured on a test machine with the
+  database in memory, each job in turns with the code before, the 1-minute load beside it:
+
+  | job | before | now | first change now | load |
+  | --- | --- | --- | --- | --- |
+  | a tenth of 1 million samples tagged | 14.9 s | 11.0 s | 2.7 s | 3.2 to 3.8 |
+  | a tenth of 1 million samples deleted | 43.4 s | 40.8 s | 2.4 s | 2.8 to 3.1 |
+  | all of 800,000 samples tagged, two turns | 75.3 and 60.8 s | 66.3 and 67.5 s | 6.8 and 7.2 s | 2.6 to 3.0 |
+
+  So about as long as before where everything matches, and quicker where the filter leaves much out. The rest was
+  measured beside other work (a load above 4), so only the proportions count. A tenth of 3 million samples was tagged
+  in about two thirds of the time before, and finding took a little under four times as long at 3 million as at 1
+  million. The dearest case is a filter that costs next to nothing to ask and leaves next to nothing out: by a view
+  with collapsed duplicates over 300,000 images with one hidden copy in a thousand, a tag edit took a fifth to a
+  quarter longer than before, for a list that saves nothing and has to be dropped again.
+
+  The longest window in any of these jobs took under 1.7 s, the runner's preparation and the count of the candidates
+  included; its publication alone has five. The list takes 93 bytes an ID, and about 165 MB of write-ahead log a
+  million IDs; the job drops it at its end, as it drops a list of IDs sent (3.4 s for 800,000). It is inserted planned
+  for any values: with the check of the row's job planned for each row's own, as it was, finding took about five times
+  as long where everything matched, and the staging of a list of IDs in its request about seven times.
+
+What another person's write does between the deciding and a sample's unit, for "images of corn, or weeds whose image is
+of corn". The middle column is how a release from before this judged it, and how a job that one began still goes on:
+
+| the other write | judged unit by unit | decided once |
+| --- | --- | --- |
+| edits an image so that it, and so its object, no longer match | both are left alone | the image is left alone; the object, whose own row is as it was, is changed or deleted |
+| edits an image so that it and its object match now | both are changed or deleted | both are left alone |
+| edits an object so that it no longer matches | left alone; a delete takes it with its image, counted under `objects_deleted` | the same |
+| moves an object to an image that doesn't match | left alone | changed or deleted |
+| deletes an image, or an object | gone, not counted, no error | the same |
+| adds an object to an image that matches | a delete takes it with the image; the others don't touch it | the same |
+| the image of an object with no image arrives | the object stays | the same |
 
 Cancel retains the committed prefix. `POST /jobs/{id}/resume` requeues the same
 failed/cancelled bulk job and cursor under a row lock. Only an administrator or the
@@ -1746,19 +1815,21 @@ Resuming a job whose dataset is gone returns 404. Expired leases recover the las
 target cleanup is itself bounded and restartable. Ordinary writes remain available
 between units.
 
-**A delete judges each image once.** Its filter may look at an image's objects, and an object can have a lower ID than
-its image. So the unit that selects an object whose image comes in a later unit judges the image then, while it still
-has its objects. If the job deletes the image, the object is left to go with it. If not, the object goes now and the
-image's ID is written to `bulk_job_targets` in the unit's transaction, with a mark in the checkpoint (`spared`): from
-then on the job leaves the image out. The IDs stay as long as the job can be resumed and go like a list's targets, at
-its end or after a discard. That is one or two statements more in a unit with such objects, and none where images have
-the lower IDs. A release from before that, after a rollback, ignores the mark and judges each image in its own unit
-again; it removes the IDs at the job's end.
+**A delete leaves every image whole or gone.** An object can have a lower ID than its image. The unit that selects an
+object whose image comes in a later unit asks whether the job deletes the image too. If so, the object is left to go
+with it, so that at every point, a cancel's included, the image is there with all its objects or gone with them. If not,
+the object goes now. That is one statement more in a unit with such objects, and none where images have the lower IDs.
+Where the job works from a list it found, the object's ID is noted beside its image's in `bulk_job_targets` (in `patch`,
+which a delete has no other use for), and it goes in the image's unit whatever has become of the two by then: the image
+may have been edited so that it stays, or the object moved to another image.
 
-Two filters are still judged unit by unit. One is a filter sent together with a list of IDs: the list's targets are in
-that table, so the job writes no image down. The app and the SDK's views send one or the other; only a direct call of
-the endpoint or of `client.bulk_delete_samples` can send both. The other is a filter on objects that looks through
-their image at its other objects, which may have gone in an earlier unit.
+**Jobs asked for before the upgrade to this.** One that has not begun decides first like any other; the second compiled
+filter it lacks is made in its first window. One that has begun goes on as it began, unit by unit. For a delete by a
+filter that looks at other rows that means: a unit that deletes an object and leaves its later image writes the image's
+ID to `bulk_job_targets`, with a mark in the checkpoint (`spared`), and later units leave the images written down out,
+also those the release before wrote down. No other job does this, and it goes at the next major version. The release
+before does not know the list a job found: run on the same database again, it judges such a job unit by unit, and a
+delete there may take the list for images to leave out.
 
 **One image too large for a unit.** A bulk delete never splits an image over two units, so at every point, a cancel's
 included, each image is whole or gone with all its objects. On the test machine where it was measured (a database in

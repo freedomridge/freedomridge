@@ -2127,6 +2127,11 @@ view.exclude(F("id").is_in(keep)).delete_samples()      # keep is []
   `exclude(F("id").is_in([]))`) it leaves nothing out, so it is refused.
 - A filter that is complete is never refused for what it selects, also when that is every sample.
 
+A bulk delete, tag or metadata edit by a filter judges each sample when it comes to it, by the values the sample has
+then; a filter that looks at other samples (an image's objects, an object's image, collapsed duplicates, objects with no
+image) is decided once, when the job begins and before it changes anything
+([Bulk view mutations](architecture/JOBS.md#bulk-view-mutations)).
+
 A selection the filter names (`in_selection`, made in the app) is looked up when the delete is asked for, wherever it
 stands in the filter: one that has expired is refused with 410, and one that is live is kept until the job is done with
 it. The same holds for a bulk tag or metadata edit of a dataset's own samples and for deleting a field's vectors.

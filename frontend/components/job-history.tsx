@@ -58,10 +58,12 @@ export function BulkJobOutcome({ job, canResume, resume, discard, pending }: {
         updated_count?: number; deleted_count?: number; objects_deleted?: number; discarded?: { by?: string | null };
     } | null | undefined;
     const count = result?.deleted_count ?? result?.updated_count;
+    // A job that first finds the samples it will change says so, and that nothing is changed yet (backend bulk_jobs._find).
+    const finding = job.progress?.message?.startsWith('Finding the samples to change') ? job.progress.message : null;
     // Deleting an image deletes its objects: those the job didn't select itself are counted apart.
     const objects = result?.objects_deleted ?? 0;
     return <p className="mt-1 text-xs text-zinc-400" role="status">
-        {count != null && <span>{count.toLocaleString()} samples {result?.deleted_count != null ? 'deleted' : 'updated'}{objects > 0
+        {finding ? <span>{finding} </span> : count != null && <span>{count.toLocaleString()} samples {result?.deleted_count != null ? 'deleted' : 'updated'}{objects > 0
             ? `, and ${objects.toLocaleString()} object${objects === 1 ? '' : 's'} with their images` : ''}. </span>}
         {stopped && (result?.discarded
             ? <>Discarded{result.discarded.by ? ` by ${result.discarded.by}` : ''}: completed chunks have been kept and the rest will not run.</>
