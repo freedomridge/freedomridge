@@ -54,7 +54,7 @@ function LoginContent() {
                 throw new Error(data.detail || 'Failed to create demo account');
             }
             // Refresh auth state and go to the page asked for, else the homepage
-            await checkAuth();
+            await checkAuth({ whenOpen: 'replace' });
             // A full load: a new guest session must discard the previous user’s in-memory view state.
             window.location.href = next();
         } catch (err: unknown) {

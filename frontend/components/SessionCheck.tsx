@@ -20,15 +20,17 @@ function withoutStatus(error: unknown): boolean {
 // while the network is down, doesn't multiply the asking. A person still signed in stays.
 export function SessionCheck() {
     const pathname = usePathname();
-    const { isAuthenticated, checkAuth } = useUser();
+    const { isAuthenticated, isLoading, checkAuth } = useUser();
     const queryClient = useQueryClient();
     const shown = useRef(pathname);
 
     useEffect(() => {
         if (shown.current === pathname) return;  // the page the tab opened on: UserContext asks as it starts
         shown.current = pathname;
-        if (isAuthenticated) void checkAuth();
-    }, [pathname, isAuthenticated, checkAuth]);
+        // A request under way may have been answered before the session ended: one more follows it. The tab's first one
+        // too (isLoading: nobody is known to be signed in yet), unless it says that nobody is.
+        if (isAuthenticated || isLoading) void checkAuth({ whenOpen: 'follow' });
+    }, [pathname, isAuthenticated, isLoading, checkAuth]);
 
     useEffect(() => {
         if (!isAuthenticated) return;

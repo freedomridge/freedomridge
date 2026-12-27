@@ -57,6 +57,16 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   ([what a revert waits for](docs/SDK.md#revert-to-a-version)). A revert beside uploads that do not stop also goes
   through now: it waits its turn, where it could be refused after three tries (HTTP 409, "Dataset changed during
   restore"). The known limit of 3.4.0, "Don't revert a dataset while uploads into it are running", is gone.
+- **Signing in with a password while the page is still finding out who you are no longer sends you back to the sign-in
+  page.** As a page opens, the app asks the server who is signed in. When that answer was slow and you signed in
+  meanwhile, the app went by it all the same: nobody was signed in when it was asked, so you were signed out again and
+  back at the sign-in page. "Try as Guest" was only held up: it went on once the older answer had come. After a
+  password change an older answer could bring the demand for a new password back. The app now asks anew after each of
+  the three, and the older answer changes nothing.
+  A tab whose session ended elsewhere now goes to sign in at the next navigation also when the page was busy: a
+  navigation made while an earlier check was under way (behind a page full of pictures, for instance) got no check of
+  its own, and now one follows the earlier one. And a check that is not answered within 30 seconds is given up and
+  made again 5 seconds later, where one that never came back stopped every check after it until the page was reloaded.
 
 ## 3.4.0 (2026-12-24)
 
