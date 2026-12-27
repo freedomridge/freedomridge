@@ -1,5 +1,6 @@
 import type { PatchScaleInfo } from './patch-scales';
 import type { ScatterPoints, ScatterRow } from './scatter-points';
+import type { RegionCut } from './scatter-camera';
 import type { ClassRule } from './class-rules';
 import type { DefaultView } from './default-view';
 import type { AccessLevel } from './access-level';
@@ -1561,7 +1562,9 @@ export interface EmbeddingsResponse {
  * gives it under `value.key`. Or, for a field asked as numbers and with nothing but numbers (`value.numbers`), one
  * float64 for each point: its number, or NaN where it has none.
  * When the request asked for 3D places, three float32 columns come after y and before any value column: each point's
- * place in the map's 3D layout, NaN in all three where it has none. The header's `fields` names the columns. */
+ * place in the map's 3D layout, NaN in all three where it has none. The header's `fields` names the columns.
+ * A patch map has one column more, before any value column: a uint32 `tile` for each point, its index in the header's
+ * `tiles` (the tile fields' names). */
 export function parseEmbeddingsBinary(buf: ArrayBuffer): EmbeddingsResponse {
     const headerLen = new DataView(buf).getUint32(0, true);
     const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, headerLen)));
@@ -1581,6 +1584,11 @@ export function parseEmbeddingsBinary(buf: ArrayBuffer): EmbeddingsResponse {
             zs: new Float32Array(buf, at + count * 20, count),
         };
         valueAt = at + count * 24;
+    }
+    if (Array.isArray(header.fields) && header.fields.includes('tile')) {
+        const tiles: string[] = header.tiles;
+        points.fieldNames = Array.from(new Uint32Array(buf, valueAt, count), tile => tiles[tile]);
+        valueAt += count * 4;
     }
     if (header.value?.numbers) {
         // Copied out: after 4-byte columns this one starts off an 8-byte boundary when the count is odd, where no
@@ -1610,12 +1618,14 @@ export async function getEmbeddings(
     valueNumbers: boolean = false,
     /** Also each point's place in the map's 3D layout (the panel's 3D view). */
     include3d: boolean = false,
+    /** The field is a patch scale: its tile column is asked for, without which its answer is JSON. */
+    tileColumn: boolean = false,
 ): Promise<EmbeddingsResponse> {
     // The points come back as binary, with one include field (the colour-by) as one more column. More fields stay
-    // JSON; the server also answers JSON for a patch map, and an older server for any include field, so branch on
-    // the actual response content-type.
+    // JSON; a patch map is answered in binary only when the tile column is asked for, and an older server answers JSON
+    // for it and for any include field, so branch on the actual response content-type.
     const wantBin = !includeFields || includeFields.length <= 1;
-    const url = `${API_BASE}/datasets/${datasetId}/embeddings/query${wantBin ? '?format=bin' : ''}`;
+    const url = `${API_BASE}/datasets/${datasetId}/embeddings/query${wantBin ? `?format=bin${tileColumn ? '&tile_column=true' : ''}` : ''}`;
     const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1662,11 +1672,13 @@ export async function lookupPatchCoordinates(
     datasetId: number,
     patches: Array<{ sample_id: number; field_name: string }>,
     again?: AskAgain,
+    /** Also each tile's place in the scale's 3D layout (x3, y3, z3: null where it has none). */
+    include3d: boolean = false,
 ): Promise<{ points: Array<{ sample_id: number; x: number; y: number; field_name: string; patch_position?: string }> }> {
     const res = await readAgain('embeddings-lookup-patches', `${API_BASE}/datasets/${datasetId}/embeddings/lookup-patches`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ patches }),
+        body: JSON.stringify({ patches, include_3d: include3d || undefined }),
     }, again);
     await ensureOk(res, 'Failed to lookup patch coordinates');
     return res.json();
@@ -1675,14 +1687,16 @@ export async function lookupPatchCoordinates(
 export async function selectEmbeddingRegion(
     datasetId: number,
     field: string,
-    polygon: [number, number][],
+    /** An outline on the 2D map, or the cuts of the lassos drawn on the 3D view. */
+    area: { polygon: [number, number][] } | { cuts: RegionCut[] },
     filters?: ComplexFilter,
+    again?: AskAgain,
 ): Promise<{ token: string | null; total: number; patches?: Array<{ sample_id: number; field_name: string }> }> {
     const res = await readAgain('embeddings-select-region', `${API_BASE}/datasets/${datasetId}/embeddings/select-region`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ field, filters, polygon }),
-    });
+        body: JSON.stringify({ field, filters, ...area }),
+    }, again);
     await ensureOk(res, 'Failed to select region');
     return res.json();
 }

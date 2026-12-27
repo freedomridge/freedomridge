@@ -2044,14 +2044,15 @@ async def get_embeddings(
 def _split_embedding_fields(names) -> list:
     """Split raw embedding field_names into [whole-image fields] + [patch SCALE
     aggregates] (e.g. 'clip_patch_4x4_r0c0' → 'clip_patch_4x4'), both sorted."""
-    whole, scales = [], set()
+    # A tile by the end of its name: a whole-image field may hold `_patch_` too (`my_patch_model`). Such a name is read
+    # by both of /fields' queries, so the whole-image names are a set as well.
+    whole, scales = set(), set()
     for fn in names:
-        if '_patch_' in fn:
-            m = _PATCH_RC_RE.search(fn)
-            if m:
-                scales.add(fn[: m.start()])
+        scale = tile_scale(fn)
+        if scale:
+            scales.add(scale)
         else:
-            whole.append(fn)
+            whole.add(fn)
     return sorted(whole) + sorted(scales)
 
 

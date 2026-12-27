@@ -122,18 +122,27 @@ def test_the_text_on_a_patch_map_is_what_it_was_but_for_the_mark():
 
 
 @pytest.mark.parametrize(
-    ('field', 'match', 'names'),
-    [('clip', 'ep.field_name = $2', 'clip'), (MAP, 'ep.field_name = ANY($2::text[])', TILES)],
+    ('field', 'match', 'given'),
+    [
+        ('clip', 'ep.field_name = ${0}', ['clip']),
+        (MAP, 'ep.field_name LIKE ${0} AND COALESCE(ep.field_name = ANY(${1}::text[]), FALSE)', [f'{MAP}_%', TILES]),
+    ],
 )
-def test_the_text_of_a_3d_region_is_what_it_was_but_for_the_mark(field, match, names):
-    """Its map's points are told by their names, a patch map's too: by all its tiles' (datasets._region_field_match)."""
+def test_the_text_of_a_3d_region_is_what_it_was_but_for_the_mark(field, match, given):
+    """Its map's points are told by their names, a patch map's too: by all its tiles', with the lasso's pattern beside
+    them for the planner (datasets._region_field_match, which says why). So a patch map's region has two parameters,
+    and under a NOT, where the condition stands twice, the second copy's numbers go on from the first's."""
     asked = {**REGION, 'field': field}
     cut = datasets._cut_3d_sql([float(n) for n in MATRIX], CORNERS, 'ep')
-    region = a_point(f'{match} AND ep.x3 IS NOT NULL AND {cut} AND {cut}')
-    placed = a_point(f'{match} AND ep.x3 IS NOT NULL')
-    assert before(asked) == (region, [names])
-    outside = f"({placed} AND NOT (COALESCE({region.replace('$2', '$3')}, FALSE)))"
-    assert before(no(asked)) == (outside, [names, names])
+
+    def region(first):
+        told = match.format(*range(first, first + len(given)))
+        return a_point(f'{told} AND ep.x3 IS NOT NULL AND {cut} AND {cut}')
+
+    placed = a_point(f'{match.format(*range(2, 2 + len(given)))} AND ep.x3 IS NOT NULL')
+    assert before(asked) == (region(2), given)
+    outside = f"({placed} AND NOT (COALESCE({region(2 + len(given))}, FALSE)))"
+    assert before(no(asked)) == (outside, [*given, *given])
 
 
 def test_a_caller_says_its_own_way_which_points_are_the_map_s():

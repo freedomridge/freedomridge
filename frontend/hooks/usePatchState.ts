@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useMemo, useEffect, useCallback } from 'react';
+import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { getPatchScales, searchSimilarPatches, type PatchSearchResult } from '@/lib/api';
 import { patchScaleLabel, patchScaleSource } from '@/lib/patch-scales';
@@ -48,7 +48,6 @@ export function usePatchState({
     // Search state
     const [searchResults, setSearchResults] = useState<PatchSearchResult[] | null>(null);
     const [searchScale, setSearchScale] = useState<string>('4x4');
-    const [searchFieldName, setSearchFieldName] = useState<string>('clip');
 
     // UI state
     const [modalPatchScale, setModalPatchScale] = useState<string | null>(null);
@@ -56,6 +55,12 @@ export function usePatchState({
 
     // Selection: per-sample array of selected patches
     const [selectedPatches, setSelectedPatches] = useState<Map<number, PatchInfo[]>>(new Map());
+
+    // Whether the selected patches are those of a lasso on a map (patches clicked in the grid keep it so): they end
+    // with the map's selection, and the rest of the lasso's tiles may still follow from the server. Not once anything
+    // else has put patches in their place or cleared them: a search, find-unlabeled, the grid's own "clear patches",
+    // a change of the view.
+    const mapTiles = useRef(false);
 
     // Clear search results AND their highlighted patches when the view no longer has a
     // patch-search stage (e.g. filters cleared). Don't clear on every searchResults change —
@@ -65,6 +70,7 @@ export function usePatchState({
             s => s.description?.startsWith('Patch Search') || s.description?.startsWith('Unlabeled')
         );
         if (!hasPatchStage) {
+            mapTiles.current = false;
             // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronize existing per-view UI state after a prop or client-mount change
             setSearchResults(null);
             setSelectedPatches(new Map());
@@ -89,11 +95,11 @@ export function usePatchState({
             });
             setSearchResults(results);
             setSearchScale(scale);
-            setSearchFieldName(fieldName);
             // Highlight the matching patch on each result image in the grid + enter patch mode,
             // so the search shows WHICH patch matched per image (not just filters the samples).
             const patchMap = new Map<number, PatchInfo[]>();
             for (const r of results) patchMap.set(r.sample_id, [{ row: r.patch_row, col: r.patch_col, scale }]);
+            mapTiles.current = false;
             setSelectedPatches(patchMap);
             setGridPatchMode(scale);
             const ids = results.map(r => r.sample_id);
@@ -127,6 +133,7 @@ export function usePatchState({
 
     // Embeddings panel / find-unlabeled patch selection handler.
     const handleEmbeddingsPatchSelection = useCallback((patches: Map<number, PatchInfo[]>) => {
+        mapTiles.current = false;
         setSelectedPatches(patches);
         // Collect the distinct scales across all selected patches. A SINGLE scale -> set
         // gridPatchMode to it (drives the interactive select overlay). MIXED scales (e.g.
@@ -138,23 +145,41 @@ export function usePatchState({
         setGridPatchMode(scales.size === 1 ? [...scales][0] : null);
     }, []);
 
-    const clearSelectedPatches = useCallback(() => setSelectedPatches(new Map()), []);
+    // The patches a lasso on a map selected. `followsUp`: the rest of that lasso's tiles, come from the server after
+    // its own; taken only while the lasso's patches still stand, so an answer on its way does not put back patches
+    // that were cleared or replaced meanwhile. (A lasso that took no drawn tile stands too: its rest may follow.)
+    const handleMapPatchSelection = useCallback((patches: Map<number, PatchInfo[]>, followsUp = false) => {
+        if (followsUp && !mapTiles.current) return;
+        handleEmbeddingsPatchSelection(patches);
+        mapTiles.current = true;
+    }, [handleEmbeddingsPatchSelection]);
 
-    // Derived: embeddings panel highlight keys (from both search + grid selection)
-    const embeddingHighlightKeys = useMemo(() => {
+    // The map's selection that made them has ended.
+    const endMapPatchSelection = useCallback(() => {
+        if (mapTiles.current) handleEmbeddingsPatchSelection(new Map());
+    }, [handleEmbeddingsPatchSelection]);
+
+    const clearSelectedPatches = useCallback(() => {
+        mapTiles.current = false;
+        setSelectedPatches(new Map());
+    }, []);
+
+    // Derived: the tiles the embeddings panel is to mark (a search's results and the grid's selection) on the patch map
+    // of `field`, as that map's own `sampleId_fieldName` keys: the tiles of its scale, named with its field. Made for
+    // the field asked for, so each tile's name is built once.
+    const embeddingHighlightKeys = useCallback((field: string) => {
+        const scale = field.slice(field.lastIndexOf('_') + 1);
         const keys = new Set<string>();
-        if (searchResults) {
-            for (const r of searchResults) {
-                keys.add(`${r.sample_id}_${searchFieldName}_patch_${searchScale}_r${r.patch_row}c${r.patch_col}`);
-            }
+        if (searchResults && searchScale === scale) {
+            for (const r of searchResults) keys.add(`${r.sample_id}_${field}_r${r.patch_row}c${r.patch_col}`);
         }
         for (const [sampleId, patches] of selectedPatches) {
             for (const p of patches) {
-                keys.add(`${sampleId}_${searchFieldName}_patch_${p.scale}_r${p.row}c${p.col}`);
+                if (p.scale === scale) keys.add(`${sampleId}_${field}_r${p.row}c${p.col}`);
             }
         }
         return keys.size > 0 ? keys : undefined;
-    }, [searchResults, searchScale, searchFieldName, selectedPatches]);
+    }, [searchResults, searchScale, selectedPatches]);
 
     // Total selected patch count
     const selectedPatchCount = useMemo(() => {
@@ -180,6 +205,8 @@ export function usePatchState({
         clearSelectedPatches,
         handlePatchGridSelect,
         handleEmbeddingsPatchSelection,
+        handleMapPatchSelection,
+        endMapPatchSelection,
 
         // Search
         handlePatchSearch,

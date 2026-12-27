@@ -58,13 +58,25 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   ([SDK.md](docs/SDK.md)); `client.upload_coordinates3` takes a tile's field name for places computed elsewhere.
   The scale has one 3D layout for all its tiles. A filter by a region of that layout selects an image when any of
   its tiles is inside, as a lasso on the 2D patch map does, and warns once the layout was made again. The server
-  does not fit a patch scale's 3D layout itself. The embeddings panel does not show it yet: that is the next piece.
-  For the panel, a patch map's points can be answered in the compact form a whole-image map has
-  (`format=bin&tile_column=true`): Open Images' 665,920 patch points with 3D places are 19 MB so, where they are
-  102 MB as JSON, and are answered in 2 seconds where JSON takes 3.
+  does not fit a patch scale's 3D layout itself.
+  A patch map's points can be answered in the compact form a whole-image map has (`format=bin&tile_column=true`),
+  and the embeddings panel asks for them so: Open Images' 665,920 patch points with 3D places are 19 MB so, where
+  they are 102 MB as JSON, and are answered in 2 seconds where JSON takes 3.
+- **The embeddings panel shows a patch map in 3D.** A patch scale that has a 3D layout switches between 2D and 3D
+  as a whole-image map does; one that has none says so, with the SDK call that makes it. A lasso on the 3D view
+  selects tiles: every tile drawn inside the outline, whatever its depth, and each further lasso narrows the
+  selection to the tiles inside all of them. The grid outlines those patches, as after a lasso on the 2D patch map.
+  On a map that shows a share of its points the region is the selection at once, and the tiles that are not drawn
+  follow from the server. A lasso on the 3D view, of a whole-image map too, tests each point three times faster.
 
 ### Changed
 
+- **A lasso on a patch map that shows a share of its points selects its region at once.** The region used to be
+  set when the server had listed the tiles inside it, which on a large map took seconds, and not at all if that
+  request failed. Now the region is there as soon as the lasso is closed, as on a whole-image map, the grid's
+  patches follow when the list comes, and if it fails the panel says that only the drawn tiles are selected.
+- **The patches of a patch search are marked on the patch map of every field at that scale**, not only on the map
+  of the field that was searched: a tile is a piece of the image, whichever model's map shows it.
 - **A patch map of more than 100,000 points shows the same points each time it is read.** Above that size the map
   shows a share of its points, and for a patch map that share was picked at random at every request: choosing
   "Color by", applying a filter again or reloading the page showed other points. The share is now always the same
@@ -87,6 +99,27 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ### Fixed
 
+- **A vector field whose name holds `_patch_` can be chosen in the embeddings panel.** The list of a dataset's
+  maps took every such name for a tile of a patch scale and left out the ones that are none (`my_patch_model`). A
+  tile is known by the end of its name (`clip_patch_4x4_r0c1`), in the list and in the panel.
+- **Patches selected in the grid are marked on the patch map of any field.** They were looked for under `clip`'s
+  name, or the name of the field last searched, whatever map the panel showed: on another field's patch map none
+  was marked.
+- **A large lasso on a patch map that shows a share of its points draws the tiles it took.** The tiles that were
+  not among the drawn points were asked of the server in one request. Above some 19,000 tiles that request is
+  larger than the megabyte the bundled nginx accepts, the refusal was not shown, and none of the tiles was drawn.
+  They are now asked for in several requests, one after another, and a request that fails is said in the panel.
+- **After a patch map is laid out again, the selected tiles that are not among its drawn points are drawn again.**
+  On a map that shows a share of its points they were looked up once and, when the map got a new layout, dropped
+  and not asked for again: they stayed selected and were not drawn.
+- **A slow answer for an earlier lasso no longer replaces the patches of a later one.** On a patch map that shows a
+  share of its points, the list of tiles for a lasso could arrive after the next lasso was drawn, or after the
+  selection was cleared, and put the earlier lasso's patches back in the grid.
+- **Ending a lasso on a patch map ends its patches in the grid.** After the region's chip was removed, the draft
+  cleared, or another selection made, the grid went on outlining the lassoed patches.
+- **"Sample" and "Reset Zoom" stay inside a narrow embeddings panel.** With field names long enough to fill the
+  "Color by" list, the first row's controls were cut off or lay outside the panel, at a third of the page's width
+  and narrower. The row now wraps and its lists shrink.
 - **Image metrics no longer call an image "too large for this server" because the machine was busy**
   ([DATASET_MANAGEMENT.md](docs/DATASET_MANAGEMENT.md#image-metrics)). An image has 110 seconds, on the clock, and is
   computed at the lowest CPU priority, so beside other work a small image could run out of time having computed almost

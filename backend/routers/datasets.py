@@ -5303,11 +5303,20 @@ def _points_sql(field: str, id_col: str, args: List[Any], arg_idx: int) -> tuple
 def _region_field_match(field: str, args: List[Any], arg_idx: int, row: str = 'ep') -> tuple[str, int]:
     """The test of an embedding_coordinates row for the map of a 3D region: a patch-scale field's tiles exactly
     (coordinates.scale_tiles), any other field by its name. A name that looks like a scale's and is none with a 3D
-    layout (a grid larger than any real one, a line break after it) is refused, at no cost."""
+    layout (a grid larger than any real one, a line break after it) is refused, at no cost.
+
+    A scale's tiles are told by their names: a pattern would give `clip_patch_1x1` the tiles of `clip_patch_1x16`,
+    since its `_` stands for any letter. The pattern beside the names is for the planner alone. Statistics that have
+    not seen these names (a scale just uploaded, another model's beside it) take `= ANY(names)` for one row of the
+    table and plan the whole statement around that: for 10,000 images of 4x4 beside a dataset of 200,000, a region's
+    count, its page and a bulk job's unit were stopped at 20 seconds. For a pattern the planner has a guess it can
+    live with (the lasso's own, _lasso_field_match), and COALESCE keeps the names out of the guess while they still
+    decide: 0.15 seconds at most for the same statements."""
     tiles = scale_tiles(field)
     if tiles is not None:
-        args.append(tiles)
-        return f"{row}.field_name = ANY(${arg_idx}::text[])", arg_idx + 1
+        args.extend([f'{field}_%', tiles])
+        names = f"COALESCE({row}.field_name = ANY(${arg_idx + 1}::text[]), FALSE)"
+        return f"{row}.field_name LIKE ${arg_idx} AND {names}", arg_idx + 2
     if _PATCH_FIELD.search(field):
         raise HTTPException(status_code=400, detail="embedding_region_3d: no patch scale has that name")
     args.append(field)

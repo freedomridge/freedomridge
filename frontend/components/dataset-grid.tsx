@@ -73,7 +73,7 @@ const GridCell = memo(function GridCell({
     );
 
     return (
-        <div className="aspect-square select-none" data-testid="grid-cell" data-selected={isSelected ? 'true' : 'false'}>
+        <div className="aspect-square select-none" data-testid="grid-cell" data-sample-id={sample.id} data-selected={isSelected ? 'true' : 'false'}>
             <div
                 className={`w-full h-full relative cursor-pointer group bg-zinc-900 border rounded-lg overflow-hidden transition-all ${isSelected
                     ? 'border-cyan-500 ring-2 ring-cyan-500 ring-offset-2 ring-offset-zinc-950'

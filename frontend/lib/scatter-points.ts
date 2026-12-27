@@ -45,6 +45,26 @@ export interface ScatterRow {
 
 export const NO_POINTS: ScatterPoints = { count: 0, ids: new Int32Array(0), xs: new Float32Array(0), ys: new Float32Array(0) };
 
+/** Whether `field` names a patch scale (`clip_patch_4x4`), whose map has one point for each sample and tile. By the end
+ * of the name, as the server has it: a whole-image field may hold `_patch_` too. */
+export const isPatchScale = (field: string): boolean => /_patch_\d+x\d+$/.test(field);
+
+/** A patch map's points with each one's tile (`r0c1`, the end of its field's name) as the value: the "Patch Position"
+ * colouring. A JSON answer's points have it already (`patch_position`); the compact form sends the tile only. */
+export function withTilePositions(points: ScatterPoints): ScatterPoints {
+    if (points.value || !points.fieldNames) return points;
+    const codes = new Uint32Array(points.count);
+    const code = new Map<string, number>();
+    for (let i = 0; i < points.count; i++) {
+        const name = points.fieldNames[i];
+        const position = name.slice(name.lastIndexOf('_') + 1);
+        let at = code.get(position);
+        if (at === undefined) code.set(position, at = code.size);
+        codes[i] = at;
+    }
+    return { ...points, value: { key: 'patch_position', codes, values: [...code.keys()] } };
+}
+
 /** What the panel takes for a number when it colours by a number field: a number, or a non-blank text that reads as
  * one, if finite. */
 export function finiteNumericValue(value: unknown): number | null {
