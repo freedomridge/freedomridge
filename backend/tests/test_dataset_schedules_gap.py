@@ -173,7 +173,9 @@ def test_weekly_without_a_gap_runs_every_sunday_with_enough_new_samples(registry
             sunday = local(2030, 10, 27, 3) + timedelta(days=7 * week)  # Nov 3 2030 falls back
             jobs = await dataset_schedules.schedule_dataset_jobs(database.pool, sunday + timedelta(seconds=30))
             assert len(jobs) == 1, sunday
-            assert (await run_job(database, jobs[0], store))['state'] == 'succeeded'
+            finished = await run_job(database, jobs[0], store)
+            assert finished['state'] == 'succeeded'
+            assert 'skipped' not in finished['result'], finished['message']  # the re-fit ran
             sundays.append(sunday)
             row = await database.fetchrow('SELECT * FROM dataset_job_schedules WHERE id=$1', schedule['id'])
             assert row['next_run_at'] == sunday + timedelta(days=7)  # 03:00 local across the fall-back
@@ -227,7 +229,9 @@ def test_run_now_ignores_the_gap_and_its_refit_moves_the_next_check(registry_dat
         schedule = dict(await add_schedule(database, min_new_samples=None, next_run_at=local(2030, 1, 1, 3)))
         job, created = await dataset_schedules.run_now(database.pool, schedule, 1)
         assert created  # a re-fit yesterday and a 7-day gap do not hold back Run now
-        assert (await run_job(database, job, store))['state'] == 'succeeded'
+        finished = await run_job(database, job, store)
+        assert finished['state'] == 'succeeded'
+        assert 'skipped' not in finished['result'], finished['message']  # the re-fit ran
         refitted = await database.fetchval('SELECT refitted_at FROM embedding_map_state WHERE field_name=$1', FIELD)
         row = await database.fetchrow('SELECT * FROM dataset_job_schedules WHERE id=$1', schedule['id'])
         assert row['next_run_at'] == local(2030, 1, 1, 3)  # already later than the gap: kept

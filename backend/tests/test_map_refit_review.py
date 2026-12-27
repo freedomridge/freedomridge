@@ -417,7 +417,9 @@ def test_an_out_of_memory_kill_retries_smaller_and_the_next_fit_starts_there(reg
             assert state['fit_bytes_per_point'] == 5_000
         # The next scheduled fit of this map is sized from what this one measured (or the raised value).
         attempts.clear()
-        assert (await run_job(database, await submit(database), store))['state'] == 'succeeded'
+        finished = await run_job(database, await submit(database), store)
+        assert finished['state'] == 'succeeded'
+        assert 'skipped' not in finished['result'], finished['message']  # the re-fit ran
         assert attempts[0][1] == state['fit_bytes_per_point'] and state['fit_bytes_per_point'] is not None
 
     registry_database(scenario)

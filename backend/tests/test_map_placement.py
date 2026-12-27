@@ -70,6 +70,7 @@ async def refitted_map(database, store, n=200):
     await database.execute('SELECT recompute_viz_rank(1,$1,TRUE)', FIELD)
     finished = await run_job(database, await submit(database), store)
     assert finished['state'] == 'succeeded', finished['error']
+    assert 'skipped' not in finished['result'], finished['message']  # the re-fit ran
     return ids
 
 

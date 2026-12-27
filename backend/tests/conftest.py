@@ -1,6 +1,7 @@
 """Validate the disposable database before collection or any test fixture can write."""
 
 import asyncio
+import functools
 import os
 import subprocess
 import tempfile
@@ -19,6 +20,10 @@ _patch = pytest.MonkeyPatch()
 # Where the suite's job runners look for boundary files: an empty directory, so no region set loads by itself
 # whether or not this checkout has fetched the file (docs/REGIONS.md). A test that wants a file puts one there.
 _regions_dir = tempfile.TemporaryDirectory(prefix='fridge-test-regions-')
+# (total, available) RAM of the machine every test's map re-fit runs on (fixed_host_memory): 64 GB, 48 GB available.
+# That leaves a re-fit 35 GB after the fifth it keeps free, where the largest in the suite asks for about 1 GB. They are
+# round figures of no particular machine: a test that needs others sets its own.
+HOST_MEMORY = (64 * 1024**3, 48 * 1024**3)
 
 
 async def dsn_identity(dsn):
@@ -133,3 +138,22 @@ def pytest_collection_modifyitems(config, items):
 def pytest_unconfigure(config):
     _patch.undo()
     _regions_dir.cleanup()
+
+
+@pytest.fixture(scope='session', autouse=True)
+def fixed_host_memory():
+    """A map re-fit asks at its start how much memory the machine has available, and with too little it skips itself:
+    its job still ends `succeeded`. A test of a re-fit would then fail, or pass without a re-fit, by what else the
+    machine does. So `map_refit.host_memory` answers HOST_MEMORY for the whole session.
+
+    A test that wants another machine sets it with its own `monkeypatch`, which goes on top of this and comes off
+    before it. This is a MonkeyPatch of its own, not that fixture: a test's `monkeypatch.undo()` leaves it in place."""
+    from backend import map_refit  # here: backend modules read DATABASE_URL as they load, after pytest_sessionstart
+
+    @functools.wraps(map_refit.host_memory)  # the real one stays within reach (inspect.unwrap)
+    def host_memory():
+        return HOST_MEMORY
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(map_refit, 'host_memory', host_memory)
+        yield

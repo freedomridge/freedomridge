@@ -414,7 +414,9 @@ def test_oom_kill_ends_only_the_child_and_the_runner_keeps_working(registry_data
         monkeypatch.undo()
         monkeypatch.setattr(map_refit, 'run_fit', fake_fit_runner(monkeypatch))
         other = await submit(database, dataset_id=2)
-        assert (await run_job(database, other, store))['state'] == 'succeeded'
+        finished = await run_job(database, other, store)
+        assert finished['state'] == 'succeeded'
+        assert 'skipped' not in finished['result'], finished['message']  # the fit ran
 
     registry_database(scenario)
 
@@ -490,6 +492,7 @@ def test_failure_at_the_final_fence_rolls_back_the_whole_swap(
         await seed(database, n=120)
         first = await run_job(database, await submit(database), store)
         assert first['state'] == 'succeeded'
+        assert 'skipped' not in first['result'], first['message']  # the re-fit ran
         before_points = await map_points(database)
         before_ranks = await database.fetch('SELECT sample_id, rank, x, y FROM embedding_viz_rank ORDER BY sample_id')
         before_state = await map_state(database)
@@ -621,6 +624,7 @@ def test_backup_holds_the_refit_without_spending_its_failure_budget(registry_dat
             backup['id'],
         )
         assert (await run_job(database, job, store))['state'] == 'succeeded'
+        assert fake_fit, 'the fit ran'
 
     registry_database(scenario)
 
