@@ -22,9 +22,12 @@ Each detection becomes a real `samples` row **in the same `dataset_id` as its pa
 The per-object CLIP vector lives in `embeddings` as `(object_row.sample_id, field_name='clip_obj')` — a **distinct field** (not `media_type`-filtered `clip`).
 
 **Deleting an image deletes its objects** (2.11.0, migration 0030), whatever deletes it: the column has a key,
-`(dataset_id, parent_id)` → the image's `(dataset_id, id)`, `ON DELETE CASCADE`, so a delete in `psql` takes them too,
-with their vectors, map points and hashes, and followers and statistics are told as for any delete. The app's own
-deletes take them first, to count them:
+`parent_id` → the image's `id` (migration 0050; until then with the dataset beside both), `ON DELETE CASCADE`, so a
+delete in `psql` takes them too, with their vectors, map points and hashes, and followers and statistics are told as
+for any delete. The key says that the image exists; that it is an image of the object's own dataset is said by the
+triggers alone, so whoever writes with them off checks afterwards
+([the statement](UPGRADING.md#an-objects-image-by-its-id-alone-migration-0050)). The app's own deletes take the objects
+first, to count them:
 
 - `DELETE /datasets/{id}/samples/{sample_id}` answers `objects_deleted`.
 - A bulk delete's result counts the samples it targeted in `deleted_count` and the objects that went with their
@@ -35,8 +38,8 @@ deletes take them first, to count them:
 - A dataset's deletion deletes the objects before their images, within each unit's budgets.
 
 An object that names no image (its image is gone from a primary on 2.10.x or older, a junk value, an image of another
-dataset) has an empty column and nothing deletes it on its own. Moving an image with objects to another dataset is
-refused; nothing in the app moves samples. An object written while its image is being deleted is refused (409,
+dataset) has an empty column and nothing deletes it on its own. An image moved to another dataset by hand leaves its
+objects behind without an image; nothing in the app moves samples. An object written while its image is being deleted is refused (409,
 `Retry-After`; the SDK retries), and written again it has no image. A follower's mirror follows its primary: before
 its sync deletes an image whose objects the primary keeps (a primary on 2.10.x or older keeps them; a 2.11 one deletes
 them, or re-points them), it clears their `metadata.parent_id`, so they stay, with their sample ids and their
@@ -63,8 +66,9 @@ request, deleted. Each object with no image is of one kind:
   data, so a version's query refuses it (400), as it does the cross-grain operators.
 - `POST /datasets/{id}/objects/unlinked/delete` (edit) with `{"kinds": [...]}`, by default only `image_gone`,
   links first, then deletes them as a bulk delete of that filter: resumable units, logged for followers and
-  statistics like any delete, each unit deleting only what still matches (an object whose image arrived meanwhile
-  stays). The answer names the kinds and the `expected` count; the job's result has `deleted_count`. Never automatic.
+  statistics like any delete. The job deletes what matched when it began and still has no image (an object whose
+  image arrived meanwhile stays): an object that names one it deletes is of the kind `object`, and doesn't become one
+  whose image is gone for this delete. The answer names the kinds and the `expected` count; the job's result has `deleted_count`. Never automatic.
   The SDK: `dataset.delete_unlinked_objects(kinds=('image_gone',))`.
 - On a mirror the report works (its sync keeps the links, so nothing is linked there), and the delete is refused:
   its objects change only through its sync, so they go when the primary deletes them.
@@ -98,7 +102,7 @@ The grain switch is therefore **two derived effects of one toggle**: a `media_ty
 
 ## Key files
 - `backend/db/schema.sql` — the indexes, and the `parent_id` column with the triggers that keep it (migration 0029)
-  and the key that deletes an image's objects with it (0030).
+  and the key that deletes an image's objects with it (0030, by the image's id alone since 0050).
 - `backend/main.py` — existing `?crop=meta` endpoint (reads `metadata.crop_bbox`).
 - `backend/routers/embeddings.py` — **no change** (distinct `clip_obj`).
 - `backend/routers/datasets.py` — plain `parent_id in` handler, `order_by_ids`, `embedding_polygon` `=`-branch.

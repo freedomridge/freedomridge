@@ -202,7 +202,7 @@ def test_a_region_that_is_not_one_is_refused_or_takes_nothing(registry_database)
             {'field': 'clip', 'operator': OPERATOR, 'value': [WHOLE]},  # a cut that is not one
             {'field': 'clip', 'operator': OPERATOR, 'value': 'everything'},
             region((FRONT, WHOLE), layout3_id=7),  # a layout id that is no text
-            {**region((FRONT, WHOLE)), 'field': 'clip_patch_2x2'},  # a patch scale has no 3D layout
+            {**region((FRONT, WHOLE)), 'field': 'clip_patch_2x2_r0c0'},  # one tile of a patch scale
         ]
         for node in refused:
             with pytest.raises(HTTPException) as error:
@@ -262,3 +262,26 @@ def test_the_assistant_names_a_region_by_what_it_is():
     stage = {'type': 'filter', 'description': 'anything a saved view kept', 'filter': region((FRONT, WHOLE))}
     assert dict(finding._NO_TEXT_FORM)['embedding_region_3d'] == 'a region of the 3D embedding layout'
     assert stage['filter']['operator'] in dict(finding._NO_TEXT_FORM)
+
+
+def test_a_scale_s_tiles_are_matched_by_their_names_with_a_pattern_beside_them_for_the_planner():
+    """The names decide which points are the scale's: a pattern alone would give `clip_patch_1x1` the tiles of
+    `clip_patch_1x16` (its `_` stands for any letter). The pattern beside them is for the planner. Statistics that have
+    not seen the names take `= ANY(names)` for one row of the table: a region's count, its page and a bulk job's unit
+    were then stopped at 20 seconds for 10,000 images of 4x4 beside a dataset of 200,000, and took 0.15 seconds at
+    most with the pattern (the measurement is in the pull request). COALESCE keeps the names out of the guess."""
+    args: list = ['the dataset']
+    assert datasets._region_field_match('clip_patch_2x2', args, 2) == (
+        'ep.field_name LIKE $2 AND COALESCE(ep.field_name = ANY($3::text[]), FALSE)',
+        4,
+    )
+    tiles = ['clip_patch_2x2_r0c0', 'clip_patch_2x2_r0c1', 'clip_patch_2x2_r1c0', 'clip_patch_2x2_r1c1']
+    assert args == ['the dataset', 'clip_patch_2x2_%', tiles]
+    # /select-region reads the points themselves, under another name for the row.
+    assert datasets._region_field_match('clip_patch_2x2', [], 1, 'e')[0] == (
+        'e.field_name LIKE $1 AND COALESCE(e.field_name = ANY($2::text[]), FALSE)'
+    )
+    # A whole-image field has one name and no pattern.
+    args = []
+    assert datasets._region_field_match('clip', args, 5) == ('ep.field_name = $5', 6)
+    assert args == ['clip']

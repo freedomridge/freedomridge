@@ -894,7 +894,9 @@ async def run_out(database, job_id, **options):
             assert job['failures'] == 5
             return job['error'], units
         assert job['state'] == 'queued', job
-        if not unit.held:
+        # A unit that only finds the samples (contract g47) deletes nothing and has not failed: the job says so itself.
+        finding = job['error'] is None and re.search(r'(?i)\b(nothing|no samples?)\b.*\byet\b', job['message'] or '')
+        if not unit.held and not finding:
             assert job['error'] == {'type': 'QueueBusy', 'message': OUT_OF_TIME}, f'failure {job["failures"]} of 5'
     pytest.fail('The job did not stop')
 

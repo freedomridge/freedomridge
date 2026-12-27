@@ -57,6 +57,25 @@ test('bulk history reports exact counts and the committed prefix with authorized
     assert.match(render('succeeded', false, {deleted_count: 3, objects_deleted: 0}), /3 samples deleted\. /);
 });
 
+test('bulk history says that a job is still finding its samples and has changed nothing', () => {
+    const { BulkJobOutcome } = require('../components/job-history.tsx');
+    const render = (state, message, result = {updated_count: 0}) => renderToStaticMarkup(React.createElement(BulkJobOutcome, {
+        job: {kind: 'bulk_mutation', state, result, progress: {done: 150000, total: 1000000, message}},
+        canResume: true, resume() {}, discard() {}, pending: false,
+    }));
+    const finding = 'Finding the samples to change: 150,000 of 1,000,000 looked at. Nothing is changed yet.';
+    for (const state of ['queued', 'running', 'cancelled', 'failed']) {
+        const shown = render(state, finding);
+        assert.ok(shown.includes(finding), shown);
+        assert.doesNotMatch(shown, /samples updated/);
+        assert.equal(/Resume<\/button>/.test(shown), state === 'cancelled' || state === 'failed');
+    }
+    // Any other message of a bulk job is not shown here, as before.
+    const changing = render('running', 'Tag: examining captured samples', {updated_count: 1000});
+    assert.match(changing, /1,000 samples updated\./);
+    assert.doesNotMatch(changing, /examining|Nothing is changed/);
+});
+
 test('bulk discard uses the authenticated endpoint and history records it without actions', async () => {
     const originalFetch = global.fetch;
     global.fetch = async (url, options) => {

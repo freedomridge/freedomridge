@@ -1495,7 +1495,8 @@ function DatasetPageContent() {
                                 }
                             }}
                             patchHighlightKeys={patchState.embeddingHighlightKeys}
-                            onPatchSelection={patchState.handleEmbeddingsPatchSelection}
+                            onPatchSelection={patchState.handleMapPatchSelection}
+                            onPatchSelectionEnd={patchState.endMapPatchSelection}
                         />
                     </div>
                 );

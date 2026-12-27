@@ -12,6 +12,8 @@ _patch_field_name (`{base}_patch_{scale}_r{r}c{c}`) — a mismatch would silentl
 
 from fridge.core.dataset import _patch_tile_fields
 
+from backend.routers.embeddings import _split_embedding_fields
+
 
 def _backend_tile_name(base, scale, r, c):
     # Mirrors backend.routers.embeddings._patch_field_name exactly.
@@ -64,3 +66,8 @@ def test_degenerate_grid_returns_none():
     assert _patch_tile_fields("x_patch_0x0") is None
     assert _patch_tile_fields("x_patch_0x4") is None
     assert _patch_tile_fields("x_patch_4x0") is None
+
+
+def test_field_list_tells_a_tile_from_a_field_that_holds_patch_in_its_name():
+    names = ["my_patch_model", "clip", "clip_patch_2x2_r0c0", "clip_patch_2x2_r1c1", "my_patch_model"]
+    assert _split_embedding_fields(names) == ["clip", "my_patch_model", "clip_patch_2x2"]

@@ -123,9 +123,6 @@ def test_dims_3_is_refused_before_any_work_where_it_cannot_be_stored(dataset):
     with pytest.raises(ValueError, match='has no map yet'):
         empty.compute_visualization('clip', method='pca', dims=3)
     assert empty.client.uploads == []
-    # A patch scale has many points a sample.
-    with pytest.raises(ValueError, match='whole-image'):
-        dataset().compute_visualization('clip_patch_2x2', method='pca', dims=3)
     # Only two and three are layouts.
     with pytest.raises(ValueError, match='dims'):
         dataset().compute_visualization('clip', method='pca', dims=4)

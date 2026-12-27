@@ -31,6 +31,48 @@ DATABASE_URL = os.getenv("DATABASE_URL", "postgres://freedomridge:password@local
 PLANNING = {'plan_cache_mode': 'force_custom_plan', 'jit': 'off'}
 
 
+# The size of a table's file from which a session may keep its plans for any values (planned_for_any_values). On a table
+# never analysed such a plan is right once the planner guesses some 300 rows, and it guesses at least one a page:
+# measured on samples from 11 pages, from 152 where it has 100 list fields (columns of it), from 304 with 200. 4 MB is
+# 512 pages.
+KEEP_PLANS_FROM_BYTES = 4 * 1024 * 1024
+# Plans for any values from here on in the transaction; answers how the session planned until then, to be put back, and
+# whether the table has that size.
+PLAN_FOR_ANY_VALUES = """WITH was AS MATERIALIZED (SELECT current_setting('plan_cache_mode') AS planning)
+    SELECT planning, set_config('plan_cache_mode', 'force_generic_plan', TRUE),
+           pg_relation_size(to_regclass($1::text)) >= $2 AS keeps_plans FROM was"""
+# What it was, and not the connection's default, which SET LOCAL ... = DEFAULT gives. A statement that failed takes the
+# setting back with its transaction or savepoint.
+PLAN_AS_BEFORE = "SELECT set_config('plan_cache_mode', $1, TRUE)"
+
+
+@asynccontextmanager
+async def planned_for_any_values(connection, table):
+    """Plans the statements inside it for any values instead of their own, and puts back what was there. Inside a
+    transaction, around the one statement that needs it; `table` is the one whose rows it looks up.
+
+    PostgreSQL checks each row's foreign keys with statements of its own, planned as the session plans: under PLANNING
+    for the row's own values, and anew for every row. A value the table's statistics have not seen counts as one row,
+    any index that starts with it then looks as good as the one that finds the row, and each check reads all that hold
+    the value. So a vector's check of its sample read the whole of a new dataset, until the next ANALYZE. A plan for any
+    values finds the row.
+
+    A session keeps such a plan, and one made while the table was nearly empty has the same fault for good. So until the
+    table has KEEP_PLANS_FROM_BYTES the session lets go of its plans on both sides: after, as the table may have grown
+    past the size when a pooled session comes back to it, and before, as a statement that failed never came to the end.
+
+    Such a plan locks every partition of embeddings where a statement reads that table by a parameter (PLANNING). An
+    insert that does so inside this names its dataset in its text, and the rows a vector's insert leaves for the map,
+    whose key is in embeddings, are written under planning by value (embeddings_queue_projection)."""
+    before = await connection.fetchrow(PLAN_FOR_ANY_VALUES, table, KEEP_PLANS_FROM_BYTES)
+    if not before['keeps_plans']:
+        await connection.execute('DISCARD PLANS')
+    yield
+    if not before['keeps_plans']:
+        await connection.execute('DISCARD PLANS')
+    await connection.execute(PLAN_AS_BEFORE, before['planning'])
+
+
 def application_name() -> str:
     """How this process's connections show in pg_stat_activity: "freedomridge job_service", say, so a migration that
     needs the app stopped (0021) can name what's still running."""
@@ -67,8 +109,9 @@ class Database:
             init=init_connection,  # Initialize JSONB codec on each connection
             # No `reset=`: asyncpg's default reset (RequestConnection keeps get_reset_query) runs
             # pg_advisory_unlock_all() when a connection goes back. Requests holding session advisory locks rely on
-            # it if they die before their own unlock: the index operations' (routers.datasets._field_index_operation)
-            # and add_array_column's claim lock for index builds, which would otherwise stop every build being claimed.
+            # it if they die before their own unlock: the index operations' (routers.datasets._field_index_operation),
+            # a version restore's write gate (routers.versions._restoring) and add_array_column's claim lock for index
+            # builds, which would otherwise stop every build being claimed.
             connection_class=RequestConnection,
             server_settings={'application_name': application_name(), **PLANNING},
         )

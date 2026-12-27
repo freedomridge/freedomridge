@@ -4,6 +4,364 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## 3.5.0 (2026-12-27)
+
+Patch maps can be seen in three dimensions: the SDK makes a patch scale's 3D layout, the embeddings panel shows it, and
+a lasso there selects tiles. A bulk edit or delete first finds what its filter matches and then changes those samples,
+so its own work no longer adds any or leaves any out; and one whose filter has an empty condition is refused, where a
+tag or a set could change every sample. Uploads into a new dataset beside a large one no longer slow down as they go;
+reverts and the pages about versions no longer wait on such a dataset; and undoing a revert no longer deletes what was
+being uploaded. A lasso on a patch map answers quickly, and a layout of a very large map is made far faster with a
+graphics card. One migration, `0050`, and three bulk edits a script may hold that have to be written differently
+(Upgrade notes).
+
+### Upgrade notes
+
+- **The key that ties an object to its image changes**, by migration `0050_object_image_by_id.sql`; apply it with
+  `scripts/apply_migrations.sh` as usual, with the app stopped. It reads the whole of `samples` once to build an index,
+  with the table locked, so it takes about the table's size divided by what the disk reads in a second: 1.5 seconds for
+  0.79 GB and 7.8 for 6.94 GB (4.55 million samples) on a local NVMe disk, and longer on a network volume. The new
+  index, of the objects alone, takes the place of `idx_samples_dataset_parent`, which had an entry for each sample. It
+  writes no sample, so followers fetch nothing again. It gives up after 2 seconds if a long read holds the table; run it
+  again, then or after an interruption.
+  The database refuses less than it did, for whoever works past the app: with the triggers on `samples` switched off by
+  hand, an object may be given an image of another dataset, and would be deleted with it; and an image with objects may
+  be moved to another dataset by hand, which leaves the objects without an image. Nothing in Freedom Ridge does either.
+  [Upgrading](docs/UPGRADING.md#an-objects-image-by-its-id-alone-migration-0050) has the statement that finds such an
+  object after a backfill, and the one that mends it.
+- **Upgrade the compute workers too** (`python -m fridge.worker`), in either order with the server. A worker of an
+  earlier release goes on calling an image "too large" when the machine was only busy, until it is upgraded; a new
+  worker beside a server of an earlier release works.
+- **Three bulk edits that a script may hold are refused now, and have to be written differently.** They are a tag, a set
+  or a delete of vectors by a filter with a condition that has no value (Fixed, below). The server answers 400, the SDK
+  raises `requests.HTTPError`, and nothing is changed. A bulk delete of samples has refused the same since 3.4.0.
+
+  ```python
+  # 1. An exclusion that came out empty. On the night nothing was done yet, `done` is []:
+  view.exclude(F("id").is_in(done)).tag_samples(["todo"])          # before: tagged every sample of the view
+  if done:                                                         # now: leave the exclusion out when it is empty
+      view = view.exclude(F("id").is_in(done))
+  view.tag_samples(["todo"])
+
+  # 2. A comparison with None for "has a value":
+  view.match(F("farm") != None).tag_samples(["known"])             # before: missed a farm called "None"
+  view.match(F("farm").exists()).tag_samples(["known"])            # now
+
+  # 3. A saved view with a filter card that is not filled in:
+  dataset.load_view("to review").tag_samples(["done"])             # before: as if the card were not there
+  # now: open the view on the page, fill the card in or take it out, and save the view again. The refusal names the
+  # card: "The condition 'score >' has an empty text for its value".
+  ```
+
+  A request made without the SDK is also refused when it holds a key the request does not take, a key of your own such
+  as `dry_run` or a note included, or an empty `selection_token` (leave the key out, or send `null`).
+- **A bulk edit still waiting from before the upgrade** is refused as well if its filter has a condition without a
+  value: a queued one when its turn comes, a stopped one when it is resumed, one that was under way when it goes on.
+  What it had changed stays, nothing more is changed, and its error in Job history says to discard it. Other waiting
+  jobs go on.
+- **A revert no longer mends two things in passing**, because it leaves the samples that match the version as they are
+  (Fixed, below). They come only from work past the app, or from a dataset older than the columns; each has its own way:
+  - a sample with a place but without the `lon` and `lat` the map reads, in a table that was filled before those columns
+    were there: run `scripts/backfill_sample_lonlat.py` once, as [Deploy to AWS](docs/DEPLOY_TO_AWS.md) has it. It only
+    touches samples that lack them;
+  - an object whose column names no image, or another than its `metadata.parent_id` does, after a backfill in `psql`
+    with the triggers off: `SELECT link_object_parents(<dataset id>)` links each object to the image of its dataset that
+    its `metadata.parent_id` names, and answers how many it changed. It also mends what the statement in
+    [Upgrading](docs/UPGRADING.md#an-objects-image-by-its-id-alone-migration-0050) does not count: a wrong image of the
+    same dataset.
+
+### Added
+
+- **A patch map can have a 3D layout.** `dataset.compute_visualization("clip_patch_4x4", dims=3)` fits a patch
+  scale's tiles together in three dimensions, as its 2D map is fitted, and stores each tile's places
+  ([SDK.md](docs/SDK.md)); `client.upload_coordinates3` takes a tile's field name for places computed elsewhere.
+  The scale has one 3D layout for all its tiles. A filter by a region of that layout selects an image when any of
+  its tiles is inside, as a lasso on the 2D patch map does, and warns once the layout was made again. The server
+  does not fit a patch scale's 3D layout itself.
+  A patch map's points can be answered in the compact form a whole-image map has (`format=bin&tile_column=true`),
+  and the embeddings panel asks for them so: Open Images' 665,920 patch points with 3D places are 19 MB so, where
+  they are 102 MB as JSON, and are answered in 2 seconds where JSON takes 3.
+- **The embeddings panel shows a patch map in 3D.** A patch scale that has a 3D layout switches between 2D and 3D
+  as a whole-image map does; one that has none says so, with the SDK call that makes it. A lasso on the 3D view
+  selects tiles: every tile drawn inside the outline, whatever its depth, and each further lasso narrows the
+  selection to the tiles inside all of them. The grid outlines those patches, as after a lasso on the 2D patch map.
+  On a map that shows a share of its points the region is the selection at once, and the tiles that are not drawn
+  follow from the server. A lasso on the 3D view, of a whole-image map too, tests each point three times faster.
+
+### Changed
+
+- **A lasso on a patch map that shows a share of its points selects its region at once.** The region used to be
+  set when the server had listed the tiles inside it, which on a large map took seconds, and not at all if that
+  request failed. Now the region is there as soon as the lasso is closed, as on a whole-image map, the grid's
+  patches follow when the list comes, and if it fails the panel says that only the drawn tiles are selected.
+- **The patches of a patch search are marked on the patch map of every field at that scale**, not only on the map
+  of the field that was searched: a tile is a piece of the image, whichever model's map shows it.
+- **A patch map of more than 100,000 points shows the same points each time it is read.** Above that size the map
+  shows a share of its points, and for a patch map that share was picked at random at every request: choosing
+  "Color by", applying a filter again or reloading the page showed other points. The share is now always the same
+  for the same map, filters and percentage. It is also taken from the whole map: at a small percentage, where the
+  share allows fewer points than the map has occupied grid cells, the points came from one edge of the map only (at
+  5% of 104,000 points, from a seventh of its width). A whole-image map that has not been ranked yet is sampled the
+  same way and no longer changes either.
+- **A map fitted on a sample projects the points it left out far faster on a machine with a graphics card.**
+  `compute_visualization` on a map too large to fit whole fits on a sample and projects the rest, and for each of
+  those points it first has to find the nearest fitted points. On a large fit the index that did this was the
+  slowest part of the run by far: with 2.2 million fitted vectors of 512 numbers it took 29 to 258 ms a point, about
+  two hours for every 50,000 points on all 32 threads of the machine it was measured on. With a CUDA graphics card
+  and PyTorch (the `cuda` extra) the SDK now compares each point with every fitted vector on the card, 0.57 ms a
+  point in the same measurement, and so finds the true nearest. A whole run on that map, 3.7 million points fitted
+  on 2.2 million: the 1.5 million left out were projected in 9 minutes, and landed as near their like as the fitted
+  points did. It takes half of the card's free memory, at most 6 GB, and passes the fitted vectors over it in parts,
+  so a card shared with a training will do (that run shared its card with one); a card with no memory to give is
+  said so once and the index answers from there, without failing the run. Without a card nothing changes, and a
+  scheduled re-fit keeps the index.
+
+### Fixed
+
+- **A vector field whose name holds `_patch_` can be chosen in the embeddings panel.** The list of a dataset's
+  maps took every such name for a tile of a patch scale and left out the ones that are none (`my_patch_model`). A
+  tile is known by the end of its name (`clip_patch_4x4_r0c1`), in the list and in the panel.
+- **Patches selected in the grid are marked on the patch map of any field.** They were looked for under `clip`'s
+  name, or the name of the field last searched, whatever map the panel showed: on another field's patch map none
+  was marked.
+- **A large lasso on a patch map that shows a share of its points draws the tiles it took.** The tiles that were
+  not among the drawn points were asked of the server in one request. Above some 19,000 tiles that request is
+  larger than the megabyte the bundled nginx accepts, the refusal was not shown, and none of the tiles was drawn.
+  They are now asked for in several requests, one after another, and a request that fails is said in the panel.
+- **After a patch map is laid out again, the selected tiles that are not among its drawn points are drawn again.**
+  On a map that shows a share of its points they were looked up once and, when the map got a new layout, dropped
+  and not asked for again: they stayed selected and were not drawn.
+- **A slow answer for an earlier lasso no longer replaces the patches of a later one.** On a patch map that shows a
+  share of its points, the list of tiles for a lasso could arrive after the next lasso was drawn, or after the
+  selection was cleared, and put the earlier lasso's patches back in the grid.
+- **Ending a lasso on a patch map ends its patches in the grid.** After the region's chip was removed, the draft
+  cleared, or another selection made, the grid went on outlining the lassoed patches.
+- **"Sample" and "Reset Zoom" stay inside a narrow embeddings panel.** With field names long enough to fill the
+  "Color by" list, the first row's controls were cut off or lay outside the panel, at a third of the page's width
+  and narrower. The row now wraps and its lists shrink.
+- **Image metrics no longer call an image "too large for this server" because the machine was busy**
+  ([DATASET_MANAGEMENT.md](docs/DATASET_MANAGEMENT.md#image-metrics)). An image has 110 seconds, on the clock, and is
+  computed at the lowest CPU priority, so beside other work a small image could run out of time having computed almost
+  nothing: on one CPU of a test machine an 8-megapixel photo needs 0.2 seconds of processor time, and took 15 seconds
+  beside one busy process and 46 beside three. Now an image is too large for time only when its computing used at least
+  three quarters of the limit on a processor. One that ran out of time without using it, or whose file came too slowly
+  from storage, is counted on its own as short of time (`short_of_time` in the run's result, with the first twenty
+  named, and "ran out of time before they were computed" in the Image metrics tab) and is left without numbers, so a
+  later run tries it again. A compute worker no longer calls such an image too large either: it leaves it to the server
+  (see the upgrade note above). The job runner's log and the worker's output now have a line for each image that reaches
+  its limit, with the processor time it had used. The processor time is read on Linux; a worker on another platform
+  judges by the clock, as before. If you go back to the earlier release while a run is under way, it ignores the count
+  of images short of time.
+- **Deleting images with their objects, reverting, and bulk edits no longer read a new dataset over and over.** The
+  database looked up an object's image, and an image's objects, by the dataset as well as by the id. In a dataset
+  uploaded since the database last analysed the samples table by itself, beside a larger one, it then read everything
+  the dataset holds, for each of them: with few datasets, one of them large, that was the rule after an upload; with
+  thousands of small ones the look-ups were right. They go by the id alone now, for the app, a script and `psql` alike.
+  Counted in rows of samples read, in such a dataset of 4,000 images with 8,000 objects:
+
+  | | before | now |
+  |---|---|---|
+  | deleting them all, as a bulk delete | 66.6 million | 82,000 |
+  | deleting the dataset | 66.1 million | 106,000 |
+  | finding the objects without an image, when none is linked yet | 48 million | 32,000 |
+  | converting a text `parent_id` of each object, at the end of a revert | 16 million | 32,000 |
+  | tagging all 12,000 | 588,000 | 48,000 |
+
+  An exact revert that deletes 3,000 samples and keeps 3,000 read 9 million rows and now reads 33,000; a mirror whose
+  primary had deleted 4,096 images read 57 million and now reads 12,000. For twice the samples the figures before were
+  four times as high. A bulk job also finds the next samples to work on by one index whatever the database knows of the
+  dataset, so in one that it has analysed too, tagging the 12,000 reads 48,000 rows where it read 114,000. What stays:
+  the sidebar's values of the images under objects, and the grid under a filter, still read such a dataset over and over
+  until the database has analysed it. (What a revert read of its version there is ended too: "A revert writes only
+  the samples that changed", below.)
+
+  In a dataset the database has analysed, nothing reads more than it did, with one exception: the sidebar's values of
+  the images, shown under objects with nothing filtered. The index it could go by is gone, and the one in its place
+  holds the objects of every dataset, so it may read those of the other datasets as well. That grows with the other
+  datasets' objects: 800,000 of them cost 78 ms (166 where it took 89, for 100,000 images in memory).
+- **Uploading a new dataset beside others no longer slows down as it goes.** For each vector the database checks that
+  its sample is there. In a dataset its statistics had not seen yet, as a new one is until the database next analyses
+  the table by itself, it took an index that made each check read the whole dataset. Now each check reads the one
+  sample. 100,000 images with a vector of 512 values each, 32 a request, into a new dataset beside a million samples
+  took 367 seconds and now take 46; the last thousand vectors took 7.1 seconds and now take 0.46 (a test machine with 32
+  processor threads and a load between 2 and 4; once each, not in turns). The loss grew with the square of the upload:
+  three times the images is nine times the loss, so 300,000 images would have lost about 48 minutes (reckoned from that
+  run, not measured). It was the same whichever way vectors arrive: with their samples, by `client.upload_embeddings`,
+  as patch vectors, by a patch import, and in a mirror's copy.
+  The first upload of objects into a new installation had the same fault: for 8,848 objects, sent as the importers send
+  them, the database read 89.5 million rows of samples and now reads 266,000. So had images that arrive after the
+  objects that name them: each request read every waiting object of the dataset, and now reads those that wait for its
+  own images.
+  A mirror of a dataset with objects had it as well, in an installation that already holds other data: each object read
+  the new copy as far as it had come, up to 498 million rows for 10,000 images with 20,000 objects, and a large mirror
+  could stop at the time limit of a step.
+- **An upload that is running when a dataset is reverted is no longer missing from the snapshot the revert takes, so
+  undoing the revert no longer deletes it.** A revert waits for the uploads under way, but it had fixed what it sees
+  before that wait. What they added could be left out of the automatic snapshot and stay in the dataset after an exact
+  revert. Undoing the revert then deleted it from the dataset, its vectors and hashes with it, and it could only be
+  found again in the snapshot the undo itself took; every request answered success. An edit under way when the revert
+  began could be lost too: where the revert kept newer samples and the edit was of one of them, the undo brought back
+  the value from before the edit. The revert now waits first, so both are a part of the dataset it finds. Uploaded
+  samples are in the automatic snapshot, an exact revert removes them and counts them, one that keeps newer samples
+  keeps them, and the undo brings back the samples that were there, the edit included. An object uploaded so is linked
+  to its image when the revert brings that image back. An upload begun during a revert waits until the revert has
+  ended, a second or third try included, and its samples are then new ones
+  ([what a revert waits for](docs/SDK.md#revert-to-a-version)). A revert beside uploads that do not stop also goes
+  through now: it waits its turn, where it could be refused after three tries (HTTP 409, "Dataset changed during
+  restore"). The known limit of 3.4.0, "Don't revert a dataset while uploads into it are running", is gone.
+- **Signing in with a password while the page is still finding out who you are no longer sends you back to the sign-in
+  page.** As a page opens, the app asks the server who is signed in. When that answer was slow and you signed in
+  meanwhile, the app went by it all the same: nobody was signed in when it was asked, so you were signed out again and
+  back at the sign-in page. "Try as Guest" was only held up: it went on once the older answer had come. After a
+  password change an older answer could bring the demand for a new password back. The app now asks anew after each of
+  the three, and the older answer changes nothing.
+  A tab whose session ended elsewhere now goes to sign in at the next navigation also when the page was busy: a
+  navigation made while an earlier check was under way (behind a page full of pictures, for instance) got no check of
+  its own, and now one follows the earlier one. And a check that is not answered within 30 seconds is given up and
+  made again 5 seconds later, where one that never came back stopped every check after it until the page was reloaded.
+- **A bulk edit or delete by a filter that looks at other samples now changes what matched, no more and no less.**
+  Such a filter asks about an image's objects, an object's image, collapsed duplicates, or objects with no image. A
+  bulk job works in steps and asked its filter again in each, so its own work changed the answer for the samples after
+  it, and the job said it had succeeded. The first three known limits of 3.4.0's notes are gone with this:
+  - *A bulk edit by a filter that reaches from images to their objects can leave some of them unchanged and still say it
+    succeeded.* "Take the tag x from the images that have it and from the objects of those images": each image lost the
+    tag in its step, its objects then no longer matched in theirs, and kept it. With 1,200 tagged images and an object
+    of each, added after them, all 1,200 objects were left out. Adding a tag, setting a value and deleting a field's
+    vectors did the same.
+  - *A bulk delete by a view with "Collapse duplicates" on can also delete the hidden copies.*
+    `dataset.load_view("...").delete_samples()` could take every copy of a duplicate where the view showed one: 3,000
+    images where 1,000 matched.
+  - *Deleting the objects whose image is gone can go on to objects that name those objects.* "Delete…" beside "N
+    objects have no image", or `dataset.delete_unlinked_objects()`, took 4,500 objects where 1,500 matched. The
+    importers never write objects that name objects.
+
+  Two more deletes that were not covered are mended too: one by a list of ids sent together with such a filter, and one
+  by a filter on objects that looks at the other objects of their image.
+
+  Such a job now first finds every sample that matches, and then changes those and no others. Until its first change
+  the list of running jobs and Job history say so: "Finding the samples to change: 150,000 of 1,000,000 looked at.
+  Nothing is changed yet." Cancelled there, it has changed nothing. A sample whose own values someone edits before its
+  turn, so that it no longer matches, is still left alone. An edit of another sample no longer counts, and a filter with
+  an "or" one side of which asks only about other samples is not asked again at all: to keep a sample out of a running
+  job, cancel the job ([Bulk view mutations](docs/architecture/JOBS.md#bulk-view-mutations)).
+
+  The price is the wait for the first change: on a test machine it came after 2.4 to 2.7 seconds where 100,000 of
+  about a million samples matched, and after 7 where all of 800,000 did. A job that changes only a part of the
+  dataset is quicker than before (tagging those 100,000 took 14.9 seconds and now takes 11.0), one that changes
+  everything takes about as long, and one by a view with "Collapse duplicates" on, over images with hardly any
+  copies, takes a fifth to a quarter longer. While it runs, such a job keeps a list of the samples it found, 93 MB
+  for a million. The figures, and the load they were taken at, are under "What it costs" there.
+- **A lasso on a patch map no longer keeps the count, the grid, the map or a bulk job waiting in a small installation.**
+  The database could compare every image with every point inside the lasso. Counting a lasso around a quarter of a 4x4
+  patch map of 10,000 images took over 3 seconds and now takes 0.03, and in a large dataset a page could run into its
+  time limit. The same samples are selected.
+
+  Three things can still be slow: a patch map that was just uploaded, until the database has analysed it; the first
+  page for a lasso around a small part of a whole-image map, the slower the more points are inside (0.4 seconds for
+  400, 2 for 3,200); and a small dataset beside a much larger one, some of whose samples are read with it.
+- **A bulk edit no longer changes every sample because something in its filter came out empty.** 3.4.0 mended this for a
+  bulk delete; a tag, a set and a delete of a field's vectors went on reading a condition without a value as no
+  condition. `view.match(F('score') < threshold).tag_samples(['low'])` with a threshold of `None` tagged every sample
+  of the dataset, and said that it had succeeded; beside other conditions it tagged all that those select. Now the
+  server answers 400, names the condition, says what to write instead and changes nothing
+  ([Bulk Edits by a View](docs/SDK.md#bulk-edits-by-a-view)). It holds for a mirror's own fields too. The empty filter
+  `{}` (a view with no filter) still means every sample, and `is_in([])` by itself still none. The page sends no such
+  filter with an edit. Not covered: a script that reads by such a view and writes what it read, with
+  `iter_samples(autosave=True)` or `add_samples_from`.
+- **A mirror's tag edit by a filter keeps to what was asked.** Where a mirror's tags go to its primary, the edit
+  checked nothing. A filter that names an expired selection, turned around by a NOT, tagged every sample there; so did
+  one with a condition without a value; and `sample_ids`, a `selection_token` or `excluded_ids` sent with a filter were
+  ignored, so the samples to be spared were tagged. All of it is as in a dataset of your own now.
+- **`filters: {}` works in a mirror's tag edit.** It is every sample, as in every other bulk edit, and was refused
+  there. So `dataset.all().tag_samples([...])` on a mirror whose tags go to its primary now tags every sample of the
+  primary's dataset, at the access any tag edit from the mirror has there.
+- **A bulk request does what each of its keys says, or is refused, with one exception (`updates`, below).**
+  `excluded_ids` sent with a short list of ids, or with `updates`, spared nobody; `sample_ids` sent with a small
+  selection to tag did not narrow it; and an empty `selection_token` was read as none, so that the rest of the request
+  alone decided what was changed or deleted. The first two are honoured now, whether the edit is made at once or as a
+  job, and an empty token is refused. A key that a bulk tag, set, delete or delete of vectors does not know is refused
+  too, with the names of those it takes: with `excluded_id` for `excluded_ids` the samples to be spared were changed
+  or deleted, and `dry_run` deleted for real. No release of the app or the SDK sends such a key. For these four this
+  ends the known limit of 3.4.0; a rename, clone or clear of a field still ignores a filter sent with it.
+  The exception is `updates`, which gives each sample a value of its own: `sample_ids`, `metadata` and
+  `remove_metadata_keys` sent beside it are still ignored, and its items alone say which samples change. So with
+  `sample_ids: [1]` and `updates` for samples 1 and 2, both change. Send only the items you mean, or name those to spare
+  in `excluded_ids`.
+- **Select All over 50,000 samples no longer takes everything once a selection in the filter has expired.** Where the
+  filter leaves a selection out, an expired one counted as empty, and every sample was selected. Now it is refused, in
+  words that say the selection has expired.
+- **A save no longer fails because a deleted dataset is being cleaned up.** Within a minute or so of a dataset's
+  deletion the server removes the emptied table that held its vectors. Two kinds of save, in any other dataset, could be
+  answered with an error (HTTP 500) when they met it, and nothing of them was saved: a save of samples (a change of a
+  field's type, an edit of metadata) and a save of a map's points. Each had read what it was about to write, and at that
+  very moment the clean-up asked for the same table, so it was rare. The clean-up now gets hold of everything it needs
+  before it begins: such a save goes through, held up for a moment. When the database is too busy for it, the clean-up
+  lets go and tries again a minute later. The emptied table also waits for a long read or an index build to end, on
+  whatever dataset, before it is removed.
+- **A revert writes only the samples that changed, and no longer hangs in a dataset uploaded shortly before.** It wrote
+  every sample of the version again, also those that had not changed. And in a dataset uploaded since the database last
+  analysed the samples table by itself, it could compare every sample of the version with every sample of the dataset.
+  Now it writes the samples that differ and finds each by its id, whatever the database knows of the dataset:
+
+  | | before | now |
+  |---|---|---|
+  | one object deleted, of 345,600 samples | 54 s | 14 s |
+  | the same, not analysed yet | given up after 10 minutes | 15 s |
+  | 16,000 objects deleted, of 24,000 samples | 3.6 s | 3.4 s |
+  | the same, not analysed yet | 8.7 s | 3.3 s |
+  | 304,000 objects deleted, of 345,600 samples | 87 s | 81 s |
+
+  (A test machine with 32 processor threads and a load between 4 and 11; the median of two or three runs, before and now
+  by turns, but for the one given up, which ran once, after the others.) Of the 14 seconds, 8 are the automatic snapshot
+  of the whole dataset, so a small change in a large dataset still takes a while. And what was deleted has to be written
+  again: that is 75 of the 81 seconds, and it grows with the number, so a revert that brings back millions of samples
+  can still run into the 10 minutes a statement may take. If one times out, look at the dataset's versions before trying
+  again: it may have gone through. The known limit of 3.4.0 about a dataset uploaded shortly before is gone: a revert
+  no longer reads its version once for each sample of a dataset the database has not analysed.
+
+  A public saved view that somebody makes while a revert runs, under a name the version brings back, no longer ends the
+  revert with "conflict" and words about file paths: it is tried again and goes through. What counts as a conflict is
+  under [Revert to a Version](docs/SDK.md#revert-to-a-version).
+- **What changed since a version no longer keeps you waiting in a dataset uploaded shortly before.** Under Dataset
+  Settings, Versions, a dataset uploaded since the database last analysed the samples table by itself kept you waiting:
+  for the line that says whether there are unsaved changes, for "Diff vs Current", for the comparison of two versions,
+  and most of all for the page of changed samples behind a count. For two versions it was enough that they were that
+  new, in a dataset the database knew well. With 100 samples changed, in a new dataset:
+
+  | | 3,000 samples, before | now | 12,000 samples, before | now |
+  |---|---|---|---|---|
+  | the page of changed samples | 92 s | 0.02 s | no answer in 120 s | 0.09 s |
+  | "Diff vs Current" | 0.7 s | 0.04 s | 10.7 s | 0.15 s |
+  | "Unsaved changes" or the version it matches | 0.4 s | 0.03 s | 5.3 s | 0.08 s |
+  | two versions compared | 0.7 s | 0.02 s | 10.7 s | 0.06 s |
+  | the page of what changed between two | 38 s | 0.01 s | no answer in 120 s | 0.04 s |
+
+  In a dataset of 345,600 samples that the database has analysed, "Diff vs Current" took 7.1 seconds and takes 5.1, two
+  versions compared 4.2 and 2.4, and the others take what they took, 2 to 3 seconds. (The same machine, at a load
+  between 3 and 8, before and now by turns; the median of three, and one run for each that took more than 20 seconds.)
+
+### Known limits
+
+- **A script that reads by a view and writes what it read still takes every sample where a condition has no value.** The
+  refusal in the upgrade notes is for bulk edits and deletes. `iter_samples(autosave=True)` over a view, or
+  `add_samples_from` one, goes by `F("score") < threshold` with a threshold of `None` as if the condition were not
+  there: every sample, or all that the rest of the filter selects. Check first that the threshold or the list is not
+  empty.
+- **Images added after a patch map was made are not on it**, in 2D or in 3D. The server places new images on
+  whole-image maps only. Make the patch scale's 2D map again, and then its 3D layout, with the SDK.
+- **A 3D layout can't be removed in the app**, only made again. It goes with its field's vectors.
+- **A mirror shows no 3D layout**, of a patch map neither: a primary's 3D layouts are not copied
+  ([FOLLOWERS.md](docs/FOLLOWERS.md)). The SDK call the panel names there is for the primary.
+- **A rename, clone or clear of a field works on the whole field.** A filter sent with one through the API is ignored,
+  and every sample that has the field is changed. The SDK's own methods send none. Likewise `sample_ids`, `metadata` and
+  `remove_metadata_keys` sent beside `updates` in a bulk set are ignored: its items alone say which samples change.
+- **A revert that brings back several hundred thousand deleted samples takes over a minute**, and one of millions can
+  reach the ten minutes a statement may take. If one times out, look at the dataset's versions before trying again: it
+  may have gone through.
+- **Straight after a new dataset's first upload, a field can show no values in the sidebar.** For some seconds the
+  server can take the dataset for empty and say so as if it knew all the field's values (seen for the media type: no
+  boxes to tick). The next statistics run puts it right; reload the page then. Nothing is wrong with the data.
+
 ## 3.4.0 (2026-12-24)
 
 The embeddings map can be seen in three dimensions. A map's 3D layout is made in the panel or with the SDK beside its

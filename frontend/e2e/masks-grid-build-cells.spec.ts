@@ -385,6 +385,7 @@ test('a grid worker that stops: the files it had count as failed and are marked,
         })();\n`;
         return route.fulfill({ response, body: stop + await response.text() });
     });
+    const made = await countWorkersMade(page);
     let created = 0;
     let closed = 0;
     page.on('worker', worker => { created++; worker.on('close', () => { closed++; }); });
@@ -412,7 +413,8 @@ test('a grid worker that stops: the files it had count as failed and are marked,
     // One worker stopped and one more was started: as many at work as before.
     const slots = await page.evaluate(() => Math.min(4, Math.max(2, Math.floor((navigator.hardwareConcurrency || 2) / 2))));
     await expect.poll(() => closed).toBe(1);
-    expect(created).toBe(slots + 1);
+    expect(await made()).toBe(slots + 1);
+    await expect.poll(() => created).toBe(slots + 1);
     expect(page.workers().length).toBe(slots);
 });
 
@@ -477,6 +479,26 @@ function workerCount(page: import('@playwright/test').Page) {
     return page.evaluate(() => Math.min(4, Math.max(2, Math.floor((navigator.hardwareConcurrency || 2) / 2))));
 }
 
+/**
+ * Count the workers as the page makes them (called before the page opens); the function given back reads the count.
+ * Playwright tells of a new worker in a message of its own, which can come after the lost one's 'close'. The page makes
+ * a replacement in the same turn that ends the lost worker (`lose` in lib/mask-grid.ts), so the count read after that
+ * 'close' is final for it: it shows a replacement that is missing, one made that should not be, and one too many.
+ */
+async function countWorkersMade(page: import('@playwright/test').Page): Promise<() => Promise<number>> {
+    await page.addInitScript(() => {
+        const counted = window as unknown as { workersMade: number };
+        counted.workersMade = 0;
+        window.Worker = class extends Worker {
+            constructor(url: string | URL, options?: WorkerOptions) {
+                super(url, options);
+                counted.workersMade++;
+            }
+        };
+    });
+    return () => page.evaluate(() => (window as unknown as { workersMade: number }).workersMade);
+}
+
 /** 24 cells of three masks each, the requests held: answered as the test releases them. */
 function heldCells(): Saved[] {
     return Array.from({ length: 24 }, (_, i) => ({
@@ -537,6 +559,7 @@ test('a worker and its replacement both lost before answering anything: no third
     // The first worker and the first replacement (the worker script fetched after the first ones) fail so, as a
     // worker whose script cannot run.
     await standInWorkers(page, n => (n === 1 || n === slots + 1 ? DIES_UNANSWERED : null));
+    const made = await countWorkersMade(page);
     let created = 0;
     let closed = 0;
     page.on('worker', worker => { created++; worker.on('close', () => { closed++; }); });
@@ -553,6 +576,7 @@ test('a worker and its replacement both lost before answering anything: no third
         await expect(cell(page, sample.id).getByTestId('masks-canvas-instances')).toHaveAttribute('data-masks', 'done', { timeout: 20_000 });
     }
     await expect.poll(() => closed).toBe(2);
+    expect(await made()).toBe(slots + 1);
     expect(created).toBe(slots + 1);
     expect(page.workers().length).toBe(slots - 1);
     // The place's cells' files failed as they came, marked; the other places' cells are drawn whole.
@@ -620,6 +644,7 @@ test('a replacement that fails on its first file read again, after its check, is
     // The first worker fails after its first painted piece; its replacement reports its check and fails on its first
     // file (one of its replay). Another would fail alike: no third is started.
     await standInWorkers(page, n => (n === 1 ? diesAfterPaints(1) : n === slots + 1 ? DIES_ON_FIRST_FILE_AFTER_CHECK : null));
+    const made = await countWorkersMade(page);
     let created = 0;
     let closed = 0;
     page.on('worker', worker => { created++; worker.on('close', () => { closed++; }); });
@@ -630,6 +655,7 @@ test('a replacement that fails on its first file read again, after its check, is
         await expect(cell(page, sample.id).getByTestId('masks-canvas-instances')).toHaveAttribute('data-masks', 'done', { timeout: 20_000 });
     }
     await expect.poll(() => closed).toBe(2);
+    expect(await made()).toBe(slots + 1);
     expect(created).toBe(slots + 1);
     expect(page.workers().length).toBe(slots - 1);
     // That place's cells: every mask not drawn is marked and shows nothing; the other cells are drawn whole.
@@ -705,6 +731,7 @@ test('a replay whose reading again is refused still ends: that replacement, lost
     // The first worker fails after its first painted piece; its replacement reports its check and fails on the first
     // file that reaches it: a new file, as its one replay file is refused on the way and never reaches it.
     await standInWorkers(page, n => (n === 1 ? diesAfterPaints(1) : n === slots + 1 ? DIES_ON_FIRST_FILE_AFTER_CHECK : null));
+    const made = await countWorkersMade(page);
     let created = 0;
     let closed = 0;
     page.on('worker', worker => { created++; worker.on('close', () => { closed++; }); });
@@ -739,6 +766,7 @@ test('a replay whose reading again is refused still ends: that replacement, lost
     const done = () => page.locator('button [data-testid="masks-canvas-instances"][data-masks="done"]').count();
     await expect.poll(async () => { await media.release(); return done(); }, { timeout: 20_000 }).toBe(samples.length);
     await expect.poll(() => closed).toBe(2);
-    expect(created).toBe(slots + 2);
+    expect(await made()).toBe(slots + 2);
+    await expect.poll(() => created).toBe(slots + 2);
     expect(page.workers().length).toBe(slots);
 });

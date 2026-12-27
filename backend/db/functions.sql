@@ -89,36 +89,62 @@ LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
     END FROM normalized
 $$;
 
+CREATE OR REPLACE FUNCTION next_sample_ids(target_dataset INTEGER, after_id INTEGER, last_id INTEGER, how_many INTEGER)
+RETURNS SETOF INTEGER LANGUAGE sql STABLE
+SET enable_sort = off SET enable_incremental_sort = off AS $$
+    SELECT id FROM samples
+    WHERE ROW(dataset_id, id) > ROW(target_dataset, after_id) AND ROW(dataset_id, id) <= ROW(target_dataset, last_id)
+    ORDER BY dataset_id, id LIMIT how_many
+$$;
+
 CREATE OR REPLACE FUNCTION samples_set_parent() RETURNS trigger AS $$
 BEGIN
     NEW.parent_id := NULL;
     IF NEW.media_type = 'object' AND NEW.metadata->>'parent_id' ~ '^[0-9]{1,10}$' THEN
-        SELECT p.id INTO NEW.parent_id FROM samples p
-         WHERE p.dataset_id = NEW.dataset_id AND p.id = (NEW.metadata->>'parent_id')::bigint
-           AND p.media_type <> 'object';
+        SELECT CASE WHEN p.dataset_id = NEW.dataset_id AND p.media_type <> 'object' THEN p.id END
+          INTO NEW.parent_id
+          FROM samples p WHERE p.id = (NEW.metadata->>'parent_id')::bigint;
     END IF;
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION samples_link_new_children() RETURNS trigger AS $$
+DECLARE
+    target INTEGER;
+    waits BOOLEAN;
 BEGIN
-    UPDATE samples SET parent_id = (metadata->>'parent_id')::integer
-     WHERE ltrim(metadata->>'parent_id', '0')
-           = ANY (ARRAY(SELECT id::text FROM parent_new_rows WHERE media_type <> 'object'))
-       AND media_type = 'object' AND parent_id IS NULL
-       AND dataset_id IN (SELECT dataset_id FROM parent_new_rows WHERE media_type <> 'object');
+    FOR target IN SELECT DISTINCT dataset_id FROM parent_new_rows WHERE media_type <> 'object' LOOP
+        EXECUTE $q$
+            SELECT TRUE FROM samples
+             WHERE dataset_id BETWEEN $1 AND $1 AND media_type = 'object' AND parent_id IS NULL
+             ORDER BY dataset_id LIMIT 1$q$ INTO waits USING target;
+        CONTINUE WHEN waits IS NULL;
+        EXECUTE $q$
+            UPDATE samples SET parent_id = CASE
+                   WHEN pg_input_is_valid(ltrim(metadata->>'parent_id', '0'), 'integer')
+                   THEN ltrim(metadata->>'parent_id', '0')::integer END
+             WHERE COALESCE(parent_id, 0) = 0  -- parent_id IS NULL, as no index can answer it (an id is never 0)
+               AND id = ANY (ARRAY(
+                   SELECT named.id
+                     FROM parent_new_rows image CROSS JOIN LATERAL (
+                          SELECT o.id, o.dataset_id, o.parent_id FROM samples o
+                           WHERE ltrim(o.metadata->>'parent_id', '0') = image.id::text AND o.media_type = 'object'
+                          OFFSET 0) named
+                    WHERE image.dataset_id = $1 AND image.media_type <> 'object'
+                      AND named.dataset_id = $1 AND named.parent_id IS NULL))$q$ USING target;
+    END LOOP;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION samples_relink_children() RETURNS trigger AS $$
 BEGIN
-    UPDATE samples SET parent_id = NULL WHERE dataset_id = OLD.dataset_id AND parent_id = OLD.id;
+    UPDATE samples SET parent_id = NULL WHERE parent_id = OLD.id AND (dataset_id = OLD.dataset_id) IS TRUE;
     IF NEW.media_type <> 'object' THEN
         UPDATE samples SET parent_id = NEW.id
          WHERE ltrim(metadata->>'parent_id', '0') = NEW.id::text AND media_type = 'object'
-           AND dataset_id = NEW.dataset_id AND parent_id IS DISTINCT FROM NEW.id;
+           AND (dataset_id = NEW.dataset_id) IS TRUE AND parent_id IS DISTINCT FROM NEW.id;
     END IF;
     RETURN NULL;
 END;
@@ -129,12 +155,13 @@ SET plan_cache_mode = force_custom_plan AS $$
 DECLARE
     linked BIGINT;
 BEGIN
-    UPDATE samples o SET parent_id = p.id
-      FROM samples p
-     WHERE o.dataset_id = target_dataset AND o.media_type = 'object' AND p.dataset_id = target_dataset
-       AND (NOT only_unlinked OR o.parent_id IS NULL)
-       AND p.id = CASE WHEN o.metadata->>'parent_id' ~ '^[0-9]{1,10}$' THEN (o.metadata->>'parent_id')::bigint END
-       AND p.media_type <> 'object' AND o.parent_id IS DISTINCT FROM p.id;
+    UPDATE samples o SET parent_id = (o.metadata->>'parent_id')::integer
+     WHERE o.dataset_id = target_dataset AND o.media_type = 'object' AND (NOT only_unlinked OR o.parent_id IS NULL)
+       AND o.parent_id IS DISTINCT FROM
+           CASE WHEN o.metadata->>'parent_id' ~ '^[0-9]{1,10}$' THEN (o.metadata->>'parent_id')::bigint END
+       AND (SELECT p.dataset_id = target_dataset AND p.media_type <> 'object' FROM samples p
+             WHERE p.id = CASE WHEN o.metadata->>'parent_id' ~ '^[0-9]{1,10}$'
+                               THEN (o.metadata->>'parent_id')::bigint END);
     GET DIAGNOSTICS linked = ROW_COUNT;
     RETURN linked;
 END;
@@ -263,6 +290,7 @@ $$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION embeddings_queue_projection() RETURNS trigger AS $$
 DECLARE
+    planning CONSTANT TEXT := current_setting('plan_cache_mode');
     changed_count INTEGER;
     changed RECORD;
     previous_vector vector;
@@ -288,13 +316,16 @@ BEGIN
             END IF;
         END IF;
         IF changed.vector IS NOT NULL THEN
+            PERFORM set_config('plan_cache_mode', 'force_custom_plan', TRUE);
             INSERT INTO embedding_projection_pending (sample_id, field_name, dataset_id)
             SELECT changed.sample_id, changed.field_name, s.dataset_id
               FROM samples s WHERE s.id = changed.sample_id
             ON CONFLICT DO NOTHING;
+            PERFORM set_config('plan_cache_mode', planning, TRUE);
         END IF;
         RETURN NULL;
     END IF;
+    PERFORM set_config('plan_cache_mode', 'force_custom_plan', TRUE);
     IF TG_OP = 'UPDATE' THEN
         EXECUTE $q$
             DELETE FROM embedding_coordinates c USING projection_new n, projection_old o
@@ -319,6 +350,7 @@ BEGIN
              WHERE n.vector IS NOT NULL
             ON CONFLICT DO NOTHING$q$;
     END IF;
+    PERFORM set_config('plan_cache_mode', planning, TRUE);
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -2260,26 +2292,25 @@ BEGIN
         changed := TRUE;
     END LOOP;
 
-    -- And the values that convert, every field of a row in one rewrite of it.
+    -- And the values that convert, every field of a row in one rewrite of it, in one read of the dataset. samples is
+    -- not joined to the rows found in it: that join read all of a dataset the planner had not seen for each of its
+    -- rows, and by the id alone it could read every dataset.
     IF cardinality(converting_keys) > 0 THEN
         local_before := current_setting('fridge.mirror_local', TRUE);
         IF mirror THEN
             PERFORM set_config('fridge.mirror_local', target_dataset::TEXT, TRUE);
         END IF;
         EXECUTE format(
-            $convert$UPDATE samples s SET %1$I = s.%1$I || c.changes
-                     FROM (SELECT s2.id,
-                                  jsonb_object_agg(r.field_key,
-                                                   stored_value_converted(r.field_type, s2.%1$I -> r.field_key))
-                                      AS changes
-                           FROM samples s2
-                           JOIN unnest($2::TEXT[], $3::TEXT[]) AS r(field_key, field_type)
-                             ON s2.%1$I ? r.field_key
-                           WHERE s2.dataset_id = $1
-                             AND NOT stored_value_fits(r.field_type, s2.%1$I -> r.field_key)
-                             AND stored_value_converts(r.field_type, s2.%1$I -> r.field_key)
-                           GROUP BY s2.id) c
-                     WHERE s.id = c.id AND s.dataset_id = $1$convert$, stored_in)
+            $convert$UPDATE samples s SET %1$I = s.%1$I || (
+                         SELECT jsonb_object_agg(r.field_key,
+                                                 stored_value_converted(r.field_type, s.%1$I -> r.field_key))
+                         FROM unnest($2::TEXT[], $3::TEXT[]) AS r(field_key, field_type)
+                         WHERE s.%1$I ? r.field_key AND NOT stored_value_fits(r.field_type, s.%1$I -> r.field_key)
+                           AND stored_value_converts(r.field_type, s.%1$I -> r.field_key))
+                     WHERE s.dataset_id = $1 AND EXISTS (
+                         SELECT 1 FROM unnest($2::TEXT[], $3::TEXT[]) AS r(field_key, field_type)
+                         WHERE s.%1$I ? r.field_key AND NOT stored_value_fits(r.field_type, s.%1$I -> r.field_key)
+                           AND stored_value_converts(r.field_type, s.%1$I -> r.field_key))$convert$, stored_in)
             USING target_dataset, converting_keys, converting_types;
         GET DIAGNOSTICS rewritten = ROW_COUNT;
         IF mirror THEN

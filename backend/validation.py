@@ -9,9 +9,34 @@ Name errors are HTTPException(400) with a plain-string detail: the frontend show
 error message, and a Pydantic 422's list-shaped detail would render as "[object Object]".
 """
 
+from typing import Any, ClassVar
+
 from fastapi import HTTPException
+from pydantic import BaseModel, model_validator
 
 NAME_MAX = 255
+
+
+class KnownKeys(BaseModel):
+    """The body of a write that refuses a key it does not take. A plain model drops one without a word, and the write
+    then goes further than was asked: a misspelled `excluded_ids` spares nobody. A 400 with a sentence, as above."""
+
+    called: ClassVar[str] = 'This request'
+    undone: ClassVar[str] = 'changed'
+
+    @model_validator(mode='before')
+    @classmethod
+    def _takes_every_key(cls, sent: Any) -> Any:
+        unknown = [repr(key) for key in sent if key not in cls.model_fields] if isinstance(sent, dict) else []
+        if unknown:
+            named = ', '.join(key if len(key) <= 40 else key[:39] + '…' for key in unknown[:3])
+            named += f' and {len(unknown) - 3} more' if len(unknown) > 3 else ''
+            raise HTTPException(
+                status_code=400,
+                detail=f"{cls.called} does not take {named}, so nothing is {cls.undone}. "
+                f"It takes {', '.join(cls.model_fields)}",
+            )
+        return sent
 
 
 def clean_name(value: str, what: str) -> str:

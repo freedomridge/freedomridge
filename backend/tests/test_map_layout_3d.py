@@ -202,12 +202,11 @@ def test_a_3d_upload_is_refused_where_it_does_not_belong(registry_database, monk
     async def scenario(db):
         await seed(db)
         await upload(range(1, 4))
-        # A patch scale's tiles are many points a sample: 3D layouts are for whole-image maps.
+        # A patch scale's places are stored tile by tile: its own name has no points.
         one = [embeddings.Coordinate3Update(sample_id=1, x3=1, y3=1, z3=1)]
-        for patch_field in ('clip_patch_2x2_r0c0', 'clip_patch_2x2'):
-            with pytest.raises(HTTPException) as refused:
-                await embeddings.upload_coordinates3(1, patch_field, one, USER)
-            assert refused.value.status_code == 400
+        with pytest.raises(HTTPException) as refused:
+            await embeddings.upload_coordinates3(1, 'clip_patch_2x2', one, USER)
+        assert refused.value.status_code == 400
         # A map with scheduled re-fits is laid out by them, in 3D as in 2D.
         await db.execute(
             "INSERT INTO embedding_map_state (dataset_id, field_name, model_id) VALUES (1, 'clip', gen_random_uuid())",
@@ -299,12 +298,12 @@ def test_the_scatter_answer_gives_3d_places_when_asked(registry_database, monkey
             assert told_places(json_answer(await embeddings.get_embeddings_post(1, some))) == wanted, f'ranked={ranked}'
             assert unpacked(await embeddings.get_embeddings_post(1, some, format='bin'))[1] == wanted
 
-        # A patch scale has no 3D layout to give.
+        # A tile has no 3D layout of its own to give: its scale is asked.
         with pytest.raises(HTTPException) as refused:
             json_answer(
                 await embeddings.get_embeddings_post(
                     1,
-                    embeddings.EmbeddingsRequest(field='clip_patch_2x2', include_3d=True),
+                    embeddings.EmbeddingsRequest(field='clip_patch_2x2_r0c0', include_3d=True),
                 ),
             )
         assert refused.value.status_code == 400
@@ -408,7 +407,7 @@ def test_the_server_fits_a_small_maps_3d_layout(registry_database, monkeypatch):
         assert embeddings.ReduceRequest().dims == 2
         with pytest.raises(ValidationError):
             embeddings.ReduceRequest(dims=4)
-        # A patch scale has no 3D layout.
+        # The server does not fit a patch scale's 3D layout.
         with pytest.raises(HTTPException) as patch:
             await embeddings.reduce_embeddings(1, embeddings.ReduceRequest(field_name='clip_patch_2x2', dims=3), USER)
         assert patch.value.status_code == 400

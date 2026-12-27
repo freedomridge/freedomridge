@@ -253,24 +253,35 @@ def test_sparse_sample_is_insufficient_not_a_guess(registry_database):
 
 
 def test_preview_budget_cancels_its_query_and_failures_are_not_errors(registry_database, monkeypatch):
+    budget = 60  # seconds, longer than any wait below: it runs out only when the test says so
+
     async def scenario(database):
         await seed_broad(database)
 
         async def slow(*args, **kwargs):
             await database.fetch('SELECT pg_sleep(30)')
 
+        async def until_query(running, seconds, otherwise):
+            try:
+                async with asyncio.timeout(seconds):
+                    while running != await database.fetchval(
+                        "SELECT count(*) > 0 FROM pg_stat_activity WHERE state = 'active' "
+                        "AND query = 'SELECT pg_sleep(30)' AND datname = current_database()",
+                    ):
+                        await asyncio.sleep(0.05)
+            except TimeoutError:
+                pytest.fail(otherwise)
+
         monkeypatch.setattr(datasets, '_histogram', slow)
-        monkeypatch.setattr(datasets, '_HISTOGRAM_PREVIEW_BUDGET_S', 0.5)
-        assert await preview('country') == {'field': 'country', 'approximate': True, 'preview': {'status': 'timeout'}}
-        for _ in range(50):
-            running = await database.fetchval(
-                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query = 'SELECT pg_sleep(30)'",
-            )
-            if not running:
-                break
-            await asyncio.sleep(0.1)
-        else:
-            pytest.fail('the cancelled preview query is still running')
+        monkeypatch.setattr(datasets, '_HISTOGRAM_PREVIEW_BUDGET_S', budget)
+        answer = asyncio.create_task(preview('country'))
+        await until_query(True, 30, 'the preview never ran its query')
+        # The budget is a timer of the event loop: move the loop's clock on by it, now that the query runs.
+        loop = asyncio.get_running_loop()
+        now = loop.time
+        monkeypatch.setattr(loop, 'time', lambda: now() + budget)
+        assert await answer == {'field': 'country', 'approximate': True, 'preview': {'status': 'timeout'}}
+        await until_query(False, 5, 'the cancelled preview query is still running')
 
         async def broken(*args, **kwargs):
             raise asyncpg.DatetimeFieldOverflowError('date/time field value out of range')

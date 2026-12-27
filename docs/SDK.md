@@ -126,8 +126,16 @@ FRIDGE_API_URL=https://YOUR_DOMAIN/api FRIDGE_API_TOKEN=<worker token> python -m
 
 - It computes a unit's images for about a minute, with the SDK's own `compute_image_metrics`, in processes of its
   own at the lowest priority, as many as the machine has CPUs, and sends the numbers back; the server checks them and
-  writes them as its own. A picture that takes its process down, or outlasts the server's limit for one image, is
-  counted too large (or, for a crash, as one that could not be decoded) and the others go on.
+  writes them as its own. A picture that takes its process down is counted too large (or, for a crash, as one that could
+  not be decoded) and the others go on. So is one that outlasts the server's limit for one image (110 seconds), tried a
+  second time by itself, if its computing used the time: three quarters of it or more on a processor.
+- A picture that ran out of that time without using it, because this machine was busy with other work, is not called
+  too large. The worker's answer ends before it, and a unit that begins with it is given back: the server computes it,
+  counts it short of time where it runs out there too, and offers the run's units to workers again after ten minutes.
+  The worker's output has a line each time a picture reaches its limit, with the processor time it had used. If you see
+  them often, give the worker a processor of its own, or stop it while the machine is busy. The processor time is read
+  on Linux; on another platform a picture past its limit is too large at once. A worker of an earlier release calls
+  such a picture too large whatever the server's release: upgrade the workers too.
 - Memory is this machine's: a picture needing more than its memory less a fifth (or its container's limit) is too
   large for it; one needing more than is free now waits, the job's message saying so, then is counted short of memory.
 - Images in S3 or MinIO are read by links the server signs for each object, living at most ten minutes, which the
@@ -818,6 +826,9 @@ for sample in dataset.filter(scene="highway").iter_samples(autosave=True):
     # No need to call sample.save() - it's automatic!
 ```
 
+The loop saves every sample the view reads, and a condition without a value narrows nothing there
+([Bulk Edits by a View](#bulk-edits-by-a-view)).
+
 ##### Batch Size Tuning
 
 A view's `iter_samples()` fetches pages of the view's `limit()` if one is set,
@@ -1032,6 +1043,40 @@ dataset.set_values(view.ids(), "reviewed", True)
 # Set a DIFFERENT value per sample (e.g. scores)
 dataset.set_values_per_sample("priority", {12: 0.9, 15: 0.3, 21: 0.7})
 ```
+
+### Bulk Edits by a View
+
+```python
+dataset.filter(scene="highway").tag_samples(["processed"])     # and untag_samples
+dataset.filter(scene="highway").set_values("reviewed", True)
+dataset.all().tag_samples(["seen"])                            # every sample of the dataset
+```
+
+A view with no filter means every sample. The filter of any other view must be complete, as
+[a delete's must](#deleting-samples-by-a-view), where the values that count are listed: an edit by a filter with a
+condition that has no value is refused (400, raised as the usual `requests.HTTPError`), the message names the condition,
+and nothing is changed. It holds for `tag_samples`, `untag_samples`, `set_values`, `delete_samples` and
+`delete_embeddings`, on a mirror too. Three calls that a script may hold:
+
+```python
+# An exclusion that came out empty. It leaves nothing out, so leave it out:
+view = dataset.all()
+if done:                                              # view.exclude(F("id").is_in([])) is refused
+    view = view.exclude(F("id").is_in(done))
+view.tag_samples(["todo"])
+
+# "Has a value" is exists(), not a comparison with None:
+dataset.filter(F("farm").exists()).tag_samples(["known"])    # F("farm") != None is refused
+
+# A saved view with a card that is not filled in: on the page the card narrows nothing. Fill it in or take it out,
+# and save the view again:
+dataset.load_view("to review").tag_samples(["done"])
+```
+
+What the server is not told to write, it can't check: a view that is only read may have such a filter, and a condition
+without a value then narrows nothing. A script that reads by it and writes what it read changes more than was meant,
+without an error: a loop with `iter_samples(autosave=True)`, or `other.add_samples_from(view)`, which copies every
+sample. Where a threshold or a list is computed, check that it is not empty first.
 
 ## Sharing a dataset
 
@@ -2038,15 +2083,20 @@ ds.client.image_metrics(ds.id)                            # {"samples", "with_nu
 With `wait`, it returns the run's result: `computed`, `had_numbers`, `holds_something_else` (a key held a text or
 other value that is no number: that key is left as it is, and the sample counted on every run until someone clears
 it), `not_an_image`, `too_large` (more pixels than the most memory the server's job runner can have, or an image
-whose computing, done alone, ran out of the server's memory or time), `short_of_memory` (it needed more memory than
-was free while the server was busy, and its wait for memory, at most two minutes an image, ran out: a later run may
-take it when the server is less busy or the job runner has more memory), `could_not_be_read` (an object of counts by cause:
+whose computing, done alone, ran out of the server's memory, or used up the time an image has), `short_of_memory` (it
+needed more memory than was free while the server was busy, and its wait for memory, at most two minutes an image, ran
+out: a later run may take it when the server is less busy or the job runner has more memory), `short_of_time` (it
+reached its time limit without its computing using the time: the machine was busy, or the file came slowly; run it
+again when the machine is less busy, or give the job runner a processor of its own; missing, so 0, in the result of a
+run that ended before it was counted; how the two are told apart is in
+[DATASET_MANAGEMENT.md](DATASET_MANAGEMENT.md#image-metrics)), `could_not_be_read` (an object of counts by cause:
 `missing`, `refused`, `remote_path` (an `http(s)://` path, which the server never fetches), `not_allowed` (a path the
 media route refuses: outside the data root, or a bucket no storage configuration of the dataset covers),
 `size_guard` (larger than the image reader takes), `undecodable`), `gone` (deleted while the run went on, net of
 samples a version restore brought back), `video_or_audio`, `named` (the twenty lowest ids of each kind left alone,
-with their `filepath` and `keys`; `pixels` or `bytes` (`null` where storage never gave an object's length) with a
-`reason` (`memory` or `time`); `needed` and `free` with `pixels` or `bytes`, for `short_of_memory`; or `cause`) and `ranges`
+with their `filepath` and `keys`; `pixels` or `bytes` (`null` where storage never gave an object's length), with a
+`reason` (`memory` or `time`) for `too_large` and without for `short_of_time`; `needed` and `free` with `pixels` or
+`bytes`, for `short_of_memory`; or `cause`) and `ranges`
 (`"ready"`, or `"next_pass"` when the filters show the new ranges only after the next statistics pass). The samples it could not compute are the
 ones that lack `brightness` afterwards.
 
@@ -2114,9 +2164,14 @@ view.exclude(F("id").is_in(keep)).delete_samples()      # keep is []
   `exclude(F("id").is_in([]))`) it leaves nothing out, so it is refused.
 - A filter that is complete is never refused for what it selects, also when that is every sample.
 
+A bulk delete, tag or metadata edit by a filter judges each sample when it comes to it, by the values the sample has
+then; a filter that looks at other samples (an image's objects, an object's image, collapsed duplicates, objects with no
+image) is decided once, when the job begins and before it changes anything
+([Bulk view mutations](architecture/JOBS.md#bulk-view-mutations)).
+
 A selection the filter names (`in_selection`, made in the app) is looked up when the delete is asked for, wherever it
 stands in the filter: one that has expired is refused with 410, and one that is live is kept until the job is done with
-it. The same holds for a bulk tag or metadata edit of a dataset's own samples and for deleting a field's vectors.
+it. The same holds for a bulk tag or metadata edit and for deleting a field's vectors.
 
 ### Deleting a field's vectors
 
@@ -2556,6 +2611,12 @@ Without it, the default view stays as it is, unless the revert removes that view
 (`exact_membership=True`, and the view was added since the version): the dataset then opens on
 no view.
 
+A revert first waits for the writes to the dataset that are under way: uploads, edits, tags. What they wrote is a part
+of the dataset it finds, so it is in the undo snapshot, and `exact_membership=True` removes samples uploaded so with
+the other later additions. An upload begun after the revert waits until the revert has ended, and its samples are then new ones. Two
+things refuse a revert (HTTP 409) instead of keeping it waiting: a bulk job that hasn't finished, at once, and a map
+re-fit that is storing its new map, after two seconds and with the time it needs.
+
 In the app, **Dataset Settings → Versions → Revert to this snapshot** is the exact revert:
 the dataset is that version again. Before it runs, it asks with the numbers counted at that
 moment: how many samples and public saved views it deletes and restores, and whether one of the
@@ -2566,12 +2627,21 @@ other also restores the settings. For anyone without edit in the dataset the but
 `exact_membership=True` also restores deleted samples and removes later additions, samples
 and public saved views alike; it is an explicit destructive operation. An image added since the version goes with its
 object samples, which were added since too: the result's `samples_removed` counts them all. It supports empty
-snapshots. Restores run
-in a serializable transaction and return HTTP 409 on a concurrent-write or filepath
-conflict, with all changes rolled back. Retry a concurrency conflict after the other
-writer finishes. The returned `auto_snapshot_id` can be restored with
+snapshots. The returned `auto_snapshot_id` can be restored with
 `exact_membership=True` to undo membership changes; deleted embeddings/hashes still
 require backfilling.
+
+A revert writes the samples that differ from the version and leaves the others as they are, and only what it changes
+gets a new modified date. After a small change in a large dataset most of its time is the automatic snapshot, which is
+of the whole dataset. `samples_reverted` counts all of the version's samples that were still there, changed or not.
+
+Restores run in a serializable transaction and return HTTP 409 on a concurrent-write or filepath conflict, with all
+changes rolled back. A concurrent write is one to something the revert writes itself: a sample that differs from the
+version, a setting, or a saved view, one made meanwhile under a name the version brings back included. The server tries
+again by itself, twice, before it answers so; retry after the other writer finishes. The server's own writes to samples
+wait for a revert, so only a script or `psql` can write one beside it. A change of that kind to a sample the revert
+leaves as it is doesn't stop it: it ends as if it had been made right after the revert, and the undo snapshot doesn't
+have it.
 
 A revert ends with the dataset's stored values fitting their types, as the upgrade leaves a database
 ([Upgrading](UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)): a version saved before a value had
@@ -2623,13 +2693,30 @@ dataset.compute_visualization(field_name="clip", method="pca")
 dataset.compute_visualization(field_name="clip", dims=3)
 ```
 
+A fit on a sample projects the points it left out through the fitted model, and for each of them it first finds
+the nearest fitted points. On a machine with a CUDA graphics card and PyTorch (the `cuda` extra) that search is an
+exact comparison with every fitted vector, made on the card: on a large fit the index that otherwise answers is the
+slowest part of the run by far (measured with 2.2 million fitted vectors of 512 numbers: 29 to 258 ms a point by the
+index, 0.57 ms on the card). It takes half of the card's free memory, at most 6 GB, and passes the fitted vectors
+over it in parts, so a card that is shared with a training will do. If the card has no memory to give, at the start
+or part way, the run prints why once (and warns) and goes on with the index: it does not fail. Without a card
+nothing changes, and neither does a scheduled re-fit, whose fit runs under a memory allowance of its own.
+
 `dims=3` fits a layout of its own in three dimensions, with the same settings and the same choices of
 `fit_sample_size` and `method`. It is independent of the 2D map: it does not move the map's points, and laying the
 map out again does not move it. A point is on a map by its 2D place, so the field needs its 2D map first
 (`compute_visualization(field)`, or it raises `ValueError` before reading any vector), and a sample that is not on
-the map gets no 3D place and is counted in the result's `not_on_map`. It is for a whole-image field, not a patch
-scale. `client.upload_coordinates3(dataset_id, field, [{"sample_id", "x3", "y3", "z3"}, ...])` stores 3D places
+the map gets no 3D place and is counted in the result's `not_on_map`.
+`client.upload_coordinates3(dataset_id, field, [{"sample_id", "x3", "y3", "z3"}, ...])` stores 3D places
 computed elsewhere, under the same rules.
+
+A patch scale has a 3D layout the same way: `dataset.compute_visualization("clip_patch_4x4", dims=3)` fits all its
+tiles together, as its 2D map is fitted, and stores each tile's places under that tile's field name, so the counts
+in its result are of points, one a sample and tile. To store places computed elsewhere, give
+`upload_coordinates3` a tile's name (`clip_patch_4x4_r0c0`): the scale's own name has no points and is refused. An
+upload that fails part way leaves the scale with some tiles in the new layout and some in the old, and the error
+says so (how many tiles were stored) and to run it again. Against a server of 3.4.0 the call raises before any
+vector is read: that server has 3D layouts of whole images only.
 `client.query_embeddings(dataset_id, field, include_3d=True)` reads a map's points back with their 3D places
 (`x3`, `y3`, `z3`, each `None` for a point that has none); its `layout3_id` names the 3D layout and changes when the
 layout is made again.

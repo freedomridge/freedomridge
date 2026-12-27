@@ -16,8 +16,9 @@ The rule, as the tests hold it:
   Nothing waits while it holds: two objects whose bytes fit together and whose whole needs (pixels at 26 bytes, and
   twice the length) do not are both computed, in a run that does not hang. A local file is opened by the computing
   process and never held: its length is not counted.
-- 10.10: an object whose read outlasts a unit, in an ordinary unit or as a suspect (after a failed try that named
-  it), does not fail the run: it is too large, reason `time`, its entry carrying `bytes`; the others are counted once
+- 10.10, with contract g42's rule 3: an object whose read outlasts a unit, in an ordinary unit or as a suspect (after
+  a failed try that named it), does not fail the run: it is short of time, as nothing of it was computed, its entry
+  carrying `bytes`; the others are counted once
   and hold their numbers; a second run does the same and does not fail.
 
 Where the contract leaves a point open, these tests read it this way:
@@ -233,18 +234,18 @@ def test_10_2_nothing_waits_while_it_holds_two_objects_whose_whole_needs_do_not_
 
 
 def counted_for_time(found: Outcome, f: Farm, key: str, data: bytes, others: int) -> None:
-    """The object `key` is too large for time, its entry carrying its length; the others are computed, each counted
+    """The object `key` is short of time, its entry carrying its length; the others are computed, each counted
     once."""
-    entry = {'id': f.ids[key], 'filepath': path_of(key), 'bytes': len(data), 'reason': 'time'}
-    assert found.entry('too_large', f.ids[key]) == entry, found.named
-    assert (found.too_large, found.could_not_be_read, found.gone) == (1, causes(), 0), found
+    entry = {'id': f.ids[key], 'filepath': path_of(key), 'bytes': len(data)}
+    assert found.entry('short_of_time', f.ids[key]) == entry, found.named
+    assert (found.short_of_time, found.too_large, found.could_not_be_read, found.gone) == (1, 0, causes(), 0), found
     assert found.counted == others + 1, found
 
 
-def test_10_10_an_objects_read_that_outlasts_an_ordinary_unit_is_too_large_for_time_with_bytes(regions_world):
+def test_10_10_an_objects_read_that_outlasts_an_ordinary_unit_is_short_of_time_with_bytes(regions_world):
     """The unit's limit is made 15 seconds, and `late.png`'s body arrives 45 seconds after each read begins. The first
     unit's deadline comes while it is being read; read again alone, as a suspect, it runs out again. The run ends,
-    succeeded: late.png is too large, reason time, with its length as `bytes`; the three other objects are computed,
+    succeeded: late.png is short of time, with its length as `bytes`; the three other objects are computed,
     each counted once. A second run does the same and does not fail."""
 
     async def scenario(r: Any) -> None:
@@ -266,11 +267,11 @@ def test_10_10_an_objects_read_that_outlasts_an_ordinary_unit_is_too_large_for_t
     regions_world(scenario)
 
 
-def test_10_10_an_objects_read_that_outlasts_a_unit_as_a_suspect_is_too_large_for_time_with_bytes(regions_world):
+def test_10_10_an_objects_read_that_outlasts_a_unit_as_a_suspect_is_short_of_time_with_bytes(regions_world):
     """The unit's limit is made 15 seconds. `late.png`'s first read is quick, but its first computing ends its process
     as the out-of-memory killer would, so the try fails and names it a suspect; every later read of its body arrives
-    45 seconds late, so its read as a suspect outlasts the unit. The run ends, succeeded: late.png is too large,
-    reason time, with its length as `bytes`; the three others are computed, each counted once. A second run does the
+    45 seconds late, so its read as a suspect outlasts the unit. The run ends, succeeded: late.png is short of
+    time, with its length as `bytes`; the three others are computed, each counted once. A second run does the
     same and does not fail."""
 
     async def scenario(r: Any) -> None:

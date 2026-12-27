@@ -7,8 +7,9 @@ The faults are put into the computing of one file, `doomed.png` (or `slow.png`),
 the four that compute (FOUR), through the seams of image_metrics_seams.py: its computing process killed as the
 out-of-memory killer would, a MemoryError raised in it, the process crashing by itself, or a unit's limit set short
 with the file outlasting it. The rule, as 10.7 and 10.6 give it: the run ends (succeeded); the sample is counted and
-named under its kind (a kill or a MemoryError alone: too large, reason `memory`; out of time alone: too large, reason
-`time`; any other ending: could not be read, cause `undecodable`); the unit's other samples are counted once and hold
+named under its kind (a kill or a MemoryError alone: too large, reason `memory`; out of time alone, its computing
+having used the time (contract g42, rule 1): too large, reason `time`; any other ending: could not be read, cause
+`undecodable`); the unit's other samples are counted once and hold
 their numbers; a suspect that computes alone is computed; and a second run does the same and does not fail.
 
 Where the contract leaves a point open, these tests read it this way:
@@ -21,6 +22,7 @@ from typing import Any, Callable
 
 import pytest
 
+from backend import image_metrics, image_metrics_compute
 from backend.tests import image_metrics_seams as seams
 from backend.tests import test_image_metrics_spec as spec
 from backend.tests.test_image_metrics_spec import (
@@ -121,13 +123,17 @@ def test_10_7_a_suspect_that_computes_alone_is_computed(regions_world, fault):
 
 
 def test_10_7_a_sample_that_outlasts_a_unit_alone_is_too_large_for_time_and_the_run_ends(regions_world):
-    """The kind's limit for one unit is made 15 seconds, and slow.png's computing outlasts it every time. The run ends,
-    succeeded; slow.png is too large with reason `time` (and its pixels) and holds no numbers; the four others are
+    """The kind's limit for one unit is made 15 seconds, and slow.png's computing outlasts it every time, its process
+    having used all of the unit's time on a processor (contract g42, rule 1; the file's stand-in only sleeps, so the
+    reading is stood in). The run ends, succeeded; slow.png is too large with reason `time` (and its pixels) and holds
+    no numbers; the four others are
     computed, each counted once. A second run does the same and does not fail."""
 
     async def scenario(r: Any) -> None:
         f = await four_and(r, SLOW)
         seams.unit_time_limit(r, 15.0, SLOW)
+        used = image_metrics.unit_deadline()
+        r.monkeypatch.setattr(image_metrics_compute, 'processor_seconds', lambda pid: used, raising=False)
         _, found = await run_through(r, f.dataset_id)
         counted_alone(found, f, SLOW, 'too_large', 'time')
         assert (found.computed, found.had_numbers) == (len(FOUR), 0), found

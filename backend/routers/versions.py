@@ -48,6 +48,33 @@ from .datasets import (
 # revert, and the samples it re-creates, leave them out. Compared in this form too, so they count as no change.
 RESTORED_METADATA = "(v.metadata - ARRAY[" + ", ".join(f"'{key}'" for key in sorted(PROTECTED_METADATA_KEYS)) + "])"
 
+# How a version's rows `v` and the samples `s` are brought together: the version is read once, by its id, and each of
+# its rows looks its sample up by the sample's own key. As an equality it is the planner's to choose, by how many rows
+# it expects. Of a version just made, or a dataset no ANALYZE has seen, it expects one, and read the whole version
+# again for each sample. A list of one, `= ANY`, can be neither hashed nor merged, and one index answers it, the
+# primary key; the dataset ($2) is compared afterwards, where no index can (as the parent triggers do, schema.sql).
+# What the version has and the dataset doesn't is found by the same look-up. The other way round the version would be
+# looked up for each sample, which no index of its own answers alone, so that is an EXCEPT, which reads each side once.
+_SAMPLE_OF_ROW = "s.id = ANY(ARRAY[v.sample_id])"
+_DATASET_SAMPLE_OF_ROW = f"{_SAMPLE_OF_ROW} AND (s.dataset_id = $2) IS TRUE"
+# The samples of the dataset ($2) that the version ($1) doesn't have, and the version's that the dataset doesn't.
+_ADDED_SINCE_SQL = (
+    "SELECT s.id AS sample_id FROM samples s WHERE s.dataset_id = $2 "
+    "EXCEPT SELECT v.sample_id FROM version_snapshots v WHERE v.version_id = $1"
+)
+_REMOVED_SINCE_SQL = (
+    "SELECT v.sample_id FROM version_snapshots v WHERE v.version_id = $1 "
+    f"AND NOT EXISTS (SELECT 1 FROM samples s WHERE {_DATASET_SAMPLE_OF_ROW})"
+)
+# Two versions' rows side by side, `a` ($1) and `b` ($2), each version read once. Neither has an index for a sample
+# alone, so there is no look-up to rely on. A full join is hashed or merged and nothing else, whatever the planner
+# expects, for as long as no condition on it needs a row of one side: with one, it is made an ordinary join, and the
+# planner's to choose again. So a row that is in both is asked for with _IN_BOTH, which gives no NULL for the planner
+# to conclude from.
+_VERSION_PAIR = """(SELECT * FROM version_snapshots WHERE version_id = $1) a
+    FULL JOIN (SELECT * FROM version_snapshots WHERE version_id = $2) b ON b.sample_id = a.sample_id"""
+_IN_BOTH = "COALESCE(a.sample_id = b.sample_id, FALSE)"
+
 router = APIRouter(
     prefix="/datasets/{id}/versions",
     tags=["versions"],
@@ -439,8 +466,8 @@ async def _changed_restore_fields(
     in a column of their own whose value differs from the version's (_VersionLists.differs)."""
     array_names = ''.join(f" UNION ALL SELECT '{col}' WHERE {lists.differs(col)}" for col in lists.columns)
     rows = await conn.fetch(
-        f"""SELECT DISTINCT changed.name FROM samples s
-            JOIN version_snapshots v ON v.version_id = $1 AND v.sample_id = s.id
+        f"""SELECT DISTINCT changed.name FROM version_snapshots v
+            JOIN samples s ON {_DATASET_SAMPLE_OF_ROW}
             CROSS JOIN LATERAL (
                 SELECT keys.key FROM (
                     SELECT jsonb_object_keys(COALESCE(s.metadata, '{{}}'::jsonb))
@@ -452,7 +479,7 @@ async def _changed_restore_fields(
                     WHERE v.media_type IS NOT NULL AND v.media_type IS DISTINCT FROM s.media_type
                 {array_names}
             ) changed(name)
-            WHERE s.dataset_id = $2 AND {changed_sql}""",
+            WHERE v.version_id = $1 AND {changed_sql}""",
         version_id,
         dataset_id,
         timeout=600,
@@ -659,6 +686,25 @@ async def _exact_geo(version_id: int) -> bool:
     return (fmt or 1) >= EXACT_GEO_FORMAT
 
 
+def _restored_columns(lists: '_VersionLists', exact_geo: bool) -> dict[str, str]:
+    """Each column of a sample `s` that a restore sets, with the value its version's row `v` has for it. The one list
+    of them: what the restore's update sets and which rows it writes are both made from it, so that a column can't be
+    in the one and missing in the other.
+
+    A format-2 snapshot recorded every row's geo, so its NULL is restored as NULL; an older one never recorded geo and
+    keeps the live value. A list field is as the version had it, never set where the dataset has it now and didn't then
+    (_VersionLists)."""
+    return {
+        'metadata': RESTORED_METADATA,
+        'tags': 'v.tags',
+        'filepath': 'v.filepath',
+        'media_type': 'COALESCE(v.media_type, s.media_type)',
+        'location': 'v.location' if exact_geo else 'COALESCE(v.location, s.location)',
+        'heading': 'v.heading' if exact_geo else 'COALESCE(v.heading, s.heading)',
+        **{col: lists.value(col) for col in lists.columns},
+    }
+
+
 def _tags_compare_sql(snap='v', live='s'):
     """Build (diff_sql, same_sql) fragments comparing a snapshot's ``tags`` column
     to the live ``tags`` column, as an ORDER-INSENSITIVE SET.
@@ -728,8 +774,8 @@ async def _version_status(conn, id: int):
 
     Optimized to:
     - Skip versions whose sample count doesn't match (cheap int compare)
-    - Use EXISTS instead of COUNT for the diff query (short-circuits on first mismatch)
-    - Check both directions (live→snap and snap→live) to catch additions and removals
+    - Ask for the first difference instead of counting them
+    - Go by the version's rows alone: with as many samples as rows, one added means one gone
     """
     versions = await conn.fetch(
         """
@@ -769,28 +815,28 @@ async def _version_status(conn, id: int):
         af_check, _ = _array_field_compare_sql(await _version_lists(conn, id, v, arr_cols, registered))
         tags_check, _ = _tags_compare_sql('v', 's')
 
-        # EXISTS short-circuits on first mismatch
+        # The first of the version's rows whose sample is gone or differs. Asked in the order of the versions, which
+        # only an index has, it stops there: an EXISTS has no order, and the planner, sure to find one soon, went
+        # through the table from its start, other versions first. With none, and as many samples as the version's
+        # record says, the dataset can only have one more where the version holds fewer rows.
         has_diff = await conn.fetchval(
             f"""
-            SELECT EXISTS (
-                SELECT 1 FROM samples s
-                LEFT JOIN version_snapshots v ON v.version_id = $2 AND v.sample_id = s.id
-                WHERE s.dataset_id = $1
-                  AND (v.sample_id IS NULL
+            SELECT COALESCE((
+                SELECT TRUE FROM version_snapshots v LEFT JOIN samples s ON {_DATASET_SAMPLE_OF_ROW}
+                WHERE v.version_id BETWEEN $1 AND $1
+                  AND (s.id IS NULL
                        OR v.metadata_hash != md5(s.metadata::text)
                        OR v.hashes_hash IS DISTINCT FROM (
                            SELECT md5(string_agg(h.field_name || ':' || h.hash_hex, ',' ORDER BY h.field_name))
                            FROM sample_hashes h WHERE h.sample_id = s.id
                        )
                        {geo_diff}{af_check}{tags_check}{media_diff})
-            ) OR EXISTS (
-                SELECT 1 FROM version_snapshots v
-                LEFT JOIN samples s ON s.id = v.sample_id AND s.dataset_id = $1
-                WHERE v.version_id = $2 AND s.id IS NULL
-            )
+                ORDER BY v.version_id LIMIT 1
+            ), (SELECT count(*) FROM version_snapshots v WHERE v.version_id = $1) <> $3)
         """,
-            id,
             v['id'],
+            id,
+            current_count,
         )
 
         if not has_diff:
@@ -1071,6 +1117,18 @@ def _full_snapshot_item(row, version_id: int) -> dict:
     return data
 
 
+def _kept_rows_sql(where: str, kept_to: list) -> str:
+    """The rows `v` of version_snapshots that meet `where` and whose sample each of the `kept_to` queries gives, as what
+    follows a FROM. Brought together by full joins for the reason _VERSION_PAIR gives, so what is asked of `v` alone is
+    asked inside."""
+    joins = ' '.join(
+        f"FULL JOIN ({query}) kept_{number} ON kept_{number}.sample_id = v.sample_id"
+        for number, query in enumerate(kept_to)
+    )
+    in_all = ' AND '.join(f"COALESCE(kept_{number}.sample_id = v.sample_id, FALSE)" for number in range(len(kept_to)))
+    return f"(SELECT v.sample_id FROM version_snapshots v WHERE {where}) v {joins} WHERE {in_all}"
+
+
 @router.get("/{version_id}/samples")
 async def get_version_samples(
     id: int,
@@ -1106,6 +1164,7 @@ async def get_version_samples(
         raise HTTPException(status_code=400, detail="Hash-only versions have no historical sample data")
     args: list[Any] = [version_id]
     conditions = ["v.version_id = $1"]
+    kept_to: list[str] = []  # queries that each give the sample_id of the samples to keep to
     if change_type is not None:
         base = diff_base if diff_base is not None else version_id
         await _verify_versions(id, base)
@@ -1116,8 +1175,7 @@ async def get_version_samples(
         else:
             selection = await _current_diff_select_sql(change_type, await _exact_geo(base), id, base)
             args.extend([base, id])
-        selection = selection.replace('$2', '$3').replace('$1', '$2')
-        conditions.append(f"v.sample_id IN ({selection})")
+        kept_to.append(selection.replace('$2', '$3').replace('$1', '$2'))
     if view is not None:
         view_filter = await _recorded_view_filter(id, version_id, view)
         if view_filter is not None:
@@ -1125,7 +1183,7 @@ async def get_version_samples(
             with_clause, view_where, view_args, _, _ = await _version_query(id, version_id, view_filter)
             shift = len(args)
             view_where = re.sub(r'\$(\d+)', lambda match: f'${int(match.group(1)) + shift}', view_where)
-            conditions.append(f"v.sample_id IN ({with_clause}SELECT id FROM samples {view_where})")
+            kept_to.append(f"{with_clause}SELECT id AS sample_id FROM samples {view_where}")
             args.extend(view_args)
     if q:
         args.append('%' + q.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%')
@@ -1135,13 +1193,30 @@ async def get_version_samples(
         )
     where = ' AND '.join(conditions)
     total = version['sample_count']
-    if q or change_type is not None or view is not None:
-        total = await db.fetchval(f"SELECT count(*) FROM version_snapshots v WHERE {where}", *args)
-    if after_id is not None:
-        args.append(after_id)
-        where += f" AND v.sample_id > ${len(args)}"
-    args.extend([limit, offset])
-    paging = f"ORDER BY v.sample_id LIMIT ${len(args) - 1} OFFSET ${len(args)}"
+    if kept_to:
+        # What to keep to is looked for once, for the count and the page; the page's rows are then read by their ids.
+        after, page = len(args) + 1, f"LIMIT ${len(args) + 2} OFFSET ${len(args) + 3}"
+        found = await db.fetchrow(
+            f"""WITH kept AS MATERIALIZED (SELECT v.sample_id FROM {_kept_rows_sql(where, kept_to)})
+                SELECT (SELECT count(*) FROM kept) AS total,
+                       ARRAY(SELECT sample_id FROM kept WHERE sample_id > ${after} ORDER BY sample_id {page}) AS ids""",
+            *args,
+            -1 if after_id is None else after_id,
+            limit,
+            offset,
+        )
+        total = found['total']
+        args = [version_id, found['ids']]
+        where = "v.version_id = $1 AND v.sample_id = ANY($2::int[])"
+        paging = "ORDER BY v.sample_id"
+    else:
+        if q:
+            total = await db.fetchval(f"SELECT count(*) FROM version_snapshots v WHERE {where}", *args)
+        if after_id is not None:
+            args.append(after_id)
+            where += f" AND v.sample_id > ${len(args)}"
+        args.extend([limit, offset])
+        paging = f"ORDER BY v.sample_id LIMIT ${len(args) - 1} OFFSET ${len(args)}"
     if full:
         # The version's list fields as it had them (_VersionLists), read from its rows alone: built for the page's rows
         # only, outside the paging (the rows an OFFSET passes over would build them too).
@@ -1421,53 +1496,21 @@ async def _diff_versions(conn, id: int, version_a: int, version_b: int):
     geo_diff, geo_same = _pair_geo_compare_sql()
     media_diff, media_same = _media_compare_sql('a', 'b', pair=True)
 
-    # Count added (in B but not A)
-    added = await conn.fetchval(
-        """
-        SELECT count(*) FROM version_snapshots b
-        WHERE b.version_id = $2
-        AND NOT EXISTS (SELECT 1 FROM version_snapshots a WHERE a.version_id = $1 AND a.sample_id = b.sample_id)
-    """,
-        version_a,
-        version_b,
-    )
-
-    # Count removed (in A but not B)
-    removed = await conn.fetchval(
-        """
-        SELECT count(*) FROM version_snapshots a
-        WHERE a.version_id = $1
-        AND NOT EXISTS (SELECT 1 FROM version_snapshots b WHERE b.version_id = $2 AND b.sample_id = a.sample_id)
-    """,
-        version_a,
-        version_b,
-    )
-
-    # Count modified (in both, different metadata, hashes, or tags)
-    modified = await conn.fetchval(
+    # Added: in B but not A. Removed: in A but not B. Modified: in both, with different metadata, hashes, or tags.
+    # Unchanged is its exact complement: geo is guarded so that a hash-only snapshot (location/heading NULL) doesn't
+    # count as changed vs a full one.
+    counts = await conn.fetchrow(
         f"""
-        SELECT count(*) FROM version_snapshots a
-        JOIN version_snapshots b ON a.sample_id = b.sample_id
-        WHERE a.version_id = $1 AND b.version_id = $2
-        AND (a.metadata_hash != b.metadata_hash OR a.hashes_hash IS DISTINCT FROM b.hashes_hash
-             {geo_diff}{tags_ab_diff}{af_ab_diff}{media_diff})
-    """,  # noqa: E501
-        version_a,
-        version_b,
-    )
-
-    # Count unchanged (in both, same metadata, hashes, tags, geo). Geo is guarded so a
-    # hash-only snapshot (location/heading NULL) doesn't count as changed vs a full one —
-    # exact complement of the modified predicate above.
-    unchanged = await conn.fetchval(
-        f"""
-        SELECT count(*) FROM version_snapshots a
-        JOIN version_snapshots b ON a.sample_id = b.sample_id
-        WHERE a.version_id = $1 AND b.version_id = $2
-        AND a.metadata_hash = b.metadata_hash
-        AND a.hashes_hash IS NOT DISTINCT FROM b.hashes_hash
-        {geo_same}{tags_ab_same}{af_ab_same}{media_same}
-    """,  # noqa: E501
+        SELECT count(*) FILTER (WHERE a.sample_id IS NULL) AS added,
+               count(*) FILTER (WHERE b.sample_id IS NULL) AS removed,
+               count(*) FILTER (WHERE {_IN_BOTH}
+                   AND (a.metadata_hash != b.metadata_hash OR a.hashes_hash IS DISTINCT FROM b.hashes_hash
+                        {geo_diff}{tags_ab_diff}{af_ab_diff}{media_diff})) AS modified,
+               count(*) FILTER (WHERE {_IN_BOTH}
+                   AND a.metadata_hash = b.metadata_hash AND a.hashes_hash IS NOT DISTINCT FROM b.hashes_hash
+                   {geo_same}{tags_ab_same}{af_ab_same}{media_same}) AS unchanged
+        FROM {_VERSION_PAIR}
+    """,
         version_a,
         version_b,
     )
@@ -1488,10 +1531,7 @@ async def _diff_versions(conn, id: int, version_a: int, version_b: int):
     return {
         "version_a": version_a,
         "version_b": version_b,
-        "added": added,
-        "removed": removed,
-        "modified": modified,
-        "unchanged": unchanged,
+        **counts,
         "dataset_changed": dataset_changed,
         "view_changes": view_changes,
     }
@@ -1501,15 +1541,9 @@ async def _pair_diff_select_sql(change_type: str, dataset_id: int, version_a: in
     """Inner SELECT returning `sample_id` for a version-pair diff.
     Params: $1=version_a, $2=version_b. No ORDER/LIMIT (caller appends)."""
     if change_type == "added":
-        return (
-            "SELECT b.sample_id FROM version_snapshots b WHERE b.version_id = $2 "
-            "AND NOT EXISTS (SELECT 1 FROM version_snapshots a WHERE a.version_id = $1 AND a.sample_id = b.sample_id)"
-        )
+        return f"SELECT b.sample_id FROM {_VERSION_PAIR} WHERE a.sample_id IS NULL"
     if change_type == "removed":
-        return (
-            "SELECT a.sample_id FROM version_snapshots a WHERE a.version_id = $1 "
-            "AND NOT EXISTS (SELECT 1 FROM version_snapshots b WHERE b.version_id = $2 AND b.sample_id = a.sample_id)"
-        )
+        return f"SELECT a.sample_id FROM {_VERSION_PAIR} WHERE b.sample_id IS NULL"
     if change_type == "modified":
         tags_ab_diff, _ = _tags_compare_two_snapshots_sql('a', 'b')
         af_ab_diff, _ = _array_fields_compare_two_snapshots_sql(
@@ -1518,9 +1552,8 @@ async def _pair_diff_select_sql(change_type: str, dataset_id: int, version_a: in
         geo_diff, _ = _pair_geo_compare_sql()
         media_diff, _ = _media_compare_sql('a', 'b', pair=True)
         return (
-            f"SELECT a.sample_id FROM version_snapshots a "
-            f"JOIN version_snapshots b ON a.sample_id = b.sample_id "
-            f"WHERE a.version_id = $1 AND b.version_id = $2 "
+            f"SELECT a.sample_id FROM {_VERSION_PAIR} "
+            f"WHERE {_IN_BOTH} "
             f"AND (a.metadata_hash != b.metadata_hash OR a.hashes_hash IS DISTINCT FROM b.hashes_hash "
             f"{geo_diff}{tags_ab_diff}{af_ab_diff}{media_diff})"
         )
@@ -1601,69 +1634,38 @@ async def _diff_current(conn, id: int, version_id: int):
     if not exists:
         raise HTTPException(status_code=404, detail="Version not found")
 
-    # Added: in current dataset but not in version
-    added = await conn.fetchval(
-        """
-        SELECT count(*) FROM samples s
-        WHERE s.dataset_id = $2
-        AND NOT EXISTS (SELECT 1 FROM version_snapshots v WHERE v.version_id = $1 AND v.sample_id = s.id)
-    """,
-        version_id,
-        id,
-    )
-
-    # Removed: in version but not in current dataset
-    removed = await conn.fetchval(
-        """
-        SELECT count(*) FROM version_snapshots v
-        WHERE v.version_id = $1
-        AND NOT EXISTS (SELECT 1 FROM samples s WHERE s.dataset_id = $2 AND s.id = v.sample_id)
-    """,
-        version_id,
-        id,
-    )
-
     # Build array field + tags comparisons for diff: the list fields as the version had them (the restore's reading)
     af_diff, af_same = _array_field_compare_sql(await _lists_of_version(conn, id, version_id))
     tags_diff, tags_same = _tags_compare_sql('v', 's')
     geo_diff, geo_same = _geo_compare_sql(exists >= EXACT_GEO_FORMAT)
     media_diff, media_same = _media_compare_sql()
 
-    # Modified: in both but metadata, hashes, array fields, or tags changed
-    modified = await conn.fetchval(
+    # One read of the version, each of its rows beside the sample it became. Removed: the sample is gone. Modified: in
+    # both but metadata, hashes, array fields, or tags changed.
+    hashes = """(
+        SELECT md5(string_agg(h.field_name || ':' || h.hash_hex, ',' ORDER BY h.field_name))
+        FROM sample_hashes h WHERE h.sample_id = s.id
+    )"""
+    compared = await conn.fetchrow(
         f"""
-        SELECT count(*) FROM version_snapshots v
-        JOIN samples s ON v.sample_id = s.id
-        WHERE v.version_id = $1 AND s.dataset_id = $2
-        AND (v.metadata_hash != md5(s.metadata::text)
-             OR v.hashes_hash IS DISTINCT FROM (
-                 SELECT md5(string_agg(h.field_name || ':' || h.hash_hex, ',' ORDER BY h.field_name))
-                 FROM sample_hashes h WHERE h.sample_id = s.id
-             )
-             {geo_diff}{af_diff}{tags_diff}{media_diff})
+        SELECT count(*) FILTER (WHERE s.id IS NULL) AS removed,
+               count(s.id) AS kept,
+               count(*) FILTER (WHERE s.id IS NOT NULL
+                   AND (v.metadata_hash != md5(s.metadata::text)
+                        OR v.hashes_hash IS DISTINCT FROM {hashes}
+                        {geo_diff}{af_diff}{tags_diff}{media_diff})) AS modified,
+               count(*) FILTER (WHERE s.id IS NOT NULL
+                   AND v.metadata_hash = md5(s.metadata::text)
+                   AND v.hashes_hash IS NOT DISTINCT FROM {hashes}
+                   {geo_same}{af_same}{tags_same}{media_same}) AS unchanged
+        FROM version_snapshots v LEFT JOIN samples s ON {_DATASET_SAMPLE_OF_ROW}
+        WHERE v.version_id = $1
     """,
         version_id,
         id,
     )
 
-    # Unchanged
-    unchanged = await conn.fetchval(
-        f"""
-        SELECT count(*) FROM version_snapshots v
-        JOIN samples s ON v.sample_id = s.id
-        WHERE v.version_id = $1 AND s.dataset_id = $2
-        AND v.metadata_hash = md5(s.metadata::text)
-        AND v.hashes_hash IS NOT DISTINCT FROM (
-            SELECT md5(string_agg(h.field_name || ':' || h.hash_hex, ',' ORDER BY h.field_name))
-            FROM sample_hashes h WHERE h.sample_id = s.id
-        )
-        {geo_same}{af_same}{tags_same}{media_same}
-    """,
-        version_id,
-        id,
-    )
-
-    # Current total
+    # Current total; what the version doesn't have of it was added since.
     current_count = await conn.fetchval("SELECT count(*) FROM samples WHERE dataset_id = $1", id)
     dataset_changed = await conn.fetchval(
         f"""SELECT NOT dataset_snapshots_equal(dataset_snapshot, ({_dataset_snapshot_sql('$2')}))
@@ -1680,19 +1682,19 @@ async def _diff_current(conn, id: int, version_id: int):
     return {
         "version_id": version_id,
         "vs": "current",
-        "added": added,
-        "removed": removed,
-        "modified": modified,
-        "unchanged": unchanged,
+        "added": current_count - compared['kept'],
+        "removed": compared['removed'],
+        "modified": compared['modified'],
+        "unchanged": compared['unchanged'],
         "current_sample_count": current_count,
         "dataset_changed": dataset_changed,
         "view_changes": view_changes,
     }
 
 
-# The restore is one SERIALIZABLE transaction, so a writer that commits during it (an edit, an
-# ingest, the statistics refresh the previous restore queued) rolls the whole restore back. It is
-# run again after each of these pauses (seconds), and reports 409 only when the last attempt fails.
+# The restore is one SERIALIZABLE transaction, so a writer that commits during it without the write
+# gate the restore holds (a saved view, a dataset setting, a script) can roll the whole restore back.
+# It is run again after each of these pauses (seconds), and reports 409 only when the last attempt fails.
 _RESTORE_RETRY_DELAYS = (0.1, 0.2)
 
 
@@ -1754,44 +1756,56 @@ async def revert_to_version(
     exact_membership: bool = False,
     restore_settings: bool = False,
 ):
-    for delay in (*_RESTORE_RETRY_DELAYS, None):
-        try:
-            return await _restore_version(id, version_id, restore_deleted, user, exact_membership, restore_settings)
-        except asyncpg.SerializationError:
-            if delay is None:
-                raise HTTPException(status_code=409, detail="Dataset changed during restore; retry the operation")
-            await asyncio.sleep(delay)
-        except asyncpg.UniqueViolationError:
-            raise HTTPException(
-                status_code=409,
-                detail="A sample filepath conflicts with the snapshot; restore was rolled back",
-            )
+    async with _restoring(id, version_id, restore_settings) as held:
+        for delay in (*_RESTORE_RETRY_DELAYS, None):
+            try:
+                return await _restore_version(
+                    id,
+                    version_id,
+                    restore_deleted,
+                    user,
+                    exact_membership,
+                    restore_settings,
+                    held,
+                )
+            except (asyncpg.SerializationError, asyncpg.UniqueViolationError) as error:
+                # A saved view made meanwhile under a name the version brings back is a conflict like the others: the
+                # next try sees it, and does with it as with one that was there from the start (_restore_saved_views).
+                if isinstance(error, asyncpg.UniqueViolationError) and error.table_name != 'views':
+                    raise HTTPException(
+                        status_code=409,
+                        detail="A sample filepath conflicts with the snapshot; restore was rolled back",
+                    )
+                if delay is None:
+                    raise HTTPException(status_code=409, detail="Dataset changed during restore; retry the operation")
+                await asyncio.sleep(delay)
+                await _require_snapshot_space(held[0], id)  # the try rolled back left its rows on the disk
 
 
-async def _restore_version(
-    id: int,
-    version_id: int,
-    restore_deleted: bool,
-    user: dict,
-    exact_membership: bool,
-    restore_settings: bool = False,
-):
-    """Revert the dataset to a specific version's state.
+async def _require_snapshot_space(conn, dataset_id: int) -> None:
+    """The auto-snapshot inside the revert is a full snapshot: same free-space gate."""
+    await require_free_space(
+        conn,
+        await estimate_snapshot_bytes(conn, dataset_id),
+        f"the auto-snapshot before reverting dataset {dataset_id}",
+    )
 
-    Automatically creates a snapshot of the current state before reverting
-    so you can undo. Restores metadata, tags for all samples in the version.
-    Samples added after the version are kept unless exact_membership=True.
 
-    restore_settings=True also puts the dataset's own settings back as the version
-    recorded them (_restore_dataset_settings) and the view it opens on (_restore_default_view);
-    otherwise they stay as they are.
+@contextlib.asynccontextmanager
+async def _restoring(id: int, version_id: int, restore_settings: bool):
+    """(connection, version) for a restore and its further tries, or the refusal of one that can't be made. The
+    connection holds the index operations' lock and the dataset's write gate (lock_field_lifecycle) to the end.
 
-    restore_deleted=True additionally re-creates samples that were deleted
-    since the version, from their snapshot (original id, filepath, metadata,
-    tags, location, heading, array fields). Embeddings/hashes were destroyed
-    with the sample and are NOT restored — they're uploader-owned derived
-    data; restored samples show up in /datasets/{id}/missing for backfill.
+    The gate is waited for before the restore's SERIALIZABLE transaction begins. Any first question in it, the lock's
+    own SELECT included, fixes what it sees before the wait: the restore waited for the uploads under way and then
+    never saw what they had committed, so its auto-snapshot missed them and the undo deleted them. So a short
+    transaction takes the gate, by the gate's own rules, and leaves it to the session. A session's locks are its
+    connection's: one connection for every try, so that no upload gets in between two tries. A request that dies
+    before it lets go loses both locks with the connection, or to the pool's reset (Database.connect).
     """
+    from ..bulk_jobs import require_no_pending_bulk
+    from .datasets import _field_index_operation
+
     # Verify version exists and has full metadata
     version = await db.fetchrow(
         """
@@ -1824,27 +1838,64 @@ async def _restore_version(
             detail="This version's snapshot does not contain metadata (created before full snapshots were enabled). Cannot revert.",  # noqa: E501
         )
 
-    auto_snapshot_id = None
-    auto_snapshot_name = None
     async with db.pool.acquire() as conn:
-        # The auto-snapshot inside the revert is a full snapshot: same free-space gate.
-        await require_free_space(
-            conn,
-            await estimate_snapshot_bytes(conn, id),
-            f"the auto-snapshot before reverting dataset {id}",
-        )
-
-    # Auto-snapshot + restore run in ONE transaction: a crash/timeout mid-revert
-    # must leave either both committed or neither, never an orphaned auto-snapshot
-    # next to a half-reverted dataset.
-    from ..bulk_jobs import require_no_pending_bulk
-    from .datasets import _field_index_operation
+        await _require_snapshot_space(conn, id)
 
     # Acquire before the SERIALIZABLE snapshot so a concurrent submission is visible.
     async with db.pool.acquire() as conn, _field_index_operation(conn, id):
-        async with conn.transaction(isolation='serializable'):
-            await require_no_pending_bulk(conn, id)
+        # An unfinished bulk job refuses at once, not after the wait; each try asks again.
+        await require_no_pending_bulk(conn, id)
+        async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
+            await conn.execute('SELECT pg_advisory_lock(20261016, $1)', id)
+        try:
+            yield conn, version
+        finally:
+            await conn.execute('SELECT pg_advisory_unlock(20261016, $1)', id)
+
+
+async def _restore_version(
+    id: int,
+    version_id: int,
+    restore_deleted: bool,
+    user: dict,
+    exact_membership: bool,
+    restore_settings: bool = False,
+    held: Optional[tuple] = None,
+):
+    """Revert the dataset to a specific version's state.
+
+    Automatically creates a snapshot of the current state before reverting
+    so you can undo. Restores metadata, tags for all samples in the version.
+    Samples added after the version are kept unless exact_membership=True.
+
+    restore_settings=True also puts the dataset's own settings back as the version
+    recorded them (_restore_dataset_settings) and the view it opens on (_restore_default_view);
+    otherwise they stay as they are.
+
+    restore_deleted=True additionally re-creates samples that were deleted
+    since the version, from their snapshot (original id, filepath, metadata,
+    tags, location, heading, array fields). Embeddings/hashes were destroyed
+    with the sample and are NOT restored — they're uploader-owned derived
+    data; restored samples show up in /datasets/{id}/missing for backfill.
+
+    held: what _restoring gave a caller that runs the restore again after a
+    conflict; without it the restore takes the same for itself.
+    """
+    from ..bulk_jobs import require_no_pending_bulk
+
+    auto_snapshot_id = None
+    auto_snapshot_name = None
+    # Auto-snapshot + restore run in ONE transaction: a crash/timeout mid-revert
+    # must leave either both committed or neither, never an orphaned auto-snapshot
+    # next to a half-reverted dataset.
+    holding: contextlib.AbstractAsyncContextManager[tuple] = (
+        contextlib.nullcontext(held) if held else _restoring(id, version_id, restore_settings)
+    )
+    async with holding as (conn, version):
+        async with conn.transaction(isolation='serializable'):
+            # The first question fixes what the transaction sees, so the gate is held by now (_restoring).
+            await require_no_pending_bulk(conn, id)
             locked_version = await conn.fetchval(
                 "SELECT id FROM dataset_versions WHERE id = $1 AND dataset_id = $2 FOR SHARE",
                 version_id,
@@ -1905,46 +1956,42 @@ async def _restore_version(
                 # The samples added since go, and an image's objects with it (0030): those are newer too, and counted.
                 # An object the version has whose image it doesn't (written before its image) stays: it loses that
                 # image first, as a mirror's object does, and the restore below writes its metadata back.
+                # Both by the ids of what was added, looked up in an array made while the statement runs: the planner
+                # takes it for a short one, so an index answers it and no other dataset's samples are read. The kind and
+                # the dataset are compared afterwards, where no index can: by an index of the objects, in a dataset not
+                # seen, each object was compared with every id of the array. `<> ALL` looks an id up in a hash only in a
+                # plan made for the array it is given, as the app's sessions plan (database.PLANNING): in a plan for any
+                # values it goes through the whole array for each object.
+                added = await conn.fetchval(f"SELECT ARRAY({_ADDED_SINCE_SQL})", version_id, id)
                 await conn.execute(
                     """UPDATE samples c SET metadata = jsonb_set(c.metadata, '{parent_id}', 'null')
-                       WHERE c.dataset_id = $2 AND c.parent_id IS NOT NULL
-                         AND EXISTS (SELECT 1 FROM version_snapshots v WHERE v.version_id = $1 AND v.sample_id = c.id)
-                         AND NOT EXISTS (SELECT 1 FROM version_snapshots v
-                                         WHERE v.version_id = $1 AND v.sample_id = c.parent_id)""",
-                    version_id,
+                       WHERE c.parent_id = ANY(ARRAY(SELECT unnest($1::int[]))) AND c.id <> ALL($1::int[])
+                         AND (c.media_type = 'object') IS TRUE AND (c.dataset_id = $2) IS TRUE""",
+                    added,
                     id,
                 )
                 delete_status = await conn.execute(
-                    """DELETE FROM samples s WHERE s.dataset_id = $2
-                       AND NOT EXISTS (SELECT 1 FROM version_snapshots v
-                                       WHERE v.version_id = $1 AND v.sample_id = s.id)""",
-                    version_id,
-                    id,
+                    "DELETE FROM samples WHERE id = ANY(ARRAY(SELECT unnest($1::int[])))",
+                    added,
                 )
                 removed = int(delete_status.split()[-1])
 
-            # Revert metadata, tags, and the list fields: each as _restored_lists says (the version's list where the
-            # version had the field as the dataset's, never set where the dataset has it now and didn't then).
             lists = await _version_lists(conn, id, version, arr_cols)
-            af_set_clauses = ''.join(f",\n                {col} = {lists.value(col)}" for col in lists.columns)
-
-            # A format-2 snapshot recorded every row's geo, so its NULL is restored as NULL; an
-            # older one never recorded geo and keeps the live value.
-            exact_geo = (version['snapshot_format'] or 1) >= EXACT_GEO_FORMAT
-            if exact_geo:
-                geo_set = "location = v.location, heading = v.heading"
-            else:
-                geo_set = "location = COALESCE(v.location, s.location), heading = COALESCE(v.heading, s.heading)"
-            geo_diff, _ = _geo_compare_sql(exact_geo)
-            media_diff, _ = _media_compare_sql()
-            af_diff, _ = _array_field_compare_sql(lists)
-            # Only a row the revert actually changes is stamped modified — and by whom. It stamped
-            # every snapshotted row NOW() with no author, so "recently modified" and the modified-by
-            # filter meant nothing after a revert. Every row is still written, so
-            # samples_reverted keeps counting the version's rows that still exist.
-            changed = (
-                f"(s.metadata IS DISTINCT FROM {RESTORED_METADATA} OR s.tags IS DISTINCT FROM v.tags"
-                f"{geo_diff}{af_diff}{media_diff})"
+            columns = _restored_columns(lists, (version['snapshot_format'] or 1) >= EXACT_GEO_FORMAT)
+            sets = ',\n                    '.join(f'{column} = {value}' for column, value in columns.items())
+            # Only a row whose values the revert changes is stamped modified, and by whom. A row that holds the same
+            # values in another text (1.0 for 1) is written without a stamp: the version's fingerprint is of the text,
+            # so it would go on being told as modified. No other row is written.
+            changed = ' OR '.join(f's.{column} IS DISTINCT FROM {value}' for column, value in columns.items())
+            changed = f'({changed})'
+            other_text = f's.metadata::text IS DISTINCT FROM {RESTORED_METADATA}::text'
+            # The version's samples that are still there, before the deleted ones are brought back.
+            still_there = await conn.fetchval(
+                f"""SELECT count(*) FROM version_snapshots v JOIN samples s ON {_DATASET_SAMPLE_OF_ROW}
+                    WHERE v.version_id = $1""",
+                version_id,
+                id,
+                timeout=600,
             )
             # Which fields this restore changes, before it changes them (all of them when samples are
             # also removed or re-created).
@@ -1953,18 +2000,14 @@ async def _restore_version(
                 if exact_membership or restore_deleted
                 else await _changed_restore_fields(conn, version_id, id, lists, changed)
             )
-            update_status = await conn.execute(
+            await conn.execute(
                 f"""
                 UPDATE samples s
-                SET metadata = {RESTORED_METADATA},
-                    tags = v.tags,
-                    filepath = v.filepath,
-                    media_type = COALESCE(v.media_type, s.media_type),
-                    {geo_set},
+                SET {sets},
                     last_modified_at = CASE WHEN {changed} THEN NOW() ELSE s.last_modified_at END,
-                    modified_by_user_id = CASE WHEN {changed} THEN $3 ELSE s.modified_by_user_id END{af_set_clauses}
+                    modified_by_user_id = CASE WHEN {changed} THEN $3 ELSE s.modified_by_user_id END
                 FROM version_snapshots v
-                WHERE v.version_id = $1 AND v.sample_id = s.id AND s.dataset_id = $2
+                WHERE v.version_id = $1 AND {_DATASET_SAMPLE_OF_ROW} AND ({changed} OR {other_text})
             """,
                 version_id,
                 id,
@@ -2002,7 +2045,7 @@ async def _restore_version(
                         v.location, v.heading, COALESCE(v.created_at, NOW()), NOW(), $3{af_insert_vals}
                     FROM version_snapshots v
                     WHERE v.version_id = $1
-                      AND NOT EXISTS (SELECT 1 FROM samples s WHERE s.id = v.sample_id)
+                      AND NOT EXISTS (SELECT 1 FROM samples s WHERE {_SAMPLE_OF_ROW})
                     {conflict}
                 """,  # noqa: E501
                     version_id,
@@ -2010,11 +2053,9 @@ async def _restore_version(
                     user['id'],
                     timeout=600,
                 )
+                # The triggers link an object and its image written in either order (samples_set_parent,
+                # samples_link_new_children), so nothing is left to link after it.
                 restored = int(insert_status.split()[-1]) if insert_status else 0
-                if restored:
-                    # The triggers link an object and its image written in either order; this relinks the whole
-                    # dataset as a safety net, for a restored row whose column is stale (0029).
-                    await conn.execute('SELECT link_object_parents($1)', id)
             definitions_query = (
                 'SELECT field_name, field_type, display_type, origin FROM dataset_fields WHERE dataset_id = $1'
             )
@@ -2038,9 +2079,9 @@ async def _restore_version(
         "message": f"Reverted to {version['name']}",
         "auto_snapshot_name": auto_snapshot_name,
         "auto_snapshot_id": auto_snapshot_id,
-        # Actual rows updated — fewer than the version's sample_count when
-        # snapshotted samples have since been deleted (see restore_deleted).
-        "samples_reverted": int(update_status.split()[-1]) if update_status else 0,
+        # The version's samples that were still there, changed since or not: fewer than its sample_count when
+        # some have since been deleted (see restore_deleted).
+        "samples_reverted": still_there,
         "samples_restored": restored,
         "samples_removed": removed,
         # Public saved views given back their recorded filters or made again, and (exact_membership) those
@@ -2062,15 +2103,9 @@ async def _current_diff_select_sql(change_type: str, exact_geo: bool, dataset_id
     """Inner SELECT returning `sample_id` for a vs-current diff.
     Params: $1=version_id, $2=dataset_id. No ORDER/LIMIT (caller appends)."""
     if change_type == "added":
-        return (
-            "SELECT s.id AS sample_id FROM samples s WHERE s.dataset_id = $2 "
-            "AND NOT EXISTS (SELECT 1 FROM version_snapshots v WHERE v.version_id = $1 AND v.sample_id = s.id)"
-        )
+        return _ADDED_SINCE_SQL
     if change_type == "removed":
-        return (
-            "SELECT v.sample_id FROM version_snapshots v WHERE v.version_id = $1 "
-            "AND NOT EXISTS (SELECT 1 FROM samples s WHERE s.dataset_id = $2 AND s.id = v.sample_id)"
-        )
+        return _REMOVED_SINCE_SQL
     if change_type == "modified":
         # SAME comparison (incl. location/heading) as diff_current's count so the
         # listing can't disagree with the badge — omitting geo here made a
@@ -2080,8 +2115,8 @@ async def _current_diff_select_sql(change_type: str, exact_geo: bool, dataset_id
         geo_diff, _ = _geo_compare_sql(exact_geo)
         media_diff, _ = _media_compare_sql()
         return (
-            f"SELECT v.sample_id FROM version_snapshots v JOIN samples s ON v.sample_id = s.id "
-            f"WHERE v.version_id = $1 AND s.dataset_id = $2 "
+            f"SELECT v.sample_id FROM version_snapshots v JOIN samples s ON {_DATASET_SAMPLE_OF_ROW} "
+            f"WHERE v.version_id = $1 "
             f"AND (v.metadata_hash != md5(s.metadata::text) "
             f"OR v.hashes_hash IS DISTINCT FROM ("
             f"SELECT md5(string_agg(h.field_name || ':' || h.hash_hex, ',' ORDER BY h.field_name)) "

@@ -27,6 +27,7 @@ from fastapi import HTTPException
 from . import job_heartbeat, job_queue, list_fields, patch_search
 from .assistant.rule import NEW_DATASET_CLOSED_SQL
 from .crypto import decrypt_secret
+from .database import planned_for_any_values
 from .diskspace import INGEST_ROW_BYTES, require_free_space
 from .field_registry import EMPTIED_TO_FLAG, LOCAL_PREFIX, lock_field_lifecycle, without_reserved_fields
 from .job_runner import StepResult
@@ -441,10 +442,11 @@ async def detach_children(connection, dataset_id: int, doomed: list) -> None:
     image, and a 2.11 one deletes them through their own blocks, or re-points them in the same batch. Their parent_id
     becomes JSON null, what a copy writes for a parent that isn't here, so a re-read writes the same. They are selected
     by the column, which is what the key deletes by; mirror_samples keeps their primary's parent, for a re-point if it
-    returns. Run in the transaction that then deletes."""
+    returns. Run in the transaction that then deletes. They are looked up by the ids alone and the dataset is compared
+    where no index answers it: asked beside the ids, it had a step read the whole of a copy the planner had not seen."""
     await connection.execute(
         """UPDATE samples SET metadata = jsonb_set(metadata, '{parent_id}', 'null')
-           WHERE dataset_id = $1 AND parent_id = ANY($2::int[]) AND NOT (id = ANY($2::int[]))""",
+           WHERE parent_id = ANY($2::int[]) AND (dataset_id = $1) IS TRUE AND NOT (id = ANY($2::int[]))""",
         dataset_id,
         doomed,
     )
@@ -468,7 +470,12 @@ async def write_samples(connection, dataset_id: int, blocks: list, data: dict) -
         )
     ]
     await detach_children(connection, dataset_id, doomed)
-    await connection.execute('DELETE FROM samples WHERE dataset_id = $1 AND id = ANY($2::int[])', dataset_id, doomed)
+    # By the ids alone, as detach_children asks.
+    await connection.execute(
+        'DELETE FROM samples WHERE id = ANY($2::int[]) AND (dataset_id = $1) IS TRUE',
+        dataset_id,
+        doomed,
+    )
     if not samples:
         return present
     # A filepath the primary moved here from another sample (two samples swapping paths, or a version restore
@@ -527,17 +534,20 @@ async def write_samples(connection, dataset_id: int, blocks: list, data: dict) -
         await _update_known(connection, dataset_id, source, rows, array_set, array_old, array_new)
     if fresh_rows:
         await _insert_fresh(connection, dataset_id, source, fresh_rows, arrays, array_fresh)
-    # A parent that arrived in this batch, or a child whose parent is here: point the child at the local parent.
-    await connection.execute(
-        """UPDATE samples s SET metadata = jsonb_set(s.metadata, '{parent_id}', to_jsonb(p.sample_id))
-           FROM mirror_samples c
-           JOIN mirror_samples p ON p.dataset_id = c.dataset_id AND p.origin_id = c.origin_parent_id
-           WHERE c.dataset_id = $1 AND c.sample_id = s.id
-             AND (c.origin_id = ANY($2::int[]) OR c.origin_parent_id = ANY($2::int[]))
-             AND s.metadata->'parent_id' IS DISTINCT FROM to_jsonb(p.sample_id)""",
-        dataset_id,
-        present,
-    )
+    # A parent that arrived in this batch, or a child whose parent is here: point the child at the local parent. Each
+    # child then looks its image up, as in _insert_fresh. The join needs a plan for any values as well: beside another
+    # mirror, which mirror_samples' statistics know, it read this one's rows there anew for each child.
+    async with planned_for_any_values(connection, 'mirror_samples'):
+        await connection.execute(
+            """UPDATE samples s SET metadata = jsonb_set(s.metadata, '{parent_id}', to_jsonb(p.sample_id))
+               FROM mirror_samples c
+               JOIN mirror_samples p ON p.dataset_id = c.dataset_id AND p.origin_id = c.origin_parent_id
+               WHERE c.dataset_id = $1 AND c.sample_id = s.id
+                 AND (c.origin_id = ANY($2::int[]) OR c.origin_parent_id = ANY($2::int[]))
+                 AND s.metadata->'parent_id' IS DISTINCT FROM to_jsonb(p.sample_id)""",
+            dataset_id,
+            present,
+        )
     return present
 
 
@@ -568,25 +578,33 @@ async def _update_known(connection, dataset_id: int, source: str, rows: list, ar
 
 
 async def _insert_fresh(connection, dataset_id: int, source: str, rows: list, arrays: list, array_fresh: str):
-    """The samples new here, and their rows in mirror_samples. The planner knows how many there are (unnest of the
-    array), so it joins what it inserted back to them by hashing."""
+    """The samples new here, and their rows in mirror_samples. Planned for any values, as each object looks its image up
+    and has its key to it checked: planned for this mirror, one the statistics had not seen was read whole twice for
+    each object. The planner then takes the array for ten samples, however many there are. For the join of what was
+    inserted back to them that does not matter: both sides are this statement's own rows, so no table's size enters, and
+    at ten rows it hashes them already, which is right for any number.
+
+    A plan made while mirror_samples was empty would read all of it to find the parents. None is kept: the size asked
+    for is that table's, here and at the linking after this (write_samples), and either of the two lets go of both
+    statements' plans. With samples' in both, past the size from the start beside a large dataset, one would be kept."""
     array_columns = ''.join(f', "{name}"' for name in arrays)
-    await connection.execute(
-        f"""WITH {source},
-            fresh AS (SELECT t.* FROM translated t),
-            inserted AS (
-                INSERT INTO samples (dataset_id, filepath, media_type, tags, metadata, location, heading, created_at,
-                                     last_modified_at{array_columns})
-                SELECT $1, fresh.filepath, fresh.media_type, COALESCE(fresh.tags, '{{}}'), fresh.local_metadata,
-                       fresh.local_location, fresh.heading, fresh.created_at, fresh.last_modified_at{array_fresh}
-                FROM fresh ORDER BY fresh.id
-                RETURNING id, filepath
-            )
-            INSERT INTO mirror_samples (dataset_id, origin_id, sample_id, origin_parent_id)
-            SELECT $1, fresh.id, inserted.id, fresh.origin_parent FROM inserted JOIN fresh USING (filepath)""",
-        dataset_id,
-        rows,
-    )
+    async with planned_for_any_values(connection, 'mirror_samples'):
+        await connection.execute(
+            f"""WITH {source},
+                fresh AS (SELECT t.* FROM translated t),
+                inserted AS (
+                    INSERT INTO samples (dataset_id, filepath, media_type, tags, metadata, location, heading,
+                                         created_at, last_modified_at{array_columns})
+                    SELECT $1, fresh.filepath, fresh.media_type, COALESCE(fresh.tags, '{{}}'), fresh.local_metadata,
+                           fresh.local_location, fresh.heading, fresh.created_at, fresh.last_modified_at{array_fresh}
+                    FROM fresh ORDER BY fresh.id
+                    RETURNING id, filepath
+                )
+                INSERT INTO mirror_samples (dataset_id, origin_id, sample_id, origin_parent_id)
+                SELECT $1, fresh.id, inserted.id, fresh.origin_parent FROM inserted JOIN fresh USING (filepath)""",
+            dataset_id,
+            rows,
+        )
 
 
 async def write_hashes(connection, dataset_id: int, present: list, hashes: list) -> None:
@@ -682,16 +700,18 @@ async def write_vectors(connection, dataset_id: int, named: list, vectors: dict)
                     dataset_id,
                     field,
                 )
-                await connection.execute(
-                    """INSERT INTO embeddings (dataset_id, sample_id, field_name, vector)
-                       SELECT $1, m.sample_id, $2, st.vector FROM mirror_vector_stage st
-                       JOIN mirror_samples m ON m.dataset_id = $1 AND m.origin_id = st.sample_id
-                       WHERE NOT EXISTS (SELECT 1 FROM embeddings e
-                                         WHERE e.dataset_id = $1 AND e.sample_id = m.sample_id AND e.field_name = $2)
-                       ON CONFLICT (dataset_id, sample_id, field_name) DO NOTHING""",
-                    dataset_id,
-                    field,
-                )
+                # The insert reads this dataset's vectors, so it names the dataset (planned_for_any_values).
+                async with planned_for_any_values(connection, 'mirror_samples'):
+                    await connection.execute(
+                        f"""INSERT INTO embeddings (dataset_id, sample_id, field_name, vector)
+                           SELECT $1, m.sample_id, $2, st.vector FROM mirror_vector_stage st
+                           JOIN mirror_samples m ON m.dataset_id = $1 AND m.origin_id = st.sample_id
+                           WHERE NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.dataset_id = {int(dataset_id)}
+                                             AND e.sample_id = m.sample_id AND e.field_name = $2)
+                           ON CONFLICT (dataset_id, sample_id, field_name) DO NOTHING""",
+                        dataset_id,
+                        field,
+                    )
             except asyncpg.PostgresError as error:
                 if 'dimensions' not in str(error):
                     raise
@@ -1201,7 +1221,7 @@ async def held_step(pool, link, client, row: dict, checkpoint: dict) -> StepResu
             if phase == 'unmatched':
                 await detach_children(connection, dataset_id, ids)  # so the count asked about stays exact
                 await connection.execute(
-                    'DELETE FROM samples WHERE dataset_id = $1 AND id = ANY($2::int[])',
+                    'DELETE FROM samples WHERE id = ANY($2::int[]) AND (dataset_id = $1) IS TRUE',
                     dataset_id,
                     ids,
                 )

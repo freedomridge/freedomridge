@@ -296,7 +296,10 @@ export function insideCuts(cuts: ReadonlyArray<RegionCut>, x: number, y: number,
         for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
             // The edge from j to i: counted when it passes the point's height with the point on its left going up
             // (once around, counter-clockwise) or on its right going down (once back).
-            const [uj, vj] = polygon[j], [ui, vi] = polygon[i];
+            // Each corner by index: taken apart as `[u, v]` this loop was three times slower (265 ms against 85 for
+            // a map of 665,920 points and an outline of 33 corners), and it runs for every point at each lasso.
+            const from = polygon[j], to = polygon[i];
+            const uj = from[0], vj = from[1], ui = to[0], vi = to[1];
             const side = (ui - uj) * (v - vj) - (u - uj) * (vi - vj);
             if (vj <= v && v < vi && side > 0) winding++;
             else if (vi <= v && v < vj && side < 0) winding--;

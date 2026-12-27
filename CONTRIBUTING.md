@@ -79,11 +79,12 @@ PYTHONPATH=python:. HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4 py
 
 Sections 4, 5 and 7 each start from a fresh database, as CI's separate jobs do. Define this once
 per terminal. Keep a container name that starts with `fr-ci-` (the backup round-trip test accepts
-only throwaway names) and pick any free host port other than 5432.
+only throwaway names) and pick any free host port other than 5432, below 32768: Linux hands out the
+ones above by itself, so any program may hold one.
 
 ```bash
 DB=fr-ci-db
-PORT=55480
+PORT=11580
 LOG=$(mktemp -d)
 export FRIDGE_TEST_POSTGRES_DSN=postgres://freedomridge:test-only@127.0.0.1:$PORT/freedomridge
 export FRIDGE_TEST_POSTGRES_CONTAINER=$DB FRIDGE_DB_CONTAINER=$DB FRIDGE_DB_USER=freedomridge
@@ -91,7 +92,7 @@ docker build -q -f Dockerfile.db -t freedomridge-ci-db .
 
 fresh_db() {
   docker rm -fv "$DB" >/dev/null 2>&1
-  docker run -d --name "$DB" -e POSTGRES_USER=freedomridge -e POSTGRES_PASSWORD=test-only \
+  docker run -d --name "$DB" --shm-size=1g -e POSTGRES_USER=freedomridge -e POSTGRES_PASSWORD=test-only \
     -e POSTGRES_DB=freedomridge -p "127.0.0.1:$PORT:5432" freedomridge-ci-db >/dev/null
   timeout 90 bash -c "until docker exec $DB psql -h 127.0.0.1 -U freedomridge -d freedomridge -c 'SELECT 1' >/dev/null 2>&1; do sleep 1; done"
   docker exec -i "$DB" psql -U freedomridge -d freedomridge -v ON_ERROR_STOP=1 -q < backend/db/schema.sql

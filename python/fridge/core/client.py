@@ -1076,8 +1076,9 @@ class Client:
 
         A second layout of the map's points, for the Embeddings panel's 3D view. Only a sample that is on
         the map (it has a 2D place) takes a 3D place; the others are counted in ``not_on_map``. The 2D map
-        is not touched. Refused for a patch scale (400) and for a map with scheduled re-fits (409), which
-        lay it out themselves. Returns ``{"updated", "not_on_map"}`` summed over the batches.
+        is not touched. For a patch map give a tile's field name (``clip_patch_4x4_r0c0``): a bare scale's
+        is refused (400), as is a map with scheduled re-fits (409), which lay it out themselves. Returns
+        ``{"updated", "not_on_map"}`` summed over the batches.
 
         With no coordinates one empty request is still sent: it stores nothing, and the server answers it
         as it would the real one where the caller has no edit level (403) or the server is older than 3D

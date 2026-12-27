@@ -13,7 +13,8 @@ Written from the contract and from what the release before does, not from the ch
    An empty list is accepted where it selects nothing (`in []`) and refused where that is turned around (`not in []`,
    an odd number of NOTs). Near a point needs its distance, and a range a finite number: NaN and infinity are no value.
    A complete filter is accepted whatever it selects, every sample included.
-3. Nothing else changes: a tag or a set by an incomplete filter isn't refused by rule 2.
+3. The other bulk writes by a filter take a complete one too, by the same rule and in words of their own: a tag, a set
+   and the deleting of a field's vectors (contract g51a; test_bulk_edit_never_everything_spec.py says the rest).
 
 Every test asks through the endpoint's own function. Where a request that is to be refused is accepted, the test lets
 the selections' time pass, runs the job in a runner's slot, and fails with what the job did. Time passes by the stored
@@ -636,17 +637,6 @@ def test_2_a_delete_of_the_unlinked_objects_of_every_kind_takes_them_and_nothing
     spec(scenario)
 
 
-def test_2_deleting_a_fields_vectors_keeps_its_own_refusal(spec):
-    async def scenario(database):
-        assert await refused(database, 'delete_embeddings', UNFINISHED) == Answer(
-            400,
-            'The filter has a condition without a value, so it would select every sample. Complete the filter, '
-            'or delete the whole field with filters {} (delete_embedding_field)',
-        )
-
-    spec(scenario)
-
-
 # --- Rule 2, for every operator the compiler knows ---
 
 SQUARE = [[0, 0], [5, 0], [5, 5], [0, 5]]
@@ -957,29 +947,40 @@ def test_1_a_not_around_a_live_selection_of_no_samples_is_refused_as_a_dead_one(
     spec(scenario)
 
 
-# --- Rule 3: what is not refused here ---
+# --- Rule 3: the other writes by a filter ---
+
+NOT_COMPLETE: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {
+    'a condition without a value': (UNFINISHED, ('score', '<')),
+    'an empty group': (both(), ('group',)),
+    'NOT in a selection of null': (negated(selection(None)), ('id', 'in_selection')),
+    'NOT id in no ids': (negated(NO_IDS), ('id', 'in')),
+    **{
+        f'near a point, its distance {form}': (node, ('location', 'geo_near', 'distance'))
+        for form, node in WITHOUT_A_DISTANCE.items()
+    },
+}
 
 
+@pytest.mark.parametrize('form', NOT_COMPLETE)
 @pytest.mark.parametrize('operation', ['tag', 'set'])
-def test_3_an_edit_by_an_incomplete_filter_is_not_refused_by_the_deletes_rule(spec, operation):
-    """What it changes is not said here."""
+def test_3_an_edit_by_an_incomplete_filter_is_refused_as_a_delete_is(spec, operation, form):
+    """400, in words that name the condition, say that nothing is changed and how to ask for all."""
 
     async def scenario(database):
-        for filters in (UNFINISHED, both(), negated(selection(None)), negated(NO_IDS)):
-            answer = await ask(operation, filters)
-            assert answer.status == 202, answer
+        filters, condition = NOT_COMPLETE[form]
+        answer = await refused(database, operation, filters)
+        assert answer.status == 400 and names(answer.said, *condition), answer
+        assert re.search('nothing (is|was|has been) changed', answer.said, re.IGNORECASE), answer
 
     spec(scenario)
 
 
-@pytest.mark.parametrize('operation', ['tag', 'set'])
-def test_3_an_edit_near_a_point_without_a_distance_is_not_refused_by_the_deletes_rule(spec, operation):
-    """What it changes is not said here."""
+def test_3_deleting_a_fields_vectors_by_an_incomplete_filter_is_refused_as_a_delete_is(spec):
+    """The words name the condition, where they said only that the filter would select every sample."""
 
     async def scenario(database):
-        await images_on_the_equator(database)
-        for filters in WITHOUT_A_DISTANCE.values():
-            answer = await ask(operation, filters)
-            assert answer.status == 202, answer
+        answer = await refused(database, 'delete_embeddings', UNFINISHED)
+        assert answer.status == 400 and names(answer.said, 'score', '<'), answer
+        assert re.search('nothing (is|was|has been) deleted', answer.said, re.IGNORECASE), answer
 
     spec(scenario)

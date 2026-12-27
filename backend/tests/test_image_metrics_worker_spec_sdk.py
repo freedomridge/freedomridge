@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 from typing import Any, List, Optional
 
+import fridge.image_metrics_compute
 import pytest
 from fastapi import FastAPI, HTTPException, Response
 from fridge import worker as sdk
@@ -311,6 +312,8 @@ def test_t22_a_link_past_half_its_life_is_never_used_the_worker_asks_again(regio
         asked = [json.loads(call.sent)['ids'] for call in run.transport.of('/links')]
         assert sum(len(ids) for ids in asked) > len(keys), 'no link was asked for again'
         all_answered_by_the_worker(run.transport, list(f.ids.values()))
+        found, _ = await ended(r, run.job_id)
+        assert found.computed == len(keys), found
 
     regions_world(scenario)
 
@@ -431,14 +434,17 @@ def test_t26_a_computing_that_ends_badly_on_the_worker_is_counted_as_the_server_
     the computing of doomed.png badly, every time it is computed: its process killed as the out-of-memory killer
     would (the samples the pool held are computed each alone, and the one that kills again is too large, reason
     memory), a memory error (too large, reason memory), any other ending (cannot be decoded), or a computing past the
-    longest one image may take (the unit's `image_seconds`, 12 seconds here: too large, reason time). The unit's
-    others are stored, and the worker answered the whole run."""
+    longest one image may take (the unit's `image_seconds`, 12 seconds here) whose process used all of that time on a
+    processor (contract g42, rule 1; the stand-in only sleeps, so the reading is stood in): too large, reason time. The
+    unit's others are stored, and the worker answered the whole run."""
 
     async def scenario(r: Regions) -> None:
         models_dir(r)
         steps, kind, detail = FAULTS[fault]
         if fault == 'past_the_time_limit':
             seams.unit_limit(r, 15.0)
+            used = image_metrics.unit_deadline()
+            r.monkeypatch.setattr(fridge.image_metrics_compute, 'processor_seconds', lambda pid: used, raising=False)
         names = ['a.png', 'b.png', 'doomed.png', 'c.png', 'd.png']
         f = await image_farm(r, names)
         Path(f.paths['doomed.png']).write_bytes(doomed_png())
@@ -628,5 +634,7 @@ def test_t34_the_sdk_worker_keeps_to_the_bound_of_reads_through_the_server(regio
         all_answered_by_the_worker(run.transport, list(f.ids.values()))
         assert run.transport.most_in_flight.get('media', 0) <= 2, run.transport.most_in_flight
         assert store.most_in_flight <= 2, store.most_in_flight
+        found, _ = await ended(r, run.job_id)
+        assert found.computed == len(keys), found
 
     regions_world(scenario)

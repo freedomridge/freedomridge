@@ -33,6 +33,7 @@ import numpy as np
 from fastapi import HTTPException
 
 from . import index_jobs, job_queue, storage
+from .database import planned_for_any_values
 from .diskspace import INGEST_ROW_BYTES, require_free_space
 from .field_registry import lock_field_lifecycle
 from .job_runner import StepResult
@@ -235,12 +236,18 @@ def handler(pool):
                 bad.append(f's3://{bucket}/{key}: {error}')
                 continue
             found.update(zip(filepaths, vectors))
-        matched = await pool.fetch(
-            "SELECT id, filepath FROM samples WHERE dataset_id = $1 AND filepath = ANY($2::text[]) "
-            "AND media_type IS DISTINCT FROM 'object' ORDER BY id",
-            dataset_id,
-            list(found),
-        )
+        # Planned for its own dataset, one the statistics have not seen was read whole, once a step.
+        async with (
+            pool.acquire() as connection,
+            connection.transaction(),
+            planned_for_any_values(connection, 'samples'),
+        ):
+            matched = await connection.fetch(
+                "SELECT id, filepath FROM samples WHERE dataset_id = $1 AND filepath = ANY($2::text[]) "
+                "AND media_type IS DISTINCT FROM 'object' ORDER BY id",
+                dataset_id,
+                list(found),
+            )
         unmatched = sorted(set(found) - {row['filepath'] for row in matched})
         sample_ids = np.array([row['id'] for row in matched], dtype=np.int64)
         tiles = (
@@ -286,7 +293,8 @@ def handler(pool):
                 )
                 payload = copy_payload(sample_ids, tiles, values)
                 await connection.copy_to_table('patch_import_stage', source=io.BytesIO(payload), format='binary')
-                await connection.execute(_UPSERT, field_name, scale, cols, dataset_id)
+                async with planned_for_any_values(connection, 'samples'):
+                    await connection.execute(_UPSERT, field_name, scale, cols, dataset_id)
             if result is not None and args['build_indexes']:
                 # The search index of each tile position, as build_ann_index would queue them.
                 queued = []

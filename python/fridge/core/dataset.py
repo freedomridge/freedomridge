@@ -281,10 +281,17 @@ def fit_reducer(vectors, fit_sample_size, method="umap", timings=None, n_compone
     with one row of ``n_components`` numbers per input row: 2 for a map's 2D layout, 3 for its 3D one,
     which is a fit of its own with the same settings. ``timings`` (a dict), if given, gets ``fit_seconds``
     and ``transform_seconds``. Shared by ``Dataset.compute_visualization`` and the scheduled map re-fit's
-    memory-capped child (``fridge.map_fit``)."""
+    memory-capped child (``fridge.map_fit``).
+
+    With a graphics card, the projection finds each left-out point's nearest fitted points by an exact
+    search on the card (``fridge.exact_neighbours``). The re-fit's child calls this inside
+    ``exact_neighbours.by_the_index()``: its memory allowance is reckoned for the fit alone, not for the
+    card's libraries beside it."""
     import time
 
     import numpy as np
+
+    from .. import exact_neighbours
 
     tqdm: Any
     try:
@@ -335,11 +342,16 @@ def fit_reducer(vectors, fit_sample_size, method="umap", timings=None, n_compone
         transform_batch = 50000
         print(f"Transforming remaining {len(remaining_indices):,} vectors...")
         pbar = tqdm(total=len(remaining_indices), desc="Transforming") if tqdm else None
-        for i in range(0, len(remaining_indices), transform_batch):
-            batch_idx = remaining_indices[i : i + transform_batch]
-            coords[batch_idx] = reducer.transform(vectors[batch_idx])
-            if pbar:
-                pbar.update(len(batch_idx))
+        # With a graphics card, each batch's nearest fitted points are found by an exact search on it and not by
+        # the index, which on a large fit is the slower of the two by far (fridge/exact_neighbours.py).
+        with exact_neighbours.searching_exactly(reducer) as search:
+            if search is not None:
+                print("  Neighbours of the left-out points: an exact search on the graphics card")
+            for i in range(0, len(remaining_indices), transform_batch):
+                batch_idx = remaining_indices[i : i + transform_batch]
+                coords[batch_idx] = reducer.transform(vectors[batch_idx])
+                if pbar:
+                    pbar.update(len(batch_idx))
         if pbar:
             pbar.close()
     if timings is not None:
@@ -3043,8 +3055,9 @@ class Dataset:
         a fit of its own with the same settings: it does not move the 2D map, and laying the 2D map out again
         does not move it. A point is on a map by its 2D place, so the field needs its 2D map first (this raises
         ``ValueError`` otherwise), and a sample that is not on it is left out and counted in ``not_on_map``.
-        For a whole-image field only. A sample whose vector changes while the 3D layout is being fitted gets its
-        place from the vector the fit read: fit the 3D layout again to place it from the new one.
+        A sample whose vector changes while the 3D layout is being fitted gets its place from the vector the fit
+        read: fit the 3D layout again to place it from the new one. A patch scale's tiles are fitted together and
+        stored tile by tile, so its counts are of points (one a sample and tile).
 
         Args:
             field_name: Embedding field name (default: "clip")
@@ -3091,8 +3104,6 @@ class Dataset:
         # Condition on `tile_fields is not None` (not the bool alias) so the type narrows to list[str].
         fetch_fields = tile_fields if tile_fields is not None else [field_name]
         is_patch = tile_fields is not None
-        if dims == 3 and is_patch:
-            raise ValueError(f"A 3D layout is for a whole-image field, and '{field_name}' is a patch scale")
         for field in dict.fromkeys([field_name, *fetch_fields]):
             state = self._map_state(field)
             if state.get('managed') or state.get('model_id'):
@@ -3117,8 +3128,18 @@ class Dataset:
 
         if dims == 3:
             # The fit of a large map takes hours: a caller without the edit level, or a server older than 3D layouts,
-            # is refused now, by an upload of no places (403, 404), not after it.
-            self.client.upload_coordinates3(self._id, field_name, [])
+            # is refused now, by an upload of no places (403, 404), not after it. A scale's places go under its tiles'
+            # names, so a tile is asked; a server with 3D layouts of whole images only answers that 400.
+            try:
+                self.client.upload_coordinates3(self._id, fetch_fields[0], [])
+            except requests.HTTPError as error:
+                older = error.response is not None and error.response.status_code == 400
+                if not (is_patch and older and "not a patch scale" in str(error)):
+                    raise
+                raise requests.HTTPError(
+                    "The server is older than 3D layouts of patch maps: update it to a release newer than 3.4.0",
+                    response=error.response,
+                ) from error
 
         # From before the vectors are read until the new layout is ranked, the server places no new sample on this
         # map: those arriving meanwhile wait, and are placed on the new layout. A fit of the 3D layout holds it too: a
@@ -3220,24 +3241,48 @@ class Dataset:
         upload_batch = 5000
         pbar = tqdm(total=total, desc="Uploading") if tqdm else None
 
+        # (field, its points) for each upload. Coordinates are keyed by (field, sample_id), so a patch scale's jointly
+        # reduced points are grouped by their tile field and uploaded under that tile's own field name.
+        groups: list = [(field_name, range(total))]
+        if is_patch:
+            from collections import defaultdict
+
+            idx_by_field: Dict[int, list] = defaultdict(list)
+            for j in range(total):
+                idx_by_field[all_field_idx[j]].append(j)
+            groups = [(fetch_fields[fidx], idxs) for fidx, idxs in idx_by_field.items()]
+
         if dims == 3:
             # The map's 3D layout: places for the points that are on the map. Its 2D places and its ranks stay.
             not_on_map = 0
-            for i in range(0, total, upload_batch):
-                batch = [
-                    {
-                        "sample_id": int(all_ids[j]),
-                        "x3": float(all_coords_2d[j][0]),
-                        "y3": float(all_coords_2d[j][1]),
-                        "z3": float(all_coords_2d[j][2]),
-                    }
-                    for j in range(i, min(i + upload_batch, total))
-                ]
-                not_on_map += self.client.upload_coordinates3(self._id, field_name, batch, batch_size=len(batch))[
-                    "not_on_map"
-                ]
-                if pbar:
-                    pbar.update(len(batch))
+            tiles_stored, any_stored = 0, False
+            try:
+                for fld, idxs in groups:
+                    for i in range(0, len(idxs), upload_batch):
+                        batch = [
+                            {
+                                "sample_id": int(all_ids[j]),
+                                "x3": float(all_coords_2d[j][0]),
+                                "y3": float(all_coords_2d[j][1]),
+                                "z3": float(all_coords_2d[j][2]),
+                            }
+                            for j in idxs[i : i + upload_batch]
+                        ]
+                        not_on_map += self.client.upload_coordinates3(self._id, fld, batch, batch_size=len(batch))[
+                            "not_on_map"
+                        ]
+                        any_stored = True
+                        if pbar:
+                            pbar.update(len(batch))
+                    tiles_stored += 1
+            except Exception as error:
+                if not (is_patch and any_stored):
+                    raise
+                raise RuntimeError(
+                    f"The 3D layout of '{field_name}' is incomplete: {tiles_stored} of {len(fetch_fields)} tiles "
+                    f"were stored before an upload failed ({error}). "
+                    f"Run compute_visualization('{field_name}', dims=3) again",
+                ) from error
             if pbar:
                 pbar.close()
             try:
@@ -3250,7 +3295,8 @@ class Dataset:
                 print(f"  Warning: {message}")
                 warnings.warn(message, stacklevel=3)
             if not_on_map:
-                print(f"  {not_on_map:,} samples are not on the map and have no 3D place: lay the map out first.")
+                counted = "points" if is_patch else "samples"
+                print(f"  {not_on_map:,} {counted} are not on the map and have no 3D place: lay the map out first.")
             print(f"Done! A 3D layout of {total - not_on_map:,} points.")
             return {
                 "dims": 3,
@@ -3260,32 +3306,13 @@ class Dataset:
                 "fit_sample_size": total if method == "tsne" or fit_sample_size == -1 else min(total, fit_sample_size),
             }
 
-        if is_patch:
-            # Coordinates are keyed by (field, sample_id), so group the jointly-reduced points by
-            # their tile field and upload each tile's points under that tile's own field name.
-            from collections import defaultdict
-
-            idx_by_field: Dict[int, list] = defaultdict(list)
-            for j in range(total):
-                idx_by_field[all_field_idx[j]].append(j)
-            for fidx, idxs in idx_by_field.items():
-                fld = fetch_fields[fidx]
-                for i in range(0, len(idxs), upload_batch):
-                    js = idxs[i : i + upload_batch]
-                    batch = [
-                        {"sample_id": int(all_ids[j]), "x": float(all_coords_2d[j][0]), "y": float(all_coords_2d[j][1])}
-                        for j in js
-                    ]
-                    self.client.upload_coordinates(self._id, fld, batch, batch_size=len(batch))
-                    if pbar:
-                        pbar.update(len(js))
-        else:
-            for i in range(0, total, upload_batch):
+        for fld, idxs in groups:
+            for i in range(0, len(idxs), upload_batch):
                 batch = [
                     {"sample_id": int(all_ids[j]), "x": float(all_coords_2d[j][0]), "y": float(all_coords_2d[j][1])}
-                    for j in range(i, min(i + upload_batch, total))
+                    for j in idxs[i : i + upload_batch]
                 ]
-                self.client.upload_coordinates(self._id, field_name, batch, batch_size=len(batch))
+                self.client.upload_coordinates(self._id, fld, batch, batch_size=len(batch))
                 if pbar:
                     pbar.update(len(batch))
 

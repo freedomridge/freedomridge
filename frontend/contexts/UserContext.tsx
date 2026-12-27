@@ -26,7 +26,10 @@ interface UserContextType {
     // revokeTokens: also revoke every API token of the account; answers how many of each scope were revoked.
     changePassword: (current: string, newPass: string, revokeTokens?: boolean) => Promise<RevokedTokens | undefined>;
     // fresh: ask GET /api/auth/me?fresh=1, which reads the MCP switch from the database for that request.
-    checkAuth: (options?: { fresh?: boolean }) => Promise<void>;
+    // whenOpen: what becomes of a request already under way, which otherwise answers this call too. 'follow' (a
+    // navigation): it finishes, then one more is sent. 'replace' (after signing in or changing the password): the new
+    // request takes its place, since its answer may be from before that.
+    checkAuth: (options?: { fresh?: boolean; whenOpen?: 'follow' | 'replace' }) => Promise<void>;
     isAuthenticated: boolean;
 }
 
@@ -52,23 +55,33 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
     const authRequest = useRef<Promise<void> | null>(null);
     const authController = useRef<AbortController | null>(null);
     const authRequestFresh = useRef(false);  // whether the request under way asked ?fresh=1
+    const authFollow = useRef(false);  // whether the person navigated while it was under way: one more follows it
 
     // Named so the retry timer can call it: the hook's own `checkAuth` isn't declared yet here.
     // `fresh` (the API Tokens page, as it opens): GET /api/auth/me?fresh=1, which reads the MCP switch from the
     // database instead of a server process's few-second memory of it. It never reuses an ordinary request under way:
-    // it takes that request's place, so the older answer can't land after its own.
-    const checkAuth = useCallback(function check(options?: { fresh?: boolean }): Promise<void> {
-        const fresh = options?.fresh === true;
-        if (authRequest.current && (authRequestFresh.current || !fresh)) return authRequest.current;
+    // it takes that request's place, so the older answer can't land after its own. A request that follows a fresh one
+    // or takes its place is fresh too, or its answer could undo what the fresh one read.
+    const checkAuth = useCallback(function check(options?: { fresh?: boolean; whenOpen?: 'follow' | 'replace' }): Promise<void> {
+        const fresh = options?.fresh === true || (authRequest.current !== null && authRequestFresh.current);
+        if (authRequest.current && options?.whenOpen !== 'replace' && (authRequestFresh.current || !fresh)) {
+            if (options?.whenOpen === 'follow') authFollow.current = true;
+            return authRequest.current;
+        }
         if (authRequest.current) authController.current?.abort();
         if (authRetry.current !== null) clearTimeout(authRetry.current);
         authRetry.current = null;
+        authFollow.current = false;
         const controller = new AbortController();
         authController.current = controller;
         authRequestFresh.current = fresh;
+        // Whether another request took this one's place or the person signed out: its answer then changes nothing. The
+        // signal can't say it: the time limit aborts it too, and a request that ended there is asked again.
+        const dropped = () => authController.current !== controller;
+        const limit = setTimeout(() => controller.abort(), 30000);
         const retry = () => {
-            if (!controller.signal.aborted) {
-                authRetry.current = setTimeout(() => { void check(options); }, 5000);
+            if (!dropped()) {
+                authRetry.current = setTimeout(() => { void check({ fresh }); }, 5000);
             }
         };
         authRequest.current = (async () => {
@@ -76,14 +89,15 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
                 const res = await fetch(fresh ? '/api/auth/me?fresh=1' : '/api/auth/me', { signal: controller.signal });
                 if (res.ok) {
                     const userData = await res.json();
-                    if (controller.signal.aborted) return;
+                    if (dropped()) return;
                     // Keep the same object when nothing changed: the session watchdog runs this on
                     // a timer, and a new identity re-renders every user consumer (the grid then
                     // reloads its thumbnails).
                     setUser(previous => (previous && JSON.stringify(previous) === JSON.stringify(userData) ? previous : userData));
                     setIsLoading(false);
                 } else if (res.status === 401 || (res.status === 403 && await accountInactive(res))) {
-                    if (controller.signal.aborted) return;
+                    if (dropped()) return;
+                    authFollow.current = false;  // the session is over: nothing more to ask
                     setUser(null);
                     setIsLoading(false);
                     window.dispatchEvent(new Event('fridge:unauthorized'));
@@ -95,7 +109,11 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
             } catch {
                 retry();
             } finally {
-                if (authController.current === controller) authRequest.current = null;
+                clearTimeout(limit);
+                if (!dropped()) {
+                    authRequest.current = null;
+                    if (authFollow.current) void check({ fresh });  // at once, in place of the retry if this one failed
+                }
             }
         })();
         return authRequest.current;
@@ -106,6 +124,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
         void checkAuth();
         return () => {
             authController.current?.abort();
+            authController.current = null;
             authRequest.current = null;
             if (authRetry.current !== null) clearTimeout(authRetry.current);
         };
@@ -163,7 +182,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
             throw new Error(error.detail || 'Login failed');
         }
 
-        await checkAuth();
+        await checkAuth({ whenOpen: 'replace' });
         // Auth identity changed — drop any cache from the logged-out/previous session so
         // queries (e.g. ['datasets']) refetch authenticated instead of showing the stale
         // empty result that survived the client-side navigation. (A full refresh "worked"
@@ -176,6 +195,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
         try {
             await fetch('/api/auth/logout', { method: 'POST' });
             authController.current?.abort();
+            authController.current = null;
             authRequest.current = null;
             if (authRetry.current !== null) clearTimeout(authRetry.current);
             setUser(null);
@@ -208,7 +228,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
         setUser((prev) => prev ? { ...prev, must_change_password: false } : prev);
 
         // Refresh user to clear must_change_password flag
-        await checkAuth();
+        await checkAuth({ whenOpen: 'replace' });
         // While the change was required every API but auth answered 403, so the open page's queries
         // (the home page's dataset list) failed. Refetch them now that they can succeed.
         if (wasRequired) void queryClient.resetQueries();

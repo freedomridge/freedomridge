@@ -69,6 +69,7 @@ def test_one_runner_that_takes_both_never_hands_the_job_back(registry_database, 
         await both.run_once()
         row = await database.fetchrow('SELECT state, attempt FROM jobs WHERE id = $1', job['id'])
         assert (row['state'], row['attempt']) == ('succeeded', 1)
+        assert fake_fit, 'the fit ran'
 
     registry_database(scenario)
 

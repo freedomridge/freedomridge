@@ -10,7 +10,7 @@ import { withGrain } from '@/contexts/FilterContext';
 import { createScatterGl, scatterLayers, LAYER_BACKGROUND, LAYER_HIGHLIGHT, LAYER_PATCH, LAYER_SELECTED, type ScatterGl } from '@/lib/scatter-gl';
 import {
     NO_POINTS, NO_COLOUR_STATS, PLAIN_COLOUR, appendPoints, colourStats, framedPlaces3, hasId, pointColourBytes, pointsFromRows, sortedIds, valueAt,
-    valueColours, valuesFor,
+    valueColours, valuesFor, isPatchScale, withTilePositions,
     type ScatterRow,
 } from '@/lib/scatter-points';
 import {
@@ -36,8 +36,10 @@ interface Props {
     filters?: ComplexFilter;
     hasObjects?: boolean;  // dataset has object rows -> cross-grain link applies to the scatter
     highlightedIds?: number[];
-    patchHighlightKeys?: Set<string>;  // Set of "sampleId_fieldName" keys for patch search results
-    onPatchSelection?: (patches: Map<number, Array<{ row: number; col: number; scale: string }>>) => void;
+    patchHighlightKeys?: (field: string) => Set<string> | undefined;  // the tiles to mark on the patch map of `field`, as its "sampleId_fieldName" keys
+    // `followsUp`: the rest of a lasso's tiles, come from the server after its own were handed over
+    onPatchSelection?: (patches: Map<number, Array<{ row: number; col: number; scale: string }>>, followsUp?: boolean) => void;
+    onPatchSelectionEnd?: () => void;  // the selection the patches above belong to has ended
     level?: AccessLevel | null;  // the user's level in the dataset: running the reduction takes edit
 }
 
@@ -48,9 +50,25 @@ const NO_BYTES = new Uint8Array(0);
 const PLAIN_BYTES = [59, 130, 246] as const;
 // How long the points take between the flat map and the 3D layout, in ms.
 const FLIGHT_MS = 700;
+const NO_EXTRA: { rows: ScatterRow[]; on: string } = { rows: [], on: '' };
 const ease = (t: number) => t * t * (3 - 2 * t);
 
-export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, filters, hasObjects = false, highlightedIds = [], patchHighlightKeys, onPatchSelection, level = null }: Props) {
+/** Tiles as `sampleId_fieldName` keys, as the page takes them: for each sample its tiles' rows, columns and scale. */
+function tilesBySample(keys: Iterable<string>) {
+    const tiles = new Map<number, Array<{ row: number; col: number; scale: string }>>();
+    for (const key of keys) {
+        const sepIdx = key.indexOf('_');
+        const sampleId = parseInt(key.substring(0, sepIdx));
+        const m = /_patch_(\d+x\d+)_r(\d+)c(\d+)$/.exec(key.substring(sepIdx + 1));
+        if (!m) continue;
+        const arr = tiles.get(sampleId) || [];
+        arr.push({ row: parseInt(m[2]), col: parseInt(m[3]), scale: m[1] });
+        tiles.set(sampleId, arr);
+    }
+    return tiles;
+}
+
+export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, filters, hasObjects = false, highlightedIds = [], patchHighlightKeys, onPatchSelection, onPatchSelectionEnd, level = null }: Props) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
     // The lasso outline lives on its own canvas above the points, so drawing it never repaints them.
     const overlayRef = useRef<HTMLCanvasElement>(null);
@@ -151,9 +169,27 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
     const highlightedIdSet = useMemo(() => new Set(highlightedIds), [highlightedIds]);
 
-    // For patch embeddings: track which specific patches are selected (not just sample_ids)
-    const [selectedPatchKeys, setSelectedPatchKeys] = useState<Set<string>>(new Set());
-    const isPatchField = embeddingField.includes('_patch_');
+    // For patch embeddings: track which specific patches are selected (not just sample_ids). They count only while the
+    // page's selection is still the list of samples handed to it with them, on the same field.
+    const [picked, setPicked] = useState<{ keys: ReadonlySet<string>; ids: number[]; field: string } | null>(null);
+    const selectedPatchKeys = picked && picked.ids === selectedIds && picked.field === embeddingField ? picked.keys : NO_PATCH_KEYS;
+    const isPatchField = isPatchScale(embeddingField);
+    const handTiles = useCallback((keys: ReadonlySet<string>, ids: number[], followsUp = false) => {
+        setPicked({ keys, ids, field: embeddingField });
+        onPatchSelection?.(tilesBySample(keys), followsUp);
+    }, [embeddingField, onPatchSelection]);
+    // What ends the selection (cleared or replaced on the page, another field) ends its tiles on the page too.
+    useEffect(() => {
+        if (!picked || (picked.ids === selectedIds && picked.field === embeddingField)) return;
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronize existing per-view UI state after a prop or client-mount change
+        setPicked(null);
+        onPatchSelectionEnd?.();
+    }, [picked, selectedIds, embeddingField, onPatchSelectionEnd]);
+    // The tiles the page wants marked, named with this map's field: those of its scale.
+    const tileHighlightKeys = useMemo(
+        () => (isPatchField ? patchHighlightKeys?.(embeddingField) : undefined),
+        [isPatchField, embeddingField, patchHighlightKeys],
+    );
 
     const { data: availableFields } = useQuery({
         queryKey: ['embedding-fields', datasetId],
@@ -220,13 +256,13 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     // an invalid field wastes a request + flashes the empty state before the
     // auto-select effect switches to a real field.
     const mapEnabled = !!datasetId && !!availableFields && availableFields.includes(embeddingField);
-    // The points with their places in the map's 3D layout: once the 3D view was chosen, for a whole-image map.
-    const ask3d = with3d && !isPatchField;
+    // The points with their places in the map's 3D layout: once the 3D view was chosen.
+    const ask3d = with3d;
     const askMap = (includeFields: string[] | undefined, asNumbers: boolean) => {
         // Mark this load in-progress; cleared on successful render / normal unmount. A
         // leftover marker on the next mount means the tab crashed mid-load (see init).
         try { sessionStorage.setItem(attemptKey, loadMarker(samplePct, currentPageLoad())); } catch { /* ignore */ }
-        return getEmbeddings(datasetId, embeddingField, scatterFilters, includeFields, samplePct, asNumbers, ask3d);
+        return getEmbeddings(datasetId, embeddingField, scatterFilters, includeFields, samplePct, asNumbers, ask3d, isPatchField);
     };
     // The map itself: its points, with no field's values. It is on screen as soon as it has come, and it stays there
     // while a colour field's values are on their way: reading a value from every sample takes the server several
@@ -275,14 +311,15 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const settled = !plainMap.isFetching && !(wantsValues && colouredMap.isFetching);
 
     // The points as columns (lib/scatter-points.ts): one typed array for each thing a point has, not one object a point.
-    // A JSON answer's rows (a patch map, an older server) become columns here. The values that came with the points
+    // A JSON answer's rows (an older server) become columns here. The values that came with the points
     // are used only while they are those of the field now coloured by: points kept on screen while another field's
     // are on their way are not coloured by the earlier field.
     const colourKeys = useMemo(() => (colorField ? [colorField, colorField.replace('.', '_')] : undefined), [colorField]);
     const basePoints = useMemo(() => {
         if (!embeddingsData) return NO_POINTS;
-        return valuesFor(embeddingsData.points ?? pointsFromRows(embeddingsData.rows ?? [], colourKeys), colourKeys);
-    }, [embeddingsData, colourKeys]);
+        const read = valuesFor(embeddingsData.points ?? pointsFromRows(embeddingsData.rows ?? [], colourKeys), colourKeys);
+        return colorField === 'patch_position' ? withTilePositions(read) : read;
+    }, [embeddingsData, colourKeys, colorField]);
     // Whether a sample is among them, by a sorted copy of their ids made when first asked (a map nothing is selected
     // on never needs one). A set of every id, made each time the grid's selection changed, was a few hundred MB on a
     // map of millions.
@@ -298,17 +335,65 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const mapLayout = embeddingsData?.layout_id ?? null;
     // The map's 3D layout, when it has one: every answer names it, asked with the 3D places or not.
     const mapLayout3 = embeddingsData?.layout3_id ?? null;
-    // The lassos of the 3D selection, while it is the page's selection and of this map's 3D layout as it is now.
+    // The lassos of the 3D selection, while it is the page's selection and of this map's 3D layout as it is now. On a
+    // patch map also only while its tiles still count: once another field was chosen, all tiles of the samples are
+    // marked, and a lasso narrowed by cuts nobody sees any more would take fewer tiles than its outline holds.
     const cuts3 = selection3 && selection3.ids === selectedIds && selection3.field === embeddingField && selection3.layout3 === mapLayout3
+        && (!isPatchField || picked?.ids === selectedIds)
         ? selection3.cuts
         : NO_CUTS;
 
-    // Extra points fetched for IDs not in the base sample (e.g., grid selections)
-    const [extraPoints, setExtraPoints] = useState<ScatterRow[]>([]);
+    // A lasso on a sampled patch map: the region is the selection at once, and the server is asked for every tile
+    // inside it, the ones not drawn too. The answer counts only while the page's selection is the one it was asked for
+    // and the map is read as it was then (another field, filter or layout drops it).
+    const readAs = useMemo(() => JSON.stringify([embeddingField, scatterFilters, mapLayout, mapLayout3]), [embeddingField, scatterFilters, mapLayout, mapLayout3]);
+    const [asking, setAsking] = useState<{ area: Parameters<typeof selectEmbeddingRegion>[2]; ids: number[]; of: string } | null>(null);
+    const [regionFailed, setRegionFailed] = useState<{ message: string; ids: number[] } | null>(null);
+    useEffect(() => {
+        if (!asking) return;
+        if (asking.ids !== selectedIds || asking.of !== readAs) {
+            // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronize existing per-view UI state after a prop or client-mount change
+            setAsking(null);
+            return;
+        }
+        let cancelled = false;
+        // Asked once: answered or failed, it is asked for no longer, so nothing that renders the panel again (a
+        // callback the page makes anew) can send the request a second time.
+        selectEmbeddingRegion(datasetId, embeddingField, asking.area, scatterFilters, { stillWanted: () => !cancelled })
+            .then(result => {
+                if (cancelled) return;
+                setAsking(null);
+                // Tiles only: a new list of samples would end the narrowing of a 3D selection.
+                if (result.patches) handTiles(new Set(result.patches.map(p => `${p.sample_id}_${p.field_name}`)), asking.ids, true);
+            })
+            .catch(e => {
+                if (cancelled) return;
+                setAsking(null);
+                setRegionFailed({ message: e instanceof Error ? e.message : String(e), ids: asking.ids });
+            });
+        return () => { cancelled = true; };
+    }, [asking, selectedIds, readAs, datasetId, embeddingField, scatterFilters, handTiles]);
+
+    // Extra points fetched for IDs not in the base sample (e.g., grid selections), with what they were read on: the
+    // field, the map's layouts (a re-fit, a reduce or an upload moves its points, and so does a new 3D layout) and
+    // whether with 3D places (those looked up before the 3D view came without). On anything else they are none at
+    // once, in the same render: the look-ups below then find none and ask again. (Emptied by an effect, they were
+    // still there for the look-up of that commit, which took them for present and never asked again.) A lasso drawn
+    // on an earlier layout is kept: its chip warns (lib/stale-lasso.ts).
+    const readOn = JSON.stringify([embeddingField, mapModel ?? null, mapLayout, mapLayout3, ask3d]);
+    const [extra, setExtra] = useState<{ rows: ScatterRow[]; on: string }>(NO_EXTRA);
+    const extraPoints = extra.on === readOn ? extra.rows : NO_EXTRA.rows;
+    // More of them, read on `on`: beside those read on the same, in place of any read on something else.
+    const addExtraPoints = useCallback((on: string, more: (before: ScatterRow[]) => ScatterRow[]) => setExtra(prev => {
+        const before = prev.on === on ? prev.rows : NO_EXTRA.rows;
+        const rows = more(before);
+        return rows === before ? prev : { rows, on };
+    }), []);
 
     // Fetch coordinates for highlighted/selected IDs missing from base points
     useEffect(() => {
-        if (!datasetId || !embeddingField) return;
+        // A patch map's points are looked up by tile (below): a scale's name matches nothing here.
+        if (!datasetId || !embeddingField || isPatchField) return;
         let cancelled = false;
 
         const missingIds = [
@@ -325,7 +410,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             .then(data => {
                 if (cancelled) return;
                 if (data.points.length > 0) {
-                    setExtraPoints(prev => {
+                    addExtraPoints(readOn, prev => {
                         const existingIds = new Set(prev.map(p => p.sample_id));
                         const newPoints = data.points.filter(p => !existingIds.has(p.sample_id));
                         return newPoints.length > 0 ? [...prev, ...newPoints] : prev;
@@ -335,16 +420,8 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             .catch(() => {});
 
         return () => { cancelled = true; };
-    }, [highlightedIds, selectedIds, baseHas, datasetId, embeddingField, colorField, ask3d]);
+    }, [highlightedIds, selectedIds, baseHas, datasetId, embeddingField, isPatchField, colorField, ask3d, readOn, addExtraPoints]);
 
-    // Clear extra points and patch selection when embedding field changes
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronize existing per-view UI state after a prop or client-mount change
-    useEffect(() => { setExtraPoints([]); setSelectedPatchKeys(new Set()); }, [embeddingField]);
-    // A new layout of the map (a re-fit, a reduce, an upload) moves its points: drop extra points looked up on the
-    // previous one. A lasso drawn on it is kept: its chip warns (lib/stale-lasso.ts). So does a new 3D layout, and
-    // the first look at the 3D view: the points looked up before came without 3D places.
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronize existing per-view UI state after a prop or client-mount change
-    useEffect(() => { setExtraPoints([]); }, [mapModel, mapLayout, mapLayout3, ask3d]);
     // The scatter reads the map's layout with its points. When it isn't the one the dataset's answer gave
     // (map_layouts), that answer is asked again, so the chips of lassos drawn on an earlier layout warn. Once per
     // layout seen: a newer answer than the scatter's doesn't ask again.
@@ -364,11 +441,17 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         queryClient.invalidateQueries({ queryKey: ['dataset', datasetId] });
     }, [embeddingsData, isPlaceholderData, embeddingField, mapLayout, mapLayout3, datasetId, queryClient]);
 
-    // Fetch coordinates for selected/highlighted patches not in the base sample
+    // Fetch coordinates for selected/highlighted patches not in the base sample. In pieces, as one request for many
+    // thousands of tiles is more than the server's proxy takes (1 MB), and one request at a time, this run's after any
+    // earlier run's last.
+    const lookups = useRef<Promise<void>>(Promise.resolve());
+    const [lookupFailed, setLookupFailed] = useState<string | null>(null);
     useEffect(() => {
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronize existing per-view UI state after a prop or client-mount change
+        setLookupFailed(null);
         if (!isPatchField || !datasetId) return;
         const allKeys = new Set<string>();
-        if (patchHighlightKeys) for (const k of patchHighlightKeys) allKeys.add(k);
+        if (tileHighlightKeys) for (const k of tileHighlightKeys) allKeys.add(k);
         for (const k of selectedPatchKeys) allKeys.add(k);
         if (allKeys.size === 0) return;
 
@@ -385,22 +468,41 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         if (missing.length === 0) return;
 
         let cancelled = false;
-        // Asked again after a network error while these patches are still wanted (readAgain, lib/api.ts).
-        lookupPatchCoordinates(datasetId, missing, { stillWanted: () => !cancelled })
-            .then(data => {
-                if (cancelled) return;
-                if (data.points.length > 0) {
-                    setExtraPoints(prev => {
-                        const existingKeys = new Set(prev.map(p => p.field_name ? `${p.sample_id}_${p.field_name}` : ''));
-                        const newPts = data.points.filter(p => !existingKeys.has(`${p.sample_id}_${p.field_name}`));
-                        return newPts.length > 0 ? [...prev, ...newPts] : prev;
-                    });
+        // A tile is its field's name and some 40 bytes more in the request.
+        const piece = Math.floor(600_000 / (embeddingField.length + 50));
+        lookups.current = lookups.current.then(async () => {
+            // Each hand-over makes the page work out all its points again (their keys, columns, 3D frame and layers):
+            // piece by piece, 25 pieces for half of a map of 665,920 points shown at 30% kept it busy for 12 s. So
+            // the pieces are kept and handed over when what has come has doubled, and at the end: 6 hand-overs for
+            // those 25. What has come is handed over before a failure is said, too.
+            let kept: ScatterRow[] = [], handed = 0;
+            const hand = () => {
+                if (cancelled || kept.length === 0) return;
+                const rows = kept;
+                kept = [];
+                handed += rows.length;
+                addExtraPoints(readOn, prev => {
+                    const existingKeys = new Set(prev.map(p => p.field_name ? `${p.sample_id}_${p.field_name}` : ''));
+                    const newPts = rows.filter(p => !existingKeys.has(`${p.sample_id}_${p.field_name}`));
+                    return newPts.length > 0 ? [...prev, ...newPts] : prev;
+                });
+            };
+            try {
+                for (let at = 0; at < missing.length && !cancelled; at += piece) {
+                    // Asked again after a network error while these patches are still wanted (readAgain, lib/api.ts).
+                    const data = await lookupPatchCoordinates(datasetId, missing.slice(at, at + piece), { stillWanted: () => !cancelled }, ask3d);
+                    kept = kept.concat(data.points);
+                    if (kept.length >= handed) hand();
                 }
-            })
-            .catch(() => {});
+            } finally {
+                hand();
+            }
+        }).catch(e => {
+            if (!cancelled) setLookupFailed(e instanceof Error ? e.message : String(e));
+        });
         return () => { cancelled = true; };
         // eslint-disable-next-line react-hooks/exhaustive-deps -- extraPoints is read only to skip already-fetched keys; the effect is triggered by the requested keys/field/dataset, and re-running on extraPoints (which this effect itself sets) would issue redundant lookups
-    }, [isPatchField, datasetId, patchHighlightKeys, selectedPatchKeys, basePoints]);
+    }, [isPatchField, datasetId, embeddingField, tileHighlightKeys, selectedPatchKeys, basePoints, ask3d, readOn, addExtraPoints]);
 
     // Close sample picker on outside click
     useEffect(() => {
@@ -465,10 +567,10 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     // The points' places in the 3D layout, set into one frame for drawing (null: they came without). Its `missing`
     // counts the points that have no place in it: they are not drawn in 3D, and the panel says how many.
     const framed3 = useMemo(() => framedPlaces3(points, basePoints), [points, basePoints]);
-    // The 3D view needs the WebGL drawing and a whole-image map. `shownView` is the chosen view where it can be shown.
+    // The 3D view needs the WebGL drawing. `shownView` is the chosen view where it can be shown.
     const no3dReason = drawing !== 'webgl'
         ? 'The 3D view needs WebGL2, which this browser does not give this page'
-        : isPatchField ? 'A patch scale has no 3D layout' : undefined;
+        : undefined;
     const shownView = view === '3d' && !no3dReason ? '3d' : '2d';
     // The loaded points came with their 3D places, and none of them has one: the map has no 3D layout to show, though
     // it may still carry the id of one (every place was lost when the field's vectors were replaced).
@@ -513,10 +615,10 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     // Which layers each point is drawn in (lib/scatter-gl.ts). Both drawings read these, so they cannot disagree.
     const pointLayers = useMemo(() => scatterLayers(points.ids, points.fieldNames, {
         selectedIds: selectedIdSet,
-        selectedPatchKeys: isPatchField ? selectedPatchKeys : NO_PATCH_KEYS,
+        selectedPatchKeys,
         highlightedIds: highlightedIdSet,
-        patchHighlightKeys,
-    }), [points, selectedIdSet, highlightedIdSet, patchHighlightKeys, selectedPatchKeys, isPatchField]);
+        patchHighlightKeys: tileHighlightKeys,
+    }), [points, selectedIdSet, highlightedIdSet, tileHighlightKeys, selectedPatchKeys]);
 
     // WebGL: each point's colour as three bytes. Built when the points or their colouring change, not on a selection.
     const pointColors = useMemo(() => {
@@ -903,7 +1005,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         }
     };
 
-    const handleMouseUp = async () => {
+    const handleMouseUp = () => {
         if (drag3.current) {
             drag3.current = null;
             setPivotAt(null);
@@ -923,19 +1025,30 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                 // (lib/scatter-camera.ts), here on the points the page holds, so the selection shows at once.
                 const cuts = [...cuts3, cut];
                 const { xs, ys, zs } = on3d.places;
-                const taken: number[] = [];
+                const inside: number[] = [];
+                const patchKeys = new Set<string>();
                 for (let i = 0; i < points.count; i++) {
-                    if (insideCuts(cuts, xs[i], ys[i], zs[i])) taken.push(points.ids[i]);
+                    if (!insideCuts(cuts, xs[i], ys[i], zs[i])) continue;
+                    inside.push(points.ids[i]);
+                    if (isPatchField && points.fieldNames) patchKeys.add(`${points.ids[i]}_${points.fieldNames[i]}`);
                 }
+                // On a patch map a sample is in once, however many of its tiles are.
+                const taken = isPatchField ? [...new Set(inside)] : inside;
                 setSelection3({ cuts, ids: taken, field: embeddingField, layout3: mapLayout3 });
                 onSelection(taken);
+                if (isPatchField) handTiles(patchKeys, taken);
                 // A sampled scatter shows some of the map's points: the region itself is the selection then, applied
                 // by the server to all of them, with the 3D layout it was drawn on.
                 if (isSampled) {
                     onSelection(taken, { field: embeddingField, polygon: [], token: '', total: 0, cuts, layout3Id: mapLayout3 });
+                    if (isPatchField) setAsking({ area: { cuts }, ids: taken, of: readAs });
                 }
             } else if (on3d) {
                 onSelection([], null);  // Shift+Click clears the selection and its lassos, as on the 2D map
+                if (isPatchField) {
+                    setPicked(null);
+                    onPatchSelection?.(new Map());
+                }
             }
             setSelectionPolygon([]);
             setIsDragging(false);
@@ -962,31 +1075,11 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                 }
             }
 
-            // For patch embeddings, track specific patches and notify parent
-            if (isPatchField) {
-                setSelectedPatchKeys(patchKeys);
-                if (onPatchSelection) {
-                    // Parse patch keys back into a Map for the grid
-                    const patchMap = new Map<number, Array<{ row: number; col: number; scale: string }>>();
-                    const rcRe = /_patch_(\d+x\d+)_r(\d+)c(\d+)$/;
-                    for (const key of patchKeys) {
-                        const sepIdx = key.indexOf('_');
-                        const sampleId = parseInt(key.substring(0, sepIdx));
-                        const fn = key.substring(sepIdx + 1);
-                        const m = rcRe.exec(fn);
-                        if (m) {
-                            const arr = patchMap.get(sampleId) || [];
-                            arr.push({ row: parseInt(m[2]), col: parseInt(m[3]), scale: m[1] });
-                            patchMap.set(sampleId, arr);
-                        }
-                    }
-                    onPatchSelection(patchMap);
-                }
-            }
-
             // Show visible selection immediately (deduplicate sample_ids)
             const dedupVisibleIds = [...new Set(visibleSelectedIds)];
             onSelection(dedupVisibleIds);
+            // For patch embeddings, the specific patches too
+            if (isPatchField) handTiles(patchKeys, dedupVisibleIds);
 
             // If sampled, the scatter shows only a subset, so the lasso must select the FULL
             // area (not just the visible points). Convert the screen polygon to UMAP coords.
@@ -999,38 +1092,11 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                     return [extent.minX + nx * rangeX, extent.minY + ny * rangeY];
                 });
 
-                if (!isPatchField) {
-                    // Whole-image: the live `embedding_polygon` filter does all the work at
-                    // query time, so there's NO server round-trip — the lasso completes
-                    // instantly. (token/total unused; the polygon itself is the filter.)
-                    onSelection(dedupVisibleIds, { field: embeddingField, polygon: umapPolygon, token: '', total: 0, layoutId: mapLayout, modelId: mapModel ?? null });
-                } else {
-                    // Patch fields still need the server to enumerate the matched patches.
-                    try {
-                        const result = await selectEmbeddingRegion(datasetId, embeddingField, umapPolygon, scatterFilters);
-                        onSelection(dedupVisibleIds, { field: embeddingField, polygon: umapPolygon, token: result.token ?? '', total: result.total, layoutId: mapLayout });
-                        if (result.patches && onPatchSelection) {
-                            const fullPatchMap = new Map<number, Array<{ row: number; col: number; scale: string }>>();
-                            const rcRe = /_patch_(\d+x\d+)_r(\d+)c(\d+)$/;
-                            for (const p of result.patches) {
-                                const m = rcRe.exec(p.field_name);
-                                if (m) {
-                                    const arr = fullPatchMap.get(p.sample_id) || [];
-                                    arr.push({ row: parseInt(m[2]), col: parseInt(m[3]), scale: m[1] });
-                                    fullPatchMap.set(p.sample_id, arr);
-                                }
-                            }
-                            onPatchSelection(fullPatchMap);
-                            const fullKeys = new Set<string>();
-                            for (const p of result.patches) {
-                                fullKeys.add(`${p.sample_id}_${p.field_name}`);
-                            }
-                            setSelectedPatchKeys(fullKeys);
-                        }
-                    } catch (e) {
-                        console.error('Region selection failed, using visible points only:', e);
-                    }
-                }
+                // The live `embedding_polygon` filter does all the work at query time, so there's NO server
+                // round-trip for it: the lasso completes instantly. (token/total unused; the polygon is the filter.)
+                // Patch fields still need the server to enumerate the matched patches: asked beside it.
+                onSelection(dedupVisibleIds, { field: embeddingField, polygon: umapPolygon, token: '', total: 0, layoutId: mapLayout, modelId: mapModel ?? null });
+                if (isPatchField) setAsking({ area: { polygon: umapPolygon }, ids: dedupVisibleIds, of: readAs });
             }
 
             setSelectionPolygon([]);
@@ -1038,7 +1104,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             setSelectionPolygon([]);
             if (!goesAround(selectionPolygon)) {
                 onSelection([], null);  // cancelled lasso → clear the region filter too
-                setSelectedPatchKeys(new Set());
+                setPicked(null);
                 onPatchSelection?.(new Map<number, Array<{ row: number; col: number; scale: string }>>());
             }
         }
@@ -1119,12 +1185,13 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                 )}
                 {/* Row 1: Dropdowns + controls + hint */}
                 <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+                    {/* Wraps, and its lists shrink: a long field name must not push a control out of a narrow panel */}
+                    <div className="flex flex-1 flex-wrap items-center gap-2 min-w-0">
                         <h2 className="text-sm font-bold text-white shrink-0">Embeddings</h2>
                         <select
                             value={embeddingField}
                             onChange={(e) => setEmbeddingField(e.target.value)}
-                            className="bg-zinc-800 border border-zinc-700 text-xs text-white rounded px-2 py-1"
+                            className="min-w-0 max-w-full bg-zinc-800 border border-zinc-700 text-xs text-white rounded px-2 py-1"
                         >
                             {availableFields && availableFields.length > 0 ? (
                                 availableFields.map((f: string) => (
@@ -1137,10 +1204,10 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                         <select
                             value={colorField}
                             onChange={(e) => setColorField(e.target.value)}
-                            className="bg-zinc-800 border border-zinc-700 text-xs text-white rounded px-2 py-1"
+                            className="min-w-0 max-w-max flex-[1_1_8rem] bg-zinc-800 border border-zinc-700 text-xs text-white rounded px-2 py-1"
                         >
                             <option value="">Color by...</option>
-                            {embeddingField.includes('_patch_') && (
+                            {isPatchField && (
                                 <option value="patch_position">Patch Position</option>
                             )}
                             {schema
@@ -1257,6 +1324,16 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                             title={`These points reached the map after its 3D layout was made and have no place in it, so they are not drawn in 3D. They are on the 2D map. Fitting the 3D layout again places them: Dataset.from_id(${datasetId}).compute_visualization(field_name="${embeddingField}", dims=3)`}
                         >
                             {missing3.toLocaleString()} not in the 3D layout
+                        </span>
+                    )}
+                    {isPatchField && lookupFailed && (
+                        <span data-testid="embeddings-lookup-failed" className="text-[10px] text-red-300" title={lookupFailed}>
+                            Some selected tiles are not drawn: looking them up failed
+                        </span>
+                    )}
+                    {isPatchField && regionFailed?.ids === selectedIds && (
+                        <span data-testid="embeddings-region-failed" className="text-[10px] text-red-300" title={regionFailed.message}>
+                            Only the drawn tiles are selected: getting the rest failed
                         </span>
                     )}
                     <span className="flex-1" />
@@ -1433,21 +1510,24 @@ ds.compute_visualization()   # UMAP → this scatter`}</pre>
                                     </div>
                                 </>
                             )}
-                            {/* The reduce endpoint needs edit in the dataset: below it the button is disabled and says why */}
-                            <button
-                                onClick={make3dLayout}
-                                disabled={making3d !== null || !!refusal(level, 'edit')}
-                                title={refusal(level, 'edit')}
-                                data-testid="embeddings-make-3d"
-                                className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
-                            >
-                                {making3d === embeddingField ? 'Fitting the 3D layout… (can take minutes)' : mapLayout3 ? 'Make the 3D layout again' : 'Make 3D layout'}
-                            </button>
-                            {make3dError?.field === embeddingField && (
-                                <div className="text-xs text-red-300 mt-3 whitespace-pre-wrap" data-testid="embeddings-make-3d-error">{make3dError.message}</div>
-                            )}
+                            {/* The server does not fit a patch scale's 3D layout: the SDK does */}
+                            {!isPatchField && (<>
+                                {/* The reduce endpoint needs edit in the dataset: below it the button is disabled and says why */}
+                                <button
+                                    onClick={make3dLayout}
+                                    disabled={making3d !== null || !!refusal(level, 'edit')}
+                                    title={refusal(level, 'edit')}
+                                    data-testid="embeddings-make-3d"
+                                    className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
+                                >
+                                    {making3d === embeddingField ? 'Fitting the 3D layout… (can take minutes)' : mapLayout3 ? 'Make the 3D layout again' : 'Make 3D layout'}
+                                </button>
+                                {make3dError?.field === embeddingField && (
+                                    <div className="text-xs text-red-300 mt-3 whitespace-pre-wrap" data-testid="embeddings-make-3d-error">{make3dError.message}</div>
+                                )}
+                            </>)}
                             <div className="text-xs mt-3">
-                                Large map? Fit it with the SDK instead:{' '}
+                                {isPatchField ? 'Fit it with the SDK:' : 'Large map? Fit it with the SDK instead:'}{' '}
                                 <code className="text-zinc-400">Dataset.from_id({datasetId}).compute_visualization(field_name=&quot;{embeddingField}&quot;, dims=3)</code>
                             </div>
                         </div>

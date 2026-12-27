@@ -1,7 +1,8 @@
 """The image metrics job's computing processes (backend/image_metrics.py). What each computes, and how each starts, is
 the SDK's (fridge.image_metrics_compute), so that a compute worker computes as the server does (contract g14b, 5.6).
-Each function here imports it when called: importing fridge loads the whole SDK, which the API and the job runner do
-not load otherwise.
+Each function here that computes imports it when called: importing fridge loads the whole SDK, which the API and the job
+runner do not load otherwise. The reading of the processor time a process used, by which the runner judges an image that
+reached its limit, is therefore held here too, the same as the SDK's.
 
 A test may put a fault into one file's computing (tests/image_metrics_seams.py): the runner passes it to `compute`,
 which acts it out before it decodes. In the app none is ever passed."""
@@ -13,6 +14,9 @@ import time
 # Why a file was not read: the SDK's four names (fridge.image_metrics_compute), the same here, so that the runner
 # reads them without loading the SDK.
 UNIDENTIFIED, UNDECODABLE, MISSING, REFUSED = 'unidentified', 'undecodable', 'missing', 'refused'
+# The part of an image's limit its computing must have had on a processor for the image to be too large for time. A
+# computing with a processor of its own has nearly all of it; beside one other process of its own priority, half.
+USED_SHARE = 0.75
 
 
 def start() -> None:
@@ -33,6 +37,37 @@ def header(source: str | bytes) -> tuple[str, object]:
     import fridge.image_metrics_compute
 
     return fridge.image_metrics_compute.header(source)
+
+
+def _main_thread_seconds(pid: int | None) -> float | None:
+    """The reading itself, which both functions below use, so that a stand-in for one leaves the other as it is."""
+    try:
+        with open(f'/proc/{pid}/task/{pid}/stat', 'rb') as stat:
+            fields = stat.read().rpartition(b')')[2].split()  # after the process's name, which may hold spaces
+        if fields[0] in (b'Z', b'X'):  # ended, and not yet waited for
+            return None
+        return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')  # in user mode and in the kernel
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def processor_seconds(pid: int | None) -> float | None:
+    """The seconds of processor time the main thread of the process `pid` has used (Linux), or None where there is no
+    reading: the process has ended, or the platform gives none (`can_read_processor_seconds`). The main thread's,
+    which does the computing, and not the whole process's: the numeric library's own threads, one a CPU, use seconds
+    as a process starts."""
+    return _main_thread_seconds(pid)
+
+
+def can_read_processor_seconds() -> bool:
+    """Whether this platform gives `processor_seconds`, asked of the caller's own process."""
+    return _main_thread_seconds(os.getpid()) is not None
+
+
+def used_its_time(used: float | None, limit: float) -> bool:
+    """Whether an image ended at its `limit` (seconds of clock) is too large for time, its computing having `used` that
+    much processor time; without a reading (None: a platform that gives none) it is."""
+    return used is None or used >= USED_SHARE * limit
 
 
 def _act_out(fault: str) -> None:

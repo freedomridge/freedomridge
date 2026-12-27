@@ -33,7 +33,10 @@ How it runs:
 - A sample whose computing takes its process down (a crash, the out-of-memory killer, a MemoryError) or outlasts a
   unit fails that unit's try, which names the samples then in a computing process (ComputeLost); the next unit
   computes them first, each alone in processes of its own (_suspects_unit), and counts one that fails alone (too
-  large, for memory or time, or undecodable), so no sample fails the run.
+  large, for memory or time, or undecodable), so no sample fails the run. One that outlasts the unit alone too is too
+  large for time only where its computing used the time itself (image_metrics_compute.used_its_time). Otherwise the
+  machine was busy, or its file came slowly: it is counted short of time, and a later run takes it, as it takes every
+  sample without its numbers.
 - Its last step asks the ordinary statistics refresh and waits up to STATISTICS_WAIT_SECONDS for the pass that covers
   its last write, so the sidebar shows the numbers' ranges when the run ends; then it ends all the same.
 - A compute worker started with this kind (python -m fridge.worker --kinds map_refit,image_metrics) that is free and
@@ -42,14 +45,15 @@ How it runs:
   does not answer, the server computes ("A compute worker's units", below).
 
 The result counts each of the run's samples once, by the first of these that applies: gone, too large, could not be
-read where the header shows it (Pillow's size guard: never waited for), short of memory, could not be read otherwise
-(by cause), not an image, holds something else, computed, had the numbers; names up to NAMED of each kind it left
-alone; and says how many of the dataset are video or audio and whether the ranges are ready.
+read where the header shows it (Pillow's size guard: never waited for), short of memory, short of time, could not be
+read otherwise (by cause), not an image, holds something else, computed, had the numbers; names up to NAMED of each
+kind it left alone; and says how many of the dataset are video or audio and whether the ranges are ready.
 """
 
 import asyncio
 import copy
 import json
+import logging
 import math
 import multiprocessing
 import os
@@ -71,6 +75,7 @@ from .field_registry import invalidate_values, register_fields
 from .job_runner import StepResult
 from .map_artifacts import LocalArtifactStore
 
+logger = logging.getLogger(__name__)
 KIND = 'image_metrics'
 # A compute worker's units (contract g14b). An offer waits OFFER_SECONDS for a worker's claim, counted on the
 # database's clock from the later of the job's available_at and updated_at; then a server runner takes the unit back
@@ -127,13 +132,21 @@ KINDS = (
     'gone',
     'too_large',
     'short_of_memory',
+    'short_of_time',
     'could_not_be_read',
     'not_an_image',
     'holds_something_else',
     'computed',
     'had_numbers',
 )
-_NAMED_KINDS = ('holds_something_else', 'not_an_image', 'too_large', 'short_of_memory', 'could_not_be_read')
+_NAMED_KINDS = (
+    'holds_something_else',
+    'not_an_image',
+    'too_large',
+    'short_of_memory',
+    'short_of_time',
+    'could_not_be_read',
+)
 # A map fit running here (10.1): a running map_refit whose lease holds, under a runner of this server; a remote
 # worker's id is `compute-` and a UUID and nothing else (routers/workers.py), a runner's its host's name, a colon and
 # a UUID (job_runner.py), and a host may be named `compute-01`.
@@ -472,10 +485,10 @@ async def _by(awaitable, deadline: float):
 
 async def _alone(step: str, source: str | bytes, fault: Optional[str], seconds: float) -> tuple[str, Any]:
     """One step of one suspect computed alone, in a process of its own whose ending is read (10.7): its answer
-    (('ok', ...), ('error', why), ('memory', None) for a MemoryError), or ('ended', how) where it gave none: 'time'
-    when it outlasted `seconds` and was ended here; 'kill' when a SIGKILL this runner did not send ended it (the
-    out-of-memory killer's); 'crash' for any other ending (a signal of its own such as SIGSEGV or SIGABRT, or a
-    non-zero exit)."""
+    (('ok', ...), ('error', why), ('memory', None) for a MemoryError); ('limit', the processor time it had used, or
+    None without a reading) when it outlasted `seconds` and was ended here; or ('ended', how) where it gave none: 'kill'
+    when a SIGKILL this runner did not send ended it (the out-of-memory killer's), 'crash' for any other ending (a
+    signal of its own such as SIGSEGV or SIGABRT, or a non-zero exit)."""
     context = _context()
     receiving, sending = context.Pipe(duplex=False)
     process = context.Process(
@@ -485,17 +498,21 @@ async def _alone(step: str, source: str | bytes, fault: Optional[str], seconds: 
     )
     process.start()
     sending.close()
-    answer = None
-    ended_here = False
+    answer: Any = None
     try:
-        if await asyncio.to_thread(receiving.poll, max(0.0, seconds)):
+        if not await asyncio.to_thread(receiving.poll, max(0.0, seconds)):
+            able = image_metrics_compute.can_read_processor_seconds()
+            used = image_metrics_compute.processor_seconds(process.pid) if able else None
+            # A platform that gives the reading gives none of a process that has ended: it ended by itself just now, and
+            # its ending is read as any other's.
+            if not able or used is not None or not await asyncio.to_thread(receiving.poll, 5):
+                answer = 'limit', used
+                process.kill()
+        if answer is None:
             try:
                 answer = receiving.recv()
             except EOFError:  # it ended without answering
-                answer = None
-        else:
-            ended_here = True
-            process.kill()
+                pass
         await asyncio.to_thread(process.join, 30)
     finally:
         if process.is_alive():  # cancelled meanwhile: nothing goes on computing for a unit that is over
@@ -503,8 +520,6 @@ async def _alone(step: str, source: str | bytes, fault: Optional[str], seconds: 
         receiving.close()
     if answer is not None:
         return answer
-    if ended_here:
-        return 'ended', 'time'
     return 'ended', 'kill' if process.exitcode == -signal.SIGKILL else 'crash'
 
 
@@ -793,8 +808,8 @@ class _Unit:
         target: media_read.S3Object,
         until: float,
     ) -> dict:
-        """A suspect's object (10.10): opened and read within the unit's deadline; one whose read runs out is too large
-        (time) with its length, null where storage never gave it (10.13)."""
+        """A suspect's object (10.10): opened and read within the unit's deadline; one whose read runs out is short of
+        time (nothing of it was computed) with its length, null where storage never gave it (10.13)."""
         sample_id = sample['id']
         length: Optional[int] = None
         try:
@@ -809,7 +824,8 @@ class _Unit:
                     return judged
             got = await _by(self._read(sample_id, target, body), until)
         except _Deadline:
-            return {'kind': 'too_large', 'bytes': length, 'reason': 'time'}
+            self._say_limit(sample_id, 'its file was still being read, so there is no reading of its processor time')
+            return {'kind': 'short_of_time', 'bytes': length}
         if isinstance(got, dict):
             return got
         try:
@@ -848,9 +864,10 @@ class _Unit:
 
     async def _alone(self, sample: asyncpg.Record, source: str | bytes, length: int, until: float) -> dict:
         """A suspect (10.7): its header, then its computing, each in a process of its own. One that fails alone is
-        counted: a MemoryError or a kill this runner did not send is too large (memory), outlasting the unit's
-        deadline is too large (time), any other ending could not be decoded. Its size is the picture's pixels, or the
-        file's length where the header was what failed."""
+        counted: a MemoryError or a kill this runner did not send is too large (memory); outlasting the unit's
+        deadline is too large (time) where its computing used the time, judged against the whole of it whatever a slow
+        read had left, and short of time where it did not; any other ending could not be decoded. Its size is the
+        picture's pixels, or the file's length where the header was what failed."""
         size: dict[str, int] = {'bytes': length or _length(source)}
         for step in ('header', 'compute'):
             fault = _fault(sample['filepath']) if step == 'compute' else None
@@ -859,8 +876,17 @@ class _Unit:
                 return self._failed(sample, value)
             if status == 'memory' or (status == 'ended' and value == 'kill'):
                 return {'kind': 'too_large', **size, 'reason': 'memory'}
+            if status == 'limit':
+                no_reading = 'there is no reading of the processor time it used'
+                self._say_limit(
+                    sample['id'],
+                    no_reading if value is None else f'it had used {value:.2f} s of processor time',
+                )
+                if image_metrics_compute.used_its_time(value, unit_deadline()):
+                    return {'kind': 'too_large', **size, 'reason': 'time'}
+                return {'kind': 'short_of_time', **size}
             if status == 'ended':
-                return {'kind': 'too_large', **size, 'reason': 'time'} if value == 'time' else _unread('undecodable')
+                return _unread('undecodable')
             if step == 'header':
                 width, height = value
                 size = {'pixels': width * height}
@@ -868,6 +894,16 @@ class _Unit:
                 if judged is not None:
                     return judged
         return {'kind': 'computed', 'values': value}
+
+    def _say_limit(self, sample_id: int, said: str) -> None:
+        """The only record of what an image that reached its limit had used."""
+        logger.warning(
+            'Image metrics of dataset %s: sample %s reached its limit of %g s: %s',
+            self.dataset_id,
+            sample_id,
+            unit_deadline(),
+            said,
+        )
 
     @staticmethod
     def _failed(sample: asyncpg.Record, why: str) -> dict:
@@ -993,6 +1029,16 @@ def _empty_checkpoint() -> dict:
     }
 
 
+def _checkpoint(job: dict) -> dict:
+    """The run's checkpoint, a copy to go on from. One that an earlier version of this code made has no count and no
+    list of a kind added since (`short_of_time`): it gets them, empty."""
+    empty = _empty_checkpoint()
+    checkpoint = copy.deepcopy(job['checkpoint']) or empty
+    for part in ('counts', 'named'):
+        checkpoint[part] = {**empty[part], **checkpoint[part]}
+    return checkpoint
+
+
 def _count(checkpoint: dict, sample: asyncpg.Record, outcome: dict, other: list[str]) -> None:
     """One sample's kind in the checkpoint, and its entry in `named` while that kind has fewer than NAMED (the units
     go in id order, so these are the lowest ids)."""
@@ -1014,6 +1060,10 @@ def _count(checkpoint: dict, sample: asyncpg.Record, outcome: dict, other: list[
             # What it needed by itself and what was free at the look its wait ran out, with its pixels, or the
             # object's length where it waited for its bytes (10.6).
             entry.update({key: outcome[key] for key in ('needed', 'free', 'pixels', 'bytes') if key in outcome})
+        if kind == 'short_of_time':
+            # The picture's pixels, or the file's length where its header or its read was what ran out, null where
+            # storage never gave it.
+            entry.update({key: outcome[key] for key in ('pixels', 'bytes') if key in outcome})
         if kind == 'could_not_be_read':
             entry['cause'] = outcome['cause']
         named.append(entry)
@@ -1032,6 +1082,7 @@ def _result(job: dict, checkpoint: dict, ranges: str) -> dict:
         'not_an_image': counts['not_an_image'],
         'too_large': counts['too_large'],
         'short_of_memory': counts['short_of_memory'],
+        'short_of_time': counts['short_of_time'],
         'could_not_be_read': dict(checkpoint['causes']),
         'gone': max(0, total - found),
         'video_or_audio': job['args']['video_or_audio'],
@@ -1043,9 +1094,8 @@ def _result(job: dict, checkpoint: dict, ranges: str) -> dict:
 
 def _ended(job: dict, checkpoint: dict, ranges: str) -> StepResult:
     result = _result(job, checkpoint, ranges)
-    left = sum(result[kind] for kind in ('holds_something_else', 'not_an_image', 'too_large', 'short_of_memory')) + sum(
-        result['could_not_be_read'].values(),
-    )
+    kinds = ('holds_something_else', 'not_an_image', 'too_large', 'short_of_memory', 'short_of_time')
+    left = sum(result[kind] for kind in kinds) + sum(result['could_not_be_read'].values())
     total = max(job['args']['total'], checkpoint['examined'])
     return StepResult(
         checkpoint=checkpoint,
@@ -1207,7 +1257,7 @@ async def _suspects_unit(
                     wait = outcome
                     left.append(sample['id'])
                     continue
-                if outcome['kind'] == 'too_large' and outcome['reason'] == 'time' and computed_alone:
+                if (outcome['kind'] == 'short_of_time' or outcome.get('reason') == 'time') and computed_alone:
                     left.append(sample['id'])  # it had less than the whole unit: named again
                     continue
                 computed_alone = True
@@ -1605,7 +1655,7 @@ def _remove_unit_files(job_id: Any) -> None:
 def handler(pool: Any):
     async def step(job: dict) -> StepResult:
         dataset_id, args = job['dataset_id'], job['args']
-        checkpoint = copy.deepcopy(job['checkpoint']) or _empty_checkpoint()
+        checkpoint = _checkpoint(job)
         if 'statistics' in checkpoint:
             return await _statistics_step(pool, job, checkpoint)
         recompute = bool(args.get('recompute'))

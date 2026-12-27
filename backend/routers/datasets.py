@@ -14,7 +14,20 @@ import uuid
 from contextlib import asynccontextmanager, suppress
 from fractions import Fraction
 from functools import partial
-from typing import Any, Awaitable, Callable, Collection, Deque, Dict, List, Literal, NamedTuple, Optional, cast
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    ClassVar,
+    Collection,
+    Deque,
+    Dict,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    cast,
+)
 
 import anyio
 import asyncpg
@@ -117,14 +130,15 @@ from ..access import (
 from ..api_errors import CodedHTTPException
 from ..assistant import guard as assistant_guard
 from ..assistant.rule import NEW_DATASET_CLOSED_SQL
+from ..coordinates import scale_tiles
 from ..database import db
 from ..dataset_creation import blockers_message, creation_blockers, refusal_message
 from ..diskspace import INGEST_ROW_BYTES, require_free_space
 from ..fields_digest import digest_and_marker
 from ..models import Dataset, Sample
-from ..request_limits import guest_heavy
+from ..request_limits import ON_A_MAP, guest_heavy
 from ..security import private_guest, production
-from ..validation import clean_name, clean_tags
+from ..validation import KnownKeys, clean_name, clean_tags
 from .auth import get_current_user, get_optional_user, require_role
 from .embeddings import _validate_field_name as is_embedding_field_name
 from .embeddings import validate_embedding_dims
@@ -5106,7 +5120,7 @@ _HOLD_WITH_VALUE = {'=', 'in', 'contains', 'is_not_null', 'exists', 'match_eleme
 _RANGE_OPS = {'<', '<=', '>', '>='}
 # The operators a condition is complete without a value for: whether the row has one, whether its list is empty, and the
 # objects with no image (of every kind, when it names none). Every other operator needs a value, and so does one added
-# later until it is named here: a bulk delete by a condition that lacks it is refused (bulk_jobs._require_complete).
+# later until it is named here: a bulk edit or delete by a condition that lacks it is refused (bulk_jobs._incomplete).
 COMPLETE_WITHOUT_VALUE = frozenset({*assistant_guard.PRESENCE, *negation.EMPTINESS, unlinked_objects.OPERATOR})
 
 
@@ -5250,21 +5264,85 @@ def _elements_sql(field: str) -> str:
     return _list_sql(f"{source}->'{key}'")
 
 
+def _point_on_map_sql(
+    field: str,
+    id_col: str,
+    args: List[Any],
+    arg_idx: int,
+    *,
+    match: Optional[str] = None,
+    box: Optional[str] = None,
+    test: Optional[str] = None,
+) -> tuple[str, int]:
+    """The row (its id column `id_col`) has a point on the field's embedding map for which `box` and `test` hold: the
+    one place that writes this condition, for every filter that asks something of a map's points.
+
+    All three are SQL about the point, a row of embedding_coordinates named `ep`. `test` is what decides, as it comes
+    (an outline's ST_Contains). `box` is what an index and the statistics can answer (ranges of ep.x and ep.y,
+    `ep.x3 IS NOT NULL`). `match` says which points are the map's, where the caller has its own way to say it (its
+    parameters already in `args`), and may say all that is asked of them, as a 3D region's does (region_points_sql);
+    without it, _lasso_field_match does.
+
+    The condition ends with a mark, ON_A_MAP, by which the connection plans the whole statement without PostgreSQL's
+    Materialize step (request_limits.planned_for_a_map, which says why). The mark goes wherever the text goes, so no
+    caller has to know: a condition on a map's points written anywhere else has no mark, and is planned as it was."""
+    if match is None:
+        match, arg_idx = _lasso_field_match(field, args, arg_idx)
+    asked = " AND ".join(part for part in (match, box, test) if part is not None)
+    return (
+        f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {id_col} AND {asked} {ON_A_MAP})"
+    ), arg_idx
+
+
 def _points_sql(field: str, id_col: str, args: List[Any], arg_idx: int) -> tuple[str, int]:
     """The row (its id column `id_col`) has a point on the field's embedding map: what an excluded lasso, and a NOT
     around a lasso, need (backend/negation.py)."""
-    match, arg_idx = _lasso_field_match(field, args, arg_idx)
-    return f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {id_col} AND {match})", arg_idx
+    return _point_on_map_sql(field, id_col, args, arg_idx)
+
+
+def _region_field_match(field: str, args: List[Any], arg_idx: int, row: str = 'ep') -> tuple[str, int]:
+    """The test of an embedding_coordinates row for the map of a 3D region: a patch-scale field's tiles exactly
+    (coordinates.scale_tiles), any other field by its name. A name that looks like a scale's and is none with a 3D
+    layout (a grid larger than any real one, a line break after it) is refused, at no cost.
+
+    A scale's tiles are told by their names: a pattern would give `clip_patch_1x1` the tiles of `clip_patch_1x16`,
+    since its `_` stands for any letter. The pattern beside the names is for the planner alone. Statistics that have
+    not seen these names (a scale just uploaded, another model's beside it) take `= ANY(names)` for one row of the
+    table and plan the whole statement around that: for 10,000 images of 4x4 beside a dataset of 200,000, a region's
+    count, its page and a bulk job's unit were stopped at 20 seconds. For a pattern the planner has a guess it can
+    live with (the lasso's own, _lasso_field_match), and COALESCE keeps the names out of the guess while they still
+    decide: 0.15 seconds at most for the same statements."""
+    tiles = scale_tiles(field)
+    if tiles is not None:
+        args.extend([f'{field}_%', tiles])
+        names = f"COALESCE({row}.field_name = ANY(${arg_idx + 1}::text[]), FALSE)"
+        return f"{row}.field_name LIKE ${arg_idx} AND {names}", arg_idx + 2
+    if _PATCH_FIELD.search(field):
+        raise HTTPException(status_code=400, detail="embedding_region_3d: no patch scale has that name")
+    args.append(field)
+    return f"{row}.field_name = ${arg_idx}", arg_idx + 1
+
+
+def region_points_sql(
+    field: str,
+    cuts: list[tuple[list[float], list[tuple[float, float]]]],
+    args: List[Any],
+    arg_idx: int,
+    row: str = 'ep',
+) -> tuple[str, int]:
+    """The test of an embedding_coordinates row for a 3D region (_region_3d_cuts, one cut at least): a point of the
+    field's map with a 3D place that is inside every cut. The one test of it, for the region filter and for
+    /select-region."""
+    match, arg_idx = _region_field_match(field, args, arg_idx, row)
+    inside = " AND ".join(_cut_3d_sql(matrix, outline, row) for matrix, outline in cuts)
+    return f"{match} AND {row}.x3 IS NOT NULL AND {inside}", arg_idx
 
 
 def _places3_sql(field: str, id_col: str, args: List[Any], arg_idx: int) -> tuple[str, int]:
     """The row (its id column `id_col`) has a place in the field's 3D layout: what a NOT around a region of that layout
     needs (backend/negation.py)."""
-    args.append(field)
-    return (
-        f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {id_col} "
-        f"AND ep.field_name = ${arg_idx} AND ep.x3 IS NOT NULL)"
-    ), arg_idx + 1
+    match, arg_idx = _region_field_match(field, args, arg_idx)
+    return _point_on_map_sql(field, id_col, args, arg_idx, match=match, box="ep.x3 IS NOT NULL")
 
 
 _REGION_3D_SHAPE = (
@@ -5313,8 +5391,8 @@ def _region_3d_cuts(value: Any) -> list[tuple[list[float], list[tuple[float, flo
     return cuts
 
 
-def _cut_3d_sql(matrix: list[float], outline: list[tuple[float, float]]) -> str:
-    """The test of an embedding_coordinates row (`ep`, with a 3D place) for one cut of a 3D region: the view draws the
+def _cut_3d_sql(matrix: list[float], outline: list[tuple[float, float]], row: str) -> str:
+    """The test of an embedding_coordinates row (`row`, with a 3D place) for one cut of a 3D region: the view draws the
     point (in front of the camera, between its near and far planes) and its place on the screen is inside the lasso.
 
     `matrix` takes the stored place (x3, y3, z3, 1) to the view's clip space, column after column as WebGL has it;
@@ -5323,9 +5401,9 @@ def _cut_3d_sql(matrix: list[float], outline: list[tuple[float, float]]) -> str:
     division for the outline's own test is by a distance the first test found above 0 (NULLIF, as SQL promises no
     order of evaluation)."""
 
-    def clip(row: int) -> str:
+    def clip(i: int) -> str:
         m = matrix
-        return f"(({m[row]!r}) * ep.x3 + ({m[4 + row]!r}) * ep.y3 + ({m[8 + row]!r}) * ep.z3 + ({m[12 + row]!r}))"
+        return f"(({m[i]!r}) * {row}.x3 + ({m[4 + i]!r}) * {row}.y3 + ({m[8 + i]!r}) * {row}.z3 + ({m[12 + i]!r}))"
 
     cx, cy, cz, cw = clip(0), clip(1), clip(2), clip(3)
     ring = outline if outline[0] == outline[-1] else [*outline, outline[0]]
@@ -6252,6 +6330,12 @@ def field_value_source(
         sql = compiled(compile_pairs)
         parts.append(f"SELECT {value} AS val FROM samples WHERE dataset_id = $1 AND {sql}{has}")
     elif partner:
+        # With nothing filtered, the one statement that can read more since migration 0050: the index of an image's
+        # objects knows no dataset, so where the planner goes along it, it reads the objects of the other datasets too,
+        # and the cost grows with them. The worst seen, in a dataset the statistics know: 100,000 images with an object
+        # each, beside 800,000 objects of another dataset: 1,100,000 rows for 300,000, 26,114 blocks for 7,122, 166 ms
+        # for 89 (in memory, without parallel workers). Mostly it reads the same, or less. In a dataset the statistics
+        # have not seen, the whole of it is read for each image, as before 0050.
         sql = compiled(compile_view(None if own else view.kind))
         parts.append(
             f"SELECT {value} AS val FROM samples WHERE dataset_id = $1 AND samples.media_type <> 'object'{has} "
@@ -6484,7 +6568,7 @@ def _compile_filter_node(
         # table. The dataset id comes from the explicit param OR, for callers that don't thread
         # it (field-stats, map, selection_token), args[0] — every dataset-scoped query seeds args
         # with [dataset_id], so args[0] is reliably it. Without either, an image's objects are
-        # found by its own dataset_id, still one probe of (dataset_id, parent_id).
+        # found by its own dataset_id, still one probe by parent_id.
         # Paired (cg_self with has_matching_object or parent_matches, the page's wrapping), they are read together by
         # backend/grain_reading.py, above. Standing alone, each reads its sub-filter on one row, by the same rule as any
         # filter (a negation needs a value, backend/negation.py): cg_self on the current row, has_matching_object on an
@@ -6515,7 +6599,7 @@ def _compile_filter_node(
             # The link is samples.parent_id (0029): an object's image, NULL unless its metadata.parent_id names a
             # non-object of its dataset. Each operator is one EXISTS keyed on it, which the planner runs either
             # as a hashed set built once (when it expects few partners) or as one index probe per row:
-            # (dataset_id, parent_id) from an image, the (dataset_id, id) key from an object. Neither re-scans
+            # by parent_id from an image, by id from an object. Neither re-scans
             # the table per row, as `IN (subquery)` / EXISTS on the JSON expression they read until 0029 did
             # (30-55 s), nor searches a whole array per row, as `= ANY(ARRAY(subquery))` did for every row a
             # count visits. Every unlinked row is FALSE, where the JSON read gave FALSE or NULL: the same rows,
@@ -6568,7 +6652,7 @@ def _compile_filter_node(
             )
             # A sub-filter within an id list (a selection, a search's results) matches only images of that list, so
             # the object's image must be one of those ids. Said again on the row, `parent_id = ANY(ids)` lets the
-            # planner find those objects by idx_samples_dataset_parent, and the grid's `id in ids OR ...` by two
+            # planner find those objects by idx_samples_image_objects, and the grid's `id in ids OR ...` by two
             # index scans. EXISTS alone is a condition on every object of the dataset, which the planner costs as
             # one probe per object (cost 1.2M on a 37,000-object copy): past jit_inline_above_cost, so each count and
             # page was JIT-compiled, 0.2 to 0.3 s for a 15 ms scan (measured). The rows are the same and never
@@ -7081,30 +7165,29 @@ def _compile_filter_node(
             layout = node.get('layout_id')
             if layout is not None and (not isinstance(layout, str) or len(layout) > 64):
                 raise HTTPException(status_code=400, detail="embedding_polygon layout_id must be a string or null")
-            field_match, arg_idx = _lasso_field_match(field, args, arg_idx)
-            in_polygon = (
-                f"ep.x BETWEEN {min(xs)} AND {max(xs)} AND ep.y BETWEEN {min(ys)} AND {max(ys)} "  # bbox pre-filter (index)  # noqa: E501
-                f"AND ST_Contains(ST_GeomFromText('{wkt}', 0), ST_SetSRID(ST_MakePoint(ep.x, ep.y), 0))"
-            )
+            # bbox pre-filter (index), then the outline itself.
+            box = f"ep.x BETWEEN {min(xs)} AND {max(xs)} AND ep.y BETWEEN {min(ys)} AND {max(ys)}"
+            in_outline = f"ST_Contains(ST_GeomFromText('{wkt}', 0), ST_SetSRID(ST_MakePoint(ep.x, ep.y), 0))"
+            if op == 'embedding_polygon_exclude' and not _PATCH_FIELD.search(field):
+                # Exclude is the NOT of the lasso (backend/negation.py): a sample with a point on this map, none of
+                # its points inside (as geo_polygon_exclude needs a location). A whole-image or object field has one
+                # point per sample (the table's key is the sample and the field), so that is one probe: its point,
+                # outside the polygon. A patch-scale field has a point per tile: one of them, and none inside (below).
+                return _point_on_map_sql(field, outer_id, args, arg_idx, test=f"NOT ({box} AND {in_outline})")
             # Match samples whose embedding point for `field` is inside the polygon. This
             # operator matches only rows that CARRY the field (objects for clip_obj, images
             # for clip_img/patch); cross-grain linking (object<->image) is applied uniformly
             # one level up by withGrain's parent_matches/has_matching_object wrappers, so it
             # is NOT duplicated here.
-            inside = (
-                f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {outer_id} "
-                f"AND {field_match} AND ep.x IS NOT NULL AND {in_polygon})"
+            inside, arg_idx = _point_on_map_sql(
+                field,
+                outer_id,
+                args,
+                arg_idx,
+                box=f"ep.x IS NOT NULL AND {box}",
+                test=in_outline,
             )
             if op == 'embedding_polygon_exclude':
-                # Exclude is the NOT of the lasso (backend/negation.py): a sample with a point on this map, none of
-                # its points inside (as geo_polygon_exclude needs a location). A whole-image or object field has one
-                # point per sample (the table's key is the sample and the field), so that is one probe: its point,
-                # outside the polygon. A patch-scale field has a point per tile: one of them, and none inside.
-                if not _PATCH_FIELD.search(field):
-                    return (
-                        f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {outer_id} "
-                        f"AND {field_match} AND NOT ({in_polygon}))"
-                    ), arg_idx
                 has_point, arg_idx = _points_sql(field, outer_id, args, arg_idx)
                 return f"({has_point} AND NOT {inside})", arg_idx
             return inside, arg_idx
@@ -7116,11 +7199,12 @@ def _compile_filter_node(
             # lasso goes through the whole depth of the cloud, and each further one, drawn from another side, narrows
             # the region. Applied here, on every point of the map, so a region drawn on a sampled scatter takes the
             # points that were not drawn too. One read of the map's rows whatever the number of cuts: a row is given
-            # to a cut only when the cuts before it took it.
-            if _PATCH_FIELD.search(field):
+            # to a cut only when the cuts before it took it. A patch scale has a point per tile, and any one of them
+            # inside takes the sample.
+            if _PATCH_TILE.fullmatch(field):
                 raise HTTPException(
                     status_code=400,
-                    detail="embedding_region_3d is for a whole-image map: a patch scale has no 3D layout",
+                    detail="embedding_region_3d is for a patch scale or a whole-image field, not one tile of a scale",
                 )
             # The 3D layout it was drawn on (`layout3_id`, from the scatter) is the app's to compare with the map's
             # current one, to warn when the 3D layout was made again since: it never changes what is selected.
@@ -7131,12 +7215,8 @@ def _compile_filter_node(
             if not cuts:
                 return "FALSE", arg_idx
             outer_id = field_mapping['id'] if (field_mapping and 'id' in field_mapping) else 'samples.id'
-            args.append(field)
-            inside = " AND ".join(_cut_3d_sql(matrix, outline) for matrix, outline in cuts)
-            return (
-                f"EXISTS (SELECT 1 FROM embedding_coordinates ep WHERE ep.sample_id = {outer_id} "
-                f"AND ep.field_name = ${arg_idx} AND ep.x3 IS NOT NULL AND {inside})"
-            ), arg_idx + 1
+            inside, arg_idx = region_points_sql(field, cuts, args, arg_idx)
+            return _point_on_map_sql(field, outer_id, args, arg_idx, match=inside)
 
         else:
             # A field leaf with an unrecognized operator must not silently match
@@ -7312,6 +7392,11 @@ async def create_selection_token(
 
 
 async def _selection_token(id: int, request: SelectionTokenRequest) -> Dict[str, Any]:
+    from ..bulk_jobs import selection_tokens
+
+    # Whether each condition has a value is not asked: Select All takes what the page's grid shows, where a card that is
+    # not filled in yet narrows nothing.
+    selections = selection_tokens(request.filters)
     conditions = ["dataset_id = $1"]
     args: list = [id]
     if request.filters:
@@ -7336,6 +7421,11 @@ async def _selection_token(id: int, request: SelectionTokenRequest) -> Dict[str,
                 f"INSERT INTO region_selections (token, sample_id) SELECT '{token}', id FROM samples WHERE {where}",
                 *args,
             )
+            # A selection in the filter that has expired selects nothing, and a NOT of it every sample: refused, as a
+            # bulk edit by the filter is. After the read: alive now, they were alive when it read them. In its
+            # transaction: a refusal takes the new token's rows back.
+            for named in selections:
+                await _require_live_selection(named, conn)
     count = int(status.split()[-1]) if status else 0
     return {"token": token, "count": count}
 
@@ -9313,14 +9403,15 @@ async def delete_sample(id: int, sample_id: int, user: dict = Depends(require_le
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True, wait=False)
             # Deleting an image deletes its objects (0030). They go first, here, so they are counted and their fields
-            # reach the caches; the key would delete them with the image anyway.
+            # reach the caches; the key would delete them with the image anyway. Both are found by the id alone, the
+            # dataset compared where no index answers it (backend/db/schema.sql, samples_set_parent).
             objects = await conn.fetch(
-                'DELETE FROM samples WHERE dataset_id = $2 AND parent_id = $1 RETURNING metadata',
+                'DELETE FROM samples WHERE parent_id = $1 AND (dataset_id = $2) IS TRUE RETURNING metadata',
                 sample_id,
                 id,
             )
             removed = await conn.fetchrow(
-                'DELETE FROM samples WHERE id = $1 AND dataset_id = $2 RETURNING metadata',
+                'DELETE FROM samples WHERE id = $1 AND (dataset_id = $2) IS TRUE RETURNING metadata',
                 sample_id,
                 id,
             )
@@ -9635,13 +9726,33 @@ async def _update_local_fields(
     return {"message": "Sample updated", "sample_id": sample_id}
 
 
-class BulkTargetRequest(BaseModel):
+class BulkTargetRequest(KnownKeys):
+    undone: ClassVar[str] = 'deleted'  # a bulk delete's, and a delete of a field's vectors
+
     sample_ids: List[int] = []
     selection_token: Optional[str] = None
     excluded_ids: List[int] = []
     filters: Optional[Dict[str, Any]] = None
     # Force a job even for a small selection (SDK wait=False).
     background: bool = False
+
+    @field_validator('selection_token')
+    @classmethod
+    def _names_a_selection(cls, token: Optional[str]) -> Optional[str]:
+        """The empty text is a token that came out empty, not "no token" (null): read so, the request's other keys alone
+        would say what is changed."""
+        if token == '':
+            raise HTTPException(
+                status_code=400,
+                detail=f'The selection_token is empty, so nothing is {cls.undone}. Send the token of a selection, or '
+                'leave the key out',
+            )
+        return token
+
+    def ids_to_change(self) -> List[int]:
+        """The ids sent, less those spared: for an edit made in the request (a job leaves them out itself)."""
+        spared = set(self.excluded_ids)
+        return [sample_id for sample_id in self.sample_ids if sample_id not in spared]
 
 
 async def _bulk_response(id, user, operation, payload):
@@ -9757,9 +9868,9 @@ async def delete_unlinked_objects(
     user: dict = Depends(require_level('edit')),
 ):
     """Delete the object samples with no image of the kinds named (by default only those whose image is gone), as a
-    bulk delete of their filter: resumable units, logged for followers and statistics like any delete, each unit
-    deleting only what still matches. Never automatic. The objects are linked first, so one whose image is there is
-    never deleted. Refused on a mirror: its objects change only through its sync."""
+    bulk delete of their filter: resumable units, logged for followers and statistics like any delete, deleting what
+    matched when the job began and still has no image. Never automatic. The objects are linked first, so one whose
+    image is there is never deleted. Refused on a mirror: its objects change only through its sync."""
     if not request.kinds:
         raise HTTPException(status_code=400, detail=f'Name the kinds to delete: {", ".join(unlinked_objects.KINDS)}')
     try:
@@ -9798,8 +9909,9 @@ async def bulk_delete_embeddings(
     """Delete one embedding field's vectors for a captured target, as a resumable bulk job.
 
     The target is the one bulk sample deletion takes: ``sample_ids``, a ``selection_token`` or ``filters``
-    (``{}`` for every sample of the dataset). Samples and their metadata are untouched. Re-uploading vectors
-    of the field's dimension afterwards is accepted and they are queued for map projection.
+    (``{}`` for every sample of the dataset), less ``excluded_ids``; any other filter must be complete, as a bulk
+    delete's. Samples and their metadata are untouched. Re-uploading vectors of the field's dimension afterwards is
+    accepted and they are queued for map projection.
 
     Nothing else changes, also when every vector of the field is deleted: the dataset's map state and map point
     counts for the field stay. If the field is refilled by a different model under the same name, re-fit the
@@ -9813,6 +9925,8 @@ async def bulk_delete_embeddings(
 
 
 class BulkTagRequest(BulkTargetRequest):
+    undone: ClassVar[str] = 'changed'
+
     sample_ids: List[int] = []
     # Tag by a selection token (from /selection_token) instead of an id list, so a huge
     # Select-All never ships millions of ids. excluded_ids are samples to skip within the
@@ -9826,17 +9940,21 @@ class BulkTagRequest(BulkTargetRequest):
 
 def _bulk_target_predicate(request: BulkTagRequest, dataset_id: int, *, start_index: int = 2) -> tuple[str, list]:
     """WHERE predicate (by default reserving $1 for the tag value) selecting rows to tag, plus its
-    trailing args. Token mode resolves the set server-side via region_selections (dataset-
-    scoped at token creation; the dataset_id guard is defense-in-depth); id-list mode uses
-    ANY($sample_ids)."""
+    trailing args: all that the request says of them but its filter. Token mode resolves the set
+    server-side via region_selections (dataset-scoped at token creation; the dataset_id guard is
+    defense-in-depth), within the ids sent with it, if any; id-list mode uses ANY($sample_ids);
+    a filter alone leaves the whole dataset. Each less excluded_ids."""
     if request.selection_token:
+        within, ids = (f" AND id = ANY(${start_index + 3})", [request.sample_ids]) if request.sample_ids else ("", [])
         return (
             f"id IN (SELECT sample_id FROM region_selections WHERE token = ${start_index} "
             "AND created_at > statement_timestamp() - interval '2 hours') "
-            f"AND dataset_id = ${start_index + 1} AND NOT (id = ANY(${start_index + 2}))",
-            [request.selection_token, dataset_id, request.excluded_ids],
+            f"AND dataset_id = ${start_index + 1} AND NOT (id = ANY(${start_index + 2})){within}",
+            [request.selection_token, dataset_id, request.excluded_ids, *ids],
         )
-    return (f"id = ANY(${start_index}) AND dataset_id = ${start_index + 1}", [request.sample_ids, dataset_id])
+    if request.sample_ids or request.filters is None:
+        return (f"id = ANY(${start_index}) AND dataset_id = ${start_index + 1}", [request.ids_to_change(), dataset_id])
+    return (f"dataset_id = ${start_index} AND NOT (id = ANY(${start_index + 1}))", [dataset_id, request.excluded_ids])
 
 
 async def _require_live_selection(token: Optional[str], source=None) -> None:
@@ -9871,7 +9989,9 @@ async def _bulk_tag_level(
 
 @router.post("/datasets/{id}/samples/bulk-tag", dependencies=[Depends(require_dataset_access)])
 async def bulk_tag_samples(id: int, request: BulkTagRequest, user: dict = Depends(_bulk_tag_level)):
-    """Bulk add/remove values from any array field (tags, inferred_tags, etc.)."""
+    """Bulk add/remove values from any array field (tags, inferred_tags, etc.) of a target's samples: `sample_ids`, a
+    `selection_token` or `filters`, each within the others sent with it, less `excluded_ids`. `filters: {}` is every
+    sample; any other filter must be complete, as a bulk delete's, or it is refused (400) and nothing is changed."""
     return await tag_samples(id, request, user)
 
 
@@ -10055,7 +10175,7 @@ async def _tag_local(id: int, request: BulkTagRequest, user: dict) -> Any:
                WHERE dataset_id = $1 AND id = ANY($2::int[])
                  AND (NOT COALESCE(local_tags, '{}') @> $3::text[] OR local_tags && $4::text[])""",
             id,
-            request.sample_ids,
+            request.ids_to_change(),
             request.add_tags,
             request.remove_tags,
         )
@@ -10065,7 +10185,9 @@ async def _tag_local(id: int, request: BulkTagRequest, user: dict) -> Any:
     return {"updated_count": updated, "message": f"Updated {LOCAL_TAGS} for {updated} samples"}
 
 
-class BulkSetUpdate(BaseModel):
+class BulkSetUpdate(KnownKeys):
+    called: ClassVar[str] = 'An item of updates'
+
     _metadata = field_validator('metadata')(_metadata_with_local)
 
     sample_id: int
@@ -10073,6 +10195,8 @@ class BulkSetUpdate(BaseModel):
 
 
 class BulkSetRequest(BulkTargetRequest):
+    undone: ClassVar[str] = 'changed'
+
     _metadata = field_validator('metadata')(_metadata_with_local)
 
     sample_ids: List[int] = []
@@ -10101,14 +10225,21 @@ async def bulk_set_metadata(id: int, request: BulkSetRequest, user: dict = Depen
       - per sample: `updates=[{sample_id, metadata}, ...]` merges each sample
         with its own patch (used for per-sample scores like uniqueness).
 
+    The same value also goes to a target of `filters` or a `selection_token`, and `excluded_ids` are left out of any.
+    `filters: {}` is every sample; any other filter must be complete, as a bulk delete's, or it is refused (400) and
+    nothing is changed.
+
     On a mirror, `@local.<name>` keys write this server's own fields (docs/FOLLOWERS.md), never mixed with the
     primary's in one request.
     """
     local = await _bulk_set_local(id, request, user)
     if local is not None:
         return local
-    patches = {update.sample_id: update.metadata for update in request.updates} if request.updates is not None else None
-    sample_ids = list(patches) if patches is not None else request.sample_ids
+    patches: Optional[Dict[int, Dict[str, Any]]] = None
+    if request.updates is not None:
+        spared = set(request.excluded_ids)
+        patches = {update.sample_id: update.metadata for update in request.updates if update.sample_id not in spared}
+    sample_ids = list(patches) if patches is not None else request.ids_to_change()
     if sample_ids:
         # Refuse the complete explicit request before allocating job targets; queued
         # writes also recheck capacity per chunk when the runner executes them.
@@ -10186,7 +10317,8 @@ async def _bulk_set_local(id: int, request: BulkSetRequest, user: dict) -> Any:
     patches: Optional[Dict[int, Dict[str, Any]]] = None
     if request.updates is not None:
         parts = {update.sample_id: local_writes.split_metadata(update.metadata, None) for update in request.updates}
-        patches = {sample_id: part[0] for sample_id, part in parts.items()}
+        spared = set(request.excluded_ids)
+        patches = {sample_id: part[0] for sample_id, part in parts.items() if sample_id not in spared}
         mixed = any(part[2] for part in parts.values())
         named = any(part[0] for part in parts.values())
     else:
@@ -10201,7 +10333,7 @@ async def _bulk_set_local(id: int, request: BulkSetRequest, user: dict) -> Any:
     if mixed:
         raise HTTPException(status_code=409, detail=local_writes.MIXED)
     await local_writes.require_mirror(db, id)
-    sample_ids = list(patches) if patches is not None else request.sample_ids
+    sample_ids = list(patches) if patches is not None else request.ids_to_change()
     if sample_ids:
         async with db.pool.acquire() as conn:
             await require_free_space(

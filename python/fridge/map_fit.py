@@ -126,6 +126,7 @@ def main(argv=None):
     # umap-learn imports TensorFlow for its optional parametric model when it is installed: ~1 GB of
     # RSS and seconds of start-up inside the memory cap, for nothing a re-fit uses.
     sys.modules.setdefault("tensorflow", None)  # type: ignore[arg-type]
+    from . import exact_neighbours
     from .core.dataset import (
         MINIMUM_FIT_POINTS,
         _auto_fit_sample_size,
@@ -169,7 +170,9 @@ def main(argv=None):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         timings: dict = {}
-        reducer, coords = fit_reducer(vectors, fit_size, timings=timings)
+        # Not on a graphics card: the allowance this process runs under is reckoned for the fit alone.
+        with exact_neighbours.by_the_index():
+            reducer, coords = fit_reducer(vectors, fit_size, timings=timings)
     fitted = time.monotonic()
     coords = np.asarray(coords, dtype=np.float32)
     if coords.shape != (total, 2) or not np.isfinite(coords).all():
