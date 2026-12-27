@@ -97,6 +97,13 @@ test.beforeEach(async ({ page }) => {
     });
 });
 
+// A test's body ends when it has seen what it waited for, and a request that one of its routes is answering then (the
+// map read once more, a look-up on its way) has nobody left to answer it: the handler's own fetch would fail the test
+// after its end ("route.fetch: Test ended"). So the routes are taken off first, as Playwright's message says.
+test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
 // ---- the picture ----
 
 const near = (colour: number[], wanted: number[]) => colour.every((channel, i) => Math.abs(channel - wanted[i]) <= 3);
