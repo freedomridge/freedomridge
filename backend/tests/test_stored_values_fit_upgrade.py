@@ -187,10 +187,13 @@ def test_the_upgrade_pages_queries_say_what_the_repair_will_do_and_where_the_str
 
 def test_the_migration_makes_every_function_it_calls_as_schema_sql_has_it_and_the_launcher_runs_the_same_runner():
     """The runner applies functions.sql only after the migrations, so coming from 3.0.0 the functions 0046 calls exist
-    only if it makes them, with schema.sql's bodies. The launcher migrates with the same runner, in the same order."""
-    from backend.schema_check import expected_functions
+    only if it makes them, with schema.sql's bodies. A released migration's file is not rewritten, but a later one may
+    define a function anew, as 0050 does the repair: that function has schema.sql's body in the last migration that
+    defines it, and the others in 0046. The launcher migrates with the same runner, in the same order."""
+    from backend.schema_check import expected_functions, migration_files
 
-    made = expected_functions((ROOT / 'backend/db/migrations/0046_stored_values_fit.sql').read_text())
+    migrations = ROOT / 'backend/db/migrations'
+    made = expected_functions((migrations / '0046_stored_values_fit.sql').read_text())
     assert set(made) == {
         'repair_stored_values',
         'stored_value_converted',
@@ -201,7 +204,10 @@ def test_the_migration_makes_every_function_it_calls_as_schema_sql_has_it_and_th
         'stored_value_shortest',
         'stored_value_skipped_keys',
     }
+    last: dict[str, str] = {}
+    for file in migration_files():
+        last.update(expected_functions((migrations / file).read_text()))
     schema = expected_functions()
-    assert {name: schema[name] for name in made} == made
+    assert {name: schema[name] for name in made} == {**made, 'repair_stored_values': last['repair_stored_values']}
     launcher = (ROOT / 'launcher/bin/freedomridge.js').read_text()
     assert "'bash', 'scripts/apply_migrations.sh', '--database-url-env'" in launcher

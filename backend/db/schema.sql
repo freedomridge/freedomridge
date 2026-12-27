@@ -338,6 +338,23 @@ CREATE INDEX IF NOT EXISTS idx_samples_dataset_id ON samples(dataset_id);
 -- Unique so embeddings' FK can name the dataset along with the sample (0021).
 CREATE UNIQUE INDEX IF NOT EXISTS idx_samples_dataset_id_id ON samples(dataset_id, id);
 
+-- The next samples of a dataset in id order, after one id and up to another: how a bulk job walks over its candidates.
+-- It goes along the index above and reads what it returns, whatever the statistics and the planner's costs say. The
+-- bounds and the order are the pair's: only that index has them whole, and one that begins with the dataset has the
+-- bounds in part and not the order.
+-- Sorting is off so that the second is no way to go: allowed, it reads the whole dataset and sorts it for each call, and
+-- the planner chose it for a dataset it had not seen, and for one that is nearly all of the table.
+-- Its order is relied on: the call (backend/bulk_jobs.py, _candidates) has no ORDER BY of its own and takes the last id
+-- for as far as the job has looked. So the ORDER BY stays inside, and so does a SET clause: with one, PostgreSQL never
+-- takes the function into the statement around it, and its rows come out as it made them.
+CREATE OR REPLACE FUNCTION next_sample_ids(target_dataset INTEGER, after_id INTEGER, last_id INTEGER, how_many INTEGER)
+RETURNS SETOF INTEGER LANGUAGE sql STABLE
+SET enable_sort = off SET enable_incremental_sort = off AS $$
+    SELECT id FROM samples
+    WHERE ROW(dataset_id, id) > ROW(target_dataset, after_id) AND ROW(dataset_id, id) <= ROW(target_dataset, last_id)
+    ORDER BY dataset_id, id LIMIT how_many
+$$;
+
 -- Embeddings table for vector storage
 -- Patch embeddings use field_name convention: "clip_patch_4x4_r0c0"
 -- This avoids schema changes and works with the existing unique constraint.
@@ -377,17 +394,23 @@ CREATE INDEX IF NOT EXISTS idx_samples_dataset_media_type ON samples(dataset_id,
 -- waiting for an image (0029). An id is never 0, so a value of zeros only trims to '' and matches nothing.
 CREATE INDEX IF NOT EXISTS idx_samples_parent_id ON samples ((ltrim(metadata ->> 'parent_id', '0')))
     WHERE media_type = 'object';
--- An image's objects, by the parent_id column (0029).
-CREATE INDEX IF NOT EXISTS idx_samples_dataset_parent ON samples (dataset_id, parent_id);
+-- An image's objects, by the image's id alone (0050): the index of the parent key below, and of every statement that
+-- has the images' ids. Only rows with an image have an entry. A statement with no image's id finds a dataset's objects
+-- by their kind (idx_samples_dataset_media_type).
+CREATE INDEX IF NOT EXISTS idx_samples_image_objects ON samples (parent_id) WHERE parent_id IS NOT NULL;
 -- The objects with no image, by dataset (0029): nearly empty, so counting and listing them costs nothing.
 CREATE INDEX IF NOT EXISTS idx_samples_unlinked_objects ON samples (dataset_id)
     WHERE media_type = 'object' AND parent_id IS NULL;
 -- Deleting an image deletes its objects (0030), whatever deletes it: the app's own paths delete them first, to count
--- them and keep the field caches right. The key names the image's dataset too, through the unique (dataset_id, id),
--- and the cascade finds the objects by idx_samples_dataset_parent. A NULL parent_id is never checked.
+-- them and keep the field caches right. The key names the image by its id alone (0050), so each of its lookups has one
+-- index to go to, whatever the planner knows of the dataset: the primary key for an object's image, and
+-- idx_samples_image_objects for an image's objects. With the dataset beside the id (until 0050) it could take any index
+-- that starts with the dataset, and did in a dataset the statistics had not seen: it then read the whole dataset for
+-- each row. That the image is of the object's dataset is the triggers' word below, not the key's. A NULL parent_id is
+-- never checked.
 ALTER TABLE samples DROP CONSTRAINT IF EXISTS samples_parent_fkey;
 ALTER TABLE samples ADD CONSTRAINT samples_parent_fkey
-    FOREIGN KEY (dataset_id, parent_id) REFERENCES samples (dataset_id, id) ON DELETE CASCADE;
+    FOREIGN KEY (parent_id) REFERENCES samples (id) ON DELETE CASCADE;
 
 -- samples.parent_id is kept to one rule, like lon/lat to location (0029): an object's column holds the id its
 -- metadata.parent_id names when that sample is a non-object of the same dataset, and is NULL otherwise; every
@@ -395,13 +418,16 @@ ALTER TABLE samples ADD CONSTRAINT samples_parent_fkey
 -- sync and scripts write such ids. Two sides keep it: the object's own writes (samples_set_parent), and its image's
 -- arrival or change (samples_link_new_children, samples_relink_children), so a parent written after its child links
 -- it too. link_object_parents links a dataset's objects in one statement, after rows are restored in any order.
+-- Whoever has an id looks the sample up by it alone and compares the dataset (and the kind) of what it found, where no
+-- index can answer it: in the SELECT list, or as `(dataset_id = ...) IS TRUE`. Asked as a condition beside the id, the
+-- dataset is one more thing to look up by, which goes wrong as the key's did.
 CREATE OR REPLACE FUNCTION samples_set_parent() RETURNS trigger AS $$
 BEGIN
     NEW.parent_id := NULL;
     IF NEW.media_type = 'object' AND NEW.metadata->>'parent_id' ~ '^[0-9]{1,10}$' THEN
-        SELECT p.id INTO NEW.parent_id FROM samples p
-         WHERE p.dataset_id = NEW.dataset_id AND p.id = (NEW.metadata->>'parent_id')::bigint
-           AND p.media_type <> 'object';
+        SELECT CASE WHEN p.dataset_id = NEW.dataset_id AND p.media_type <> 'object' THEN p.id END
+          INTO NEW.parent_id
+          FROM samples p WHERE p.id = (NEW.metadata->>'parent_id')::bigint;
     END IF;
     RETURN NEW;
 END;
@@ -456,11 +482,11 @@ $$ LANGUAGE plpgsql;
 -- objects that name it in its dataset gain it if it is an image now. Each child's own trigger re-derives the value.
 CREATE OR REPLACE FUNCTION samples_relink_children() RETURNS trigger AS $$
 BEGIN
-    UPDATE samples SET parent_id = NULL WHERE dataset_id = OLD.dataset_id AND parent_id = OLD.id;
+    UPDATE samples SET parent_id = NULL WHERE parent_id = OLD.id AND (dataset_id = OLD.dataset_id) IS TRUE;
     IF NEW.media_type <> 'object' THEN
         UPDATE samples SET parent_id = NEW.id
          WHERE ltrim(metadata->>'parent_id', '0') = NEW.id::text AND media_type = 'object'
-           AND dataset_id = NEW.dataset_id AND parent_id IS DISTINCT FROM NEW.id;
+           AND (dataset_id = NEW.dataset_id) IS TRUE AND parent_id IS DISTINCT FROM NEW.id;
     END IF;
     RETURN NULL;
 END;
@@ -468,24 +494,27 @@ $$ LANGUAGE plpgsql;
 
 -- Links the objects of one dataset whose image is there and whose column doesn't name it yet; returns how many. The
 -- CASE keeps the cast from ever seeing a value that isn't a number. only_unlinked: just the objects with no image (by
--- idx_samples_unlinked_objects), as the orphan finder links them before it counts or deletes any; a linked object
--- needs no re-check there, as the parent key (0030) keeps its image and the triggers re-derive the column on every
--- change of the object or its image. It sets plan_cache_mode = force_custom_plan for its own statement: only under a
--- custom plan does `NOT only_unlinked OR o.parent_id IS NULL` fold to idx_samples_unlinked_objects' predicate (a
--- generic plan, which a function's cached statement may switch to, keeps the OR and visits every object of the
--- dataset). The setting chooses which cached plan runs, never a plan's shape, and costs one setting save per call,
--- which is one per dataset.
+-- idx_samples_unlinked_objects), as the orphan finder links them before it counts or deletes any; a linked object needs
+-- no re-check there, as the parent key (0030) keeps its image and the triggers re-derive the column on every change of
+-- the object or its image. Each object not linked as it says is judged by a lookup of its own, of the image it names by
+-- the id: a sub-query in the condition, which the planner never turns into a join. Joined, a dataset it has not seen
+-- read all of it for each object, and one it has seen could read the images of every dataset. It sets plan_cache_mode =
+-- force_custom_plan for its own statement: only under a custom plan does `NOT only_unlinked OR o.parent_id IS NULL`
+-- fold to idx_samples_unlinked_objects' predicate (a generic plan, which a function's cached statement may switch to,
+-- keeps the OR and visits every object of the dataset). The setting chooses which cached plan runs, never a plan's
+-- shape, and costs one setting save per call, which is one per dataset.
 CREATE OR REPLACE FUNCTION link_objects(target_dataset INTEGER, only_unlinked BOOLEAN) RETURNS BIGINT
 SET plan_cache_mode = force_custom_plan AS $$
 DECLARE
     linked BIGINT;
 BEGIN
-    UPDATE samples o SET parent_id = p.id
-      FROM samples p
-     WHERE o.dataset_id = target_dataset AND o.media_type = 'object' AND p.dataset_id = target_dataset
-       AND (NOT only_unlinked OR o.parent_id IS NULL)
-       AND p.id = CASE WHEN o.metadata->>'parent_id' ~ '^[0-9]{1,10}$' THEN (o.metadata->>'parent_id')::bigint END
-       AND p.media_type <> 'object' AND o.parent_id IS DISTINCT FROM p.id;
+    UPDATE samples o SET parent_id = (o.metadata->>'parent_id')::integer
+     WHERE o.dataset_id = target_dataset AND o.media_type = 'object' AND (NOT only_unlinked OR o.parent_id IS NULL)
+       AND o.parent_id IS DISTINCT FROM
+           CASE WHEN o.metadata->>'parent_id' ~ '^[0-9]{1,10}$' THEN (o.metadata->>'parent_id')::bigint END
+       AND (SELECT p.dataset_id = target_dataset AND p.media_type <> 'object' FROM samples p
+             WHERE p.id = CASE WHEN o.metadata->>'parent_id' ~ '^[0-9]{1,10}$'
+                               THEN (o.metadata->>'parent_id')::bigint END);
     GET DIAGNOSTICS linked = ROW_COUNT;
     RETURN linked;
 END;
@@ -4442,26 +4471,25 @@ BEGIN
         changed := TRUE;
     END LOOP;
 
-    -- And the values that convert, every field of a row in one rewrite of it.
+    -- And the values that convert, every field of a row in one rewrite of it, in one read of the dataset. samples is
+    -- not joined to the rows found in it: that join read all of a dataset the planner had not seen for each of its
+    -- rows, and by the id alone it could read every dataset.
     IF cardinality(converting_keys) > 0 THEN
         local_before := current_setting('fridge.mirror_local', TRUE);
         IF mirror THEN
             PERFORM set_config('fridge.mirror_local', target_dataset::TEXT, TRUE);
         END IF;
         EXECUTE format(
-            $convert$UPDATE samples s SET %1$I = s.%1$I || c.changes
-                     FROM (SELECT s2.id,
-                                  jsonb_object_agg(r.field_key,
-                                                   stored_value_converted(r.field_type, s2.%1$I -> r.field_key))
-                                      AS changes
-                           FROM samples s2
-                           JOIN unnest($2::TEXT[], $3::TEXT[]) AS r(field_key, field_type)
-                             ON s2.%1$I ? r.field_key
-                           WHERE s2.dataset_id = $1
-                             AND NOT stored_value_fits(r.field_type, s2.%1$I -> r.field_key)
-                             AND stored_value_converts(r.field_type, s2.%1$I -> r.field_key)
-                           GROUP BY s2.id) c
-                     WHERE s.id = c.id AND s.dataset_id = $1$convert$, stored_in)
+            $convert$UPDATE samples s SET %1$I = s.%1$I || (
+                         SELECT jsonb_object_agg(r.field_key,
+                                                 stored_value_converted(r.field_type, s.%1$I -> r.field_key))
+                         FROM unnest($2::TEXT[], $3::TEXT[]) AS r(field_key, field_type)
+                         WHERE s.%1$I ? r.field_key AND NOT stored_value_fits(r.field_type, s.%1$I -> r.field_key)
+                           AND stored_value_converts(r.field_type, s.%1$I -> r.field_key))
+                     WHERE s.dataset_id = $1 AND EXISTS (
+                         SELECT 1 FROM unnest($2::TEXT[], $3::TEXT[]) AS r(field_key, field_type)
+                         WHERE s.%1$I ? r.field_key AND NOT stored_value_fits(r.field_type, s.%1$I -> r.field_key)
+                           AND stored_value_converts(r.field_type, s.%1$I -> r.field_key))$convert$, stored_in)
             USING target_dataset, converting_keys, converting_types;
         GET DIAGNOSTICS rewritten = ROW_COUNT;
         IF mirror THEN
@@ -4497,5 +4525,6 @@ INSERT INTO schema_migrations (filename) VALUES
     ('0046_stored_values_fit.sql'),
     ('0047_background_lane.sql'),
     ('0048_lane_order_index.sql'),
-    ('0049_map_layout_3d.sql')
+    ('0049_map_layout_3d.sql'),
+    ('0050_object_image_by_id.sql')
 ON CONFLICT (filename) DO NOTHING;

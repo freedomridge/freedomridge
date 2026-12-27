@@ -729,14 +729,13 @@ async def object_to_patch_search(req: ObjectToPatchSearchRequest, request: Reque
     parent_ids = list({r['sample_id'] for r in rows})
     covered: dict[int, list[list[float]]] = {}
     if parent_ids:
-        # An image's objects by samples.parent_id (0029), through the (dataset_id, parent_id) index: one probe per
-        # candidate image (~240), never a scan of every object row (~16M at Open Images scale).
+        # An image's objects by samples.parent_id alone (0050): one probe per candidate image (~240), never a scan of
+        # every object row (~16M at Open Images scale). The dataset is compared where no index answers it.
         box_rows = await db.fetch(
             """
             SELECT parent_id AS pid, metadata -> 'crop_bbox' AS bbox
             FROM samples
-            WHERE dataset_id = $1 AND media_type = 'object'
-              AND parent_id = ANY($2::int[])
+            WHERE parent_id = ANY($2::int[]) AND media_type = 'object' AND (dataset_id = $1) IS TRUE
             """,
             req.dataset_id,
             parent_ids,

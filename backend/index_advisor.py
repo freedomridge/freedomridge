@@ -356,16 +356,18 @@ def classify(index: Dict[str, Any]) -> Tuple[str, Optional[int], Optional[str]]:
 
 
 def fk_supporters(indexes: List[Dict[str, Any]], key: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """The indexes a foreign key's lookups (deleting or updating a parent row) can use: valid, ready, not
-    partial, an equality-capable access method, and leading with exactly the key's columns."""
+    """The indexes a foreign key's lookups (deleting or updating a parent row) can use: valid, ready, an
+    equality-capable access method, leading with exactly the key's columns, and not partial, or leaving out only rows
+    where one of those columns is NULL, which no lookup asks for (idx_samples_image_objects)."""
     columns = set(key['columns'])
+    whole = {None, *(f'({column} IS NOT NULL)' for column in columns)}
     return [
         index
         for index in indexes
         if index['table_name'] == key['table_name']
         and index['valid']
         and index['ready']
-        and index['predicate'] is None
+        and index['predicate'] in whole
         and index['method'] in ('btree', 'hash')
         and len(index['keys']) >= len(columns)
         and set(index['keys'][: len(columns)]) == columns

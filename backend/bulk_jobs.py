@@ -52,6 +52,10 @@ DECIDED_ONCE = frozenset({'has_matching_object', 'parent_matches', 'collapse_dup
 DECIDE_BATCH_SIZE = 50000
 POLICY = job_queue.JobPolicy(max_unit_seconds=15, max_failures=5, retry_seconds=2)
 _SAMPLE_IDS = range(-(2**31), 2**31)
+# A unit has the ids of its samples, and asks for them by those ids alone: `(dataset_id=$1) IS TRUE` compares the
+# dataset of the rows found and is no condition an index answers. `dataset_id=$1` beside the ids is one more way to look
+# them up, and the one PostgreSQL took in a dataset its statistics had not seen: each statement of a unit then read all
+# that was left of the dataset.
 # The operators the empty text is no value for (_require_complete): the compiler reads such a range as every sample,
 # every text contains it, and it names no selection. For `=`, `!=` and inside a list it is a value: "the samples whose
 # label is ''" is a comparison like any other.
@@ -749,7 +753,7 @@ async def _mutate_local(connection, job, ids):
         status = await connection.execute(
             """UPDATE samples SET local_tags = ARRAY(SELECT DISTINCT unnest(COALESCE(local_tags, '{}') || $3::text[])
                                               EXCEPT SELECT unnest($4::text[]))
-               WHERE dataset_id = $1 AND id = ANY($2::int[])
+               WHERE id = ANY($2::int[]) AND (dataset_id = $1) IS TRUE
                  AND (NOT COALESCE(local_tags, '{}') @> $3::text[] OR local_tags && $4::text[])""",
             dataset_id,
             ids,
@@ -764,7 +768,7 @@ async def _mutate_local(connection, job, ids):
         rows = await connection.fetch(
             """UPDATE samples s SET local_metadata = s.local_metadata || t.patch
                FROM bulk_job_targets t WHERE t.job_id = $1 AND t.sample_id = s.id
-               AND s.dataset_id = $2 AND s.id = ANY($3::int[]) RETURNING s.id, t.patch""",
+               AND s.id = ANY($3::int[]) AND (s.dataset_id = $2) IS TRUE RETURNING s.id, t.patch""",
             job['id'],
             dataset_id,
             ids,
@@ -774,7 +778,7 @@ async def _mutate_local(connection, job, ids):
     else:
         status = await connection.execute(
             """UPDATE samples SET local_metadata = (local_metadata || $3::jsonb) - $4::text[]
-               WHERE dataset_id = $1 AND id = ANY($2::int[])""",
+               WHERE id = ANY($2::int[]) AND (dataset_id = $1) IS TRUE""",
             dataset_id,
             ids,
             request['metadata'],
@@ -826,8 +830,8 @@ async def _delete(connection, job, ids, removed_fields, targeted, held):
     children = [
         row['id']
         for row in await connection.fetch(
-            'SELECT id FROM samples WHERE dataset_id=$1 AND parent_id=ANY($2::int[]) AND NOT id=ANY($2::int[]) '
-            'ORDER BY id FOR UPDATE',
+            'SELECT id FROM samples WHERE parent_id=ANY($2::int[]) AND (dataset_id=$1) IS TRUE '
+            'AND NOT id=ANY($2::int[]) ORDER BY id FOR UPDATE',
             dataset_id,
             ids,
         )
@@ -836,7 +840,7 @@ async def _delete(connection, job, ids, removed_fields, targeted, held):
         held.update(sample_id=ids[0], objects=len(children))
     own = await targeted(children) if children else set()
     removed = await connection.fetch(
-        'DELETE FROM samples WHERE dataset_id=$1 AND id=ANY($2::int[]) RETURNING id, metadata',
+        'DELETE FROM samples WHERE id=ANY($2::int[]) AND (dataset_id=$1) IS TRUE RETURNING id, metadata',
         dataset_id,
         ids + children,
     )
@@ -894,7 +898,7 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None, held=None
         status = await connection.execute(
             f'''UPDATE samples SET "{col}"=ARRAY(SELECT DISTINCT unnest(COALESCE("{col}",'{{}}') || $3::text[])
                     EXCEPT SELECT unnest($4::text[])),last_modified_at=NOW(),modified_by_user_id=$5
-                WHERE dataset_id=$1 AND id=ANY($2::int[]) AND (
+                WHERE id=ANY($2::int[]) AND (dataset_id=$1) IS TRUE AND (
                     NOT COALESCE("{col}",'{{}}') @> $3::text[] OR "{col}" && $4::text[])''',
             dataset_id,
             ids,
@@ -925,7 +929,8 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None, held=None
             rows = await connection.fetch(
                 """UPDATE samples s SET metadata=COALESCE(s.metadata,'{}') || (t.patch - $4::text[])
                    FROM bulk_job_targets t WHERE t.job_id=$1 AND t.sample_id=s.id
-                   AND s.dataset_id=$2 AND s.id=ANY($3::int[]) RETURNING s.id, t.patch - $4::text[] AS patch""",
+                   AND s.id=ANY($3::int[]) AND (s.dataset_id=$2) IS TRUE
+                   RETURNING s.id, t.patch - $4::text[] AS patch""",
                 job['id'],
                 dataset_id,
                 ids,
@@ -939,7 +944,7 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None, held=None
             patch = {k: v for k, v in setting.items() if k not in request['remove_metadata_keys']}
             status = await connection.execute(
                 """UPDATE samples SET metadata=(COALESCE(metadata,'{}') || $3::jsonb)-$4::text[]
-                   WHERE dataset_id=$1 AND id=ANY($2::int[])""",
+                   WHERE id=ANY($2::int[]) AND (dataset_id=$1) IS TRUE""",
                 dataset_id,
                 ids,
                 setting,
@@ -964,7 +969,8 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None, held=None
         values = [dataset_id, ids, field]
         if operation == 'clear':
             status = await connection.execute(
-                f'UPDATE samples SET metadata={expression} WHERE dataset_id=$1 AND id=ANY($2::int[]) AND metadata ? $3',
+                f'UPDATE samples SET metadata={expression} WHERE id=ANY($2::int[]) AND (dataset_id=$1) IS TRUE '
+                'AND (metadata ? $3) IS TRUE',
                 *values,
             )
             count = int(status.split()[-1])
@@ -987,8 +993,8 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None, held=None
             )
             names.add(target)
             copied = await connection.fetch(
-                f'UPDATE samples SET metadata={expression} WHERE dataset_id=$1 AND id=ANY($2::int[]) AND metadata ? $3 '
-                'RETURNING id, metadata -> $4 AS value',
+                f'UPDATE samples SET metadata={expression} WHERE id=ANY($2::int[]) AND (dataset_id=$1) IS TRUE '
+                'AND (metadata ? $3) IS TRUE RETURNING id, metadata -> $4 AS value',
                 *values,
                 target,
             )
@@ -1076,7 +1082,7 @@ def _targets(job, variant, ids):
     where, args = variant
     args = [*args, job['dataset_id'], ids, request.get('excluded_ids', [])]
     n = len(args)
-    where += f' AND dataset_id=${n - 2} AND id=ANY(${n - 1}::int[]) AND NOT(id=ANY(${n}::int[]))'
+    where += f' AND id=ANY(${n - 1}::int[]) AND (dataset_id=${n - 2}) IS TRUE AND NOT(id=ANY(${n}::int[]))'
     if request.get('selection_token'):
         args.append(request['selection_token'])
         where += f' AND id IN (SELECT sample_id FROM region_selections WHERE token=${len(args)})'
@@ -1097,7 +1103,7 @@ async def _fitting(connection, job, ids, size):
     async def objects_of(images):
         found: dict = {}
         for row in await connection.fetch(
-            'SELECT parent_id,id FROM samples WHERE dataset_id=$1 AND parent_id=ANY($2::int[]) '
+            'SELECT parent_id,id FROM samples WHERE parent_id=ANY($2::int[]) AND (dataset_id=$1) IS TRUE '
             'ORDER BY parent_id,id LIMIT $3',
             job['dataset_id'],
             images,
@@ -1141,8 +1147,11 @@ async def _candidates(connection, job, after, limit):
             job['barrier']['max_id'],
             limit,
         )
+    # In id order without an ORDER BY here: the order is the function's own (backend/db/schema.sql, next_sample_ids).
+    # PostgreSQL never takes a function with a SET clause into the statement around it, so its rows come out as it made
+    # them. The job counts on it: the last of them is as far as it has looked.
     return await connection.fetch(
-        'SELECT id FROM samples WHERE dataset_id=$1 AND id>$2 AND id<=$3 ORDER BY id LIMIT $4',
+        'SELECT id FROM next_sample_ids($1,$2,$3,$4) id',
         job['dataset_id'],
         after,
         job['barrier']['max_id'],

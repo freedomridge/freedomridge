@@ -442,10 +442,11 @@ async def detach_children(connection, dataset_id: int, doomed: list) -> None:
     image, and a 2.11 one deletes them through their own blocks, or re-points them in the same batch. Their parent_id
     becomes JSON null, what a copy writes for a parent that isn't here, so a re-read writes the same. They are selected
     by the column, which is what the key deletes by; mirror_samples keeps their primary's parent, for a re-point if it
-    returns. Run in the transaction that then deletes."""
+    returns. Run in the transaction that then deletes. They are looked up by the ids alone and the dataset is compared
+    where no index answers it: asked beside the ids, it had a step read the whole of a copy the planner had not seen."""
     await connection.execute(
         """UPDATE samples SET metadata = jsonb_set(metadata, '{parent_id}', 'null')
-           WHERE dataset_id = $1 AND parent_id = ANY($2::int[]) AND NOT (id = ANY($2::int[]))""",
+           WHERE parent_id = ANY($2::int[]) AND (dataset_id = $1) IS TRUE AND NOT (id = ANY($2::int[]))""",
         dataset_id,
         doomed,
     )
@@ -469,7 +470,12 @@ async def write_samples(connection, dataset_id: int, blocks: list, data: dict) -
         )
     ]
     await detach_children(connection, dataset_id, doomed)
-    await connection.execute('DELETE FROM samples WHERE dataset_id = $1 AND id = ANY($2::int[])', dataset_id, doomed)
+    # By the ids alone, as detach_children asks.
+    await connection.execute(
+        'DELETE FROM samples WHERE id = ANY($2::int[]) AND (dataset_id = $1) IS TRUE',
+        dataset_id,
+        doomed,
+    )
     if not samples:
         return present
     # A filepath the primary moved here from another sample (two samples swapping paths, or a version restore
@@ -1215,7 +1221,7 @@ async def held_step(pool, link, client, row: dict, checkpoint: dict) -> StepResu
             if phase == 'unmatched':
                 await detach_children(connection, dataset_id, ids)  # so the count asked about stays exact
                 await connection.execute(
-                    'DELETE FROM samples WHERE dataset_id = $1 AND id = ANY($2::int[])',
+                    'DELETE FROM samples WHERE id = ANY($2::int[]) AND (dataset_id = $1) IS TRUE',
                     dataset_id,
                     ids,
                 )

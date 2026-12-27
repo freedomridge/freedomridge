@@ -153,7 +153,7 @@ def test_what_sizing_a_unit_reads(bounded, monkeypatch, clock):
     original = asyncpg.Connection.fetch
 
     async def fetch(self, query, *args, **options):
-        if 'FROM samples' in query:
+        if 'FROM samples' in query or 'FROM next_sample_ids(' in query:  # the walk to the candidates is a function
             read.append(objects if query.startswith('SELECT parent_id') else choice)
         return await original(self, query, *args, **options)
 

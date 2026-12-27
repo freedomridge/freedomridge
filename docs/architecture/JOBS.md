@@ -1695,7 +1695,13 @@ the dense stretch after it. A job checkpointed before the numbers were kept goes
 that, after a rollback, ignores them and goes on as it always did: from 1,000 samples, halved for each failure in a row.
 
 Each unit evaluates the frozen filter on its candidates (of a filter that looks at other rows, what is asked again,
-below) and locks only matching rows in ID order. PostgreSQL rechecks concurrently updated rows when
+below) and locks only matching rows in ID order. Every statement of a unit asks for its samples by their IDs, or for
+objects by their images' IDs, and compares the dataset of what it finds where no index answers it
+(`(dataset_id=$1) IS TRUE`). With `dataset_id=$1` beside the IDs, PostgreSQL had a second way to look them up, and in a
+dataset its statistics had not seen it took that one: each statement read all that was left of the dataset, once a
+unit, so a job's reading grew with the square of the dataset. The one statement without IDs, which finds a unit's next
+candidates, is a database function (`next_sample_ids`) that goes along the (dataset_id, id) index and never sorts, for
+the same reason. PostgreSQL rechecks concurrently updated rows when
 acquiring their locks; a fresh statement then rechecks the filter and its subqueries
 under those locks. Nonmatches do not acquire row locks or dirty heap pages. It atomically commits
 sample changes, the last examined ID, examined count, and actual affected count

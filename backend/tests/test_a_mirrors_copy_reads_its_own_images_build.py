@@ -31,6 +31,10 @@ PLAN = """CREATE FUNCTION plan_for_any_values(query TEXT) RETURNS SETOF TEXT AS 
           $f$ LANGUAGE plpgsql"""
 LOCKED = r"""SELECT DISTINCT t.relname FROM pg_locks l JOIN pg_class t ON t.oid = l.relation
               WHERE l.pid = pg_backend_pid() AND t.relname ~ '^embeddings(_d[0-9]+)?$'"""
+# The parent key as schema.sql has it, and as it was until 0050: an object's image was looked up by its dataset as well.
+KEY = """SELECT pg_get_constraintdef(oid) FROM pg_constraint
+           WHERE conname = 'samples_parent_fkey' AND conrelid = 'samples'::regclass"""
+KEY_BEFORE = 'FOREIGN KEY (dataset_id, parent_id) REFERENCES samples (dataset_id, id) ON DELETE CASCADE'
 
 
 class Watched:
@@ -108,6 +112,12 @@ async def copied(database, dataset_id, samples):
     return watched, locked
 
 
+async def with_the_key(database, definition):
+    await database.execute(
+        f'ALTER TABLE samples DROP CONSTRAINT samples_parent_fkey, ADD CONSTRAINT samples_parent_fkey {definition}',
+    )
+
+
 @pytest.mark.parametrize('order', ['images first', 'each image with its objects'])
 def test_a_mirrors_copy_reads_each_objects_own_image(registry_database, monkeypatch, order):
     monkeypatch.setattr(follower_sync, 'BLOCK', 256)
@@ -121,6 +131,7 @@ def test_a_mirrors_copy_reads_each_objects_own_image(registry_database, monkeypa
             )
         await database.execute('ANALYZE samples')
         await database.execute(PLAN)
+        key = await database.fetchval(KEY)
         await database.execute("INSERT INTO datasets (id, name) SELECT g, 'copy-' || g FROM generate_series(11, 14) g")
         an_object = {}
         for dataset_id, images in zip((11, 12), SIZES):
@@ -138,10 +149,14 @@ def test_a_mirrors_copy_reads_each_objects_own_image(registry_database, monkeypa
             for plan in now.plans:
                 assert re.search(r'Hash Cond: \((inserted|fresh)\.filepath = (inserted|fresh)\.filepath\)', plan), plan
 
-            # Planned as the session plans: the joins' own table was read no less, and the same partitions were locked.
+            # Planned as the session plans, with the key of before: the joins' own table was read no less, the same
+            # partitions were locked, and the count of samples shows the square, as it would if a look-up by the
+            # dataset came back.
+            await with_the_key(database, KEY_BEFORE)
             monkeypatch.setattr(follower_sync, 'planned_for_any_values', as_the_session_plans)
             before, locked_before = await copied(database, dataset_id + 2, samples)
             monkeypatch.setattr(follower_sync, 'planned_for_any_values', planned_for_any_values)
+            await with_the_key(database, key)
             for name in STATEMENTS:
                 rows, was = now.read[name, 'mirror_samples'], before.read[name, 'mirror_samples']
                 assert rows <= was + len(samples), f'{name} read {rows} rows of mirror_samples, {was} before'

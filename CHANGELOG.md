@@ -8,6 +8,18 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ### Upgrade notes
 
+- **The key that ties an object to its image changes**, by migration `0050_object_image_by_id.sql`; apply it with
+  `scripts/apply_migrations.sh` as usual, with the app stopped. It reads the whole of `samples` once to build an index,
+  with the table locked, so it takes about the table's size divided by what the disk reads in a second: 1.5 seconds for
+  0.79 GB and 7.8 for 6.94 GB (4.55 million samples) on a local NVMe disk, and longer on a network volume. The new
+  index, of the objects alone, takes the place of `idx_samples_dataset_parent`, which had an entry for each sample. It
+  writes no sample, so followers fetch nothing again. It gives up after 2 seconds if a long read holds the table; run it
+  again, then or after an interruption.
+  The database refuses less than it did, for whoever works past the app: with the triggers on `samples` switched off by
+  hand, an object may be given an image of another dataset, and would be deleted with it; and an image with objects may
+  be moved to another dataset by hand, which leaves the objects without an image. Nothing in Freedom Ridge does either.
+  [Upgrading](docs/UPGRADING.md#an-objects-image-by-its-id-alone-migration-0050) has the statement that finds such an
+  object after a backfill, and the one that mends it.
 - **Upgrade the compute workers too** (`python -m fridge.worker`), in either order with the server. A worker of an
   earlier release goes on calling an image "too large" when the machine was only busy, until it is upgraded; a new
   worker beside a server of an earlier release works.
@@ -61,6 +73,32 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   its limit, with the processor time it had used. The processor time is read on Linux; a worker on another platform
   judges by the clock, as before. If you go back to the earlier release while a run is under way, it ignores the count
   of images short of time.
+- **Deleting images with their objects, reverting, and bulk edits no longer read a new dataset over and over.** The
+  database looked up an object's image, and an image's objects, by the dataset as well as by the id. In a dataset
+  uploaded since the database last analysed the samples table by itself, beside a larger one, it then read everything
+  the dataset holds, for each of them: with few datasets, one of them large, that was the rule after an upload; with
+  thousands of small ones the look-ups were right. They go by the id alone now, for the app, a script and `psql` alike.
+  Counted in rows of samples read, in such a dataset of 4,000 images with 8,000 objects:
+
+  | | before | now |
+  |---|---|---|
+  | deleting them all, as a bulk delete | 66.6 million | 82,000 |
+  | deleting the dataset | 66.1 million | 106,000 |
+  | finding the objects without an image, when none is linked yet | 48 million | 32,000 |
+  | converting a text `parent_id` of each object, at the end of a revert | 16 million | 32,000 |
+  | tagging all 12,000 | 588,000 | 48,000 |
+
+  An exact revert that deletes 3,000 samples and keeps 3,000 read 9 million rows and now reads 33,000; a mirror whose
+  primary had deleted 4,096 images read 57 million and now reads 12,000. For twice the samples the figures before were
+  four times as high. A bulk job also finds the next samples to work on by one index whatever the database knows of the
+  dataset, so in one that it has analysed too, tagging the 12,000 reads 48,000 rows where it read 114,000. What stays:
+  the sidebar's values of the images under objects, and the grid under a filter, still read such a dataset over and over
+  until the database has analysed it, and a revert reads its version once for each sample.
+
+  In a dataset the database has analysed, nothing reads more than it did, with one exception: the sidebar's values of
+  the images, shown under objects with nothing filtered. The index it could go by is gone, and the one in its place
+  holds the objects of every dataset, so it may read those of the other datasets as well. That grows with the other
+  datasets' objects: 800,000 of them cost 78 ms (166 where it took 89, for 100,000 images in memory).
 - **Uploading a new dataset beside others no longer slows down as it goes.** For each vector the database checks that
   its sample is there. In a dataset its statistics had not seen yet, as a new one is until the database next analyses
   the table by itself, it took an index that made each check read the whole dataset. Now each check reads the one

@@ -5,7 +5,9 @@ Written from what the release before does, recorded there. Only a filter that re
 filter, by a list of ids, by both, by a Select-All token or over everything:
 
 4. sends the same statements, in the same order: every unit of 32 jobs is pinned here by its statements' first words
-   and the lock each takes on rows, what is read before the unit's transaction included;
+   and the lock each takes on rows, what is read before the unit's transaction included. One has another text since:
+   the walk to a job's next samples is asked of a database function, `next_sample_ids`, with the same arguments, and
+   the order of the ids is the function's own, not said in the statement;
 15. changes samples from its first unit on, judges a filter by the sample's values in its unit, and asks nothing of
    the ids of a list or of a selection: they are changed as named, whatever another writer does meanwhile.
 """
@@ -73,7 +75,7 @@ NAMES = {
     'limits': "SET LOCAL lock_timeout='100ms'; SET LOCAL statement_timeout='5s'; "
     "SET LOCAL idle_in_transaction_session_timeout='10000ms'",
     'commit': 'COMMIT',
-    'candidates': 'SELECT id FROM samples WHERE dataset_id=$1 AND id>$2 AND id<=$3 ORDER BY id LIMIT $4',
+    'candidates': 'SELECT id FROM next_sample_ids($1,$2,$3,$4) id',
     'listed': 'SELECT sample_id AS id FROM bulk_job_targets',
     'objects': 'SELECT parent_id,id FROM samples',
     'job': 'SELECT jobs.*, controls.cancel_requested FROM jobs ... FOR NO KEY UPDATE',

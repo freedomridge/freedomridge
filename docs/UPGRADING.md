@@ -278,6 +278,51 @@ ORDER BY s.id;
 Fix them in the app or with the SDK (`set_values_per_sample`), or clear them, then change the field's type: a type
 change converts what converts and refuses what does not ([SDK.md](SDK.md#a-value-must-fit-its-fields-type)).
 
+## An object's image by its id alone (migration 0050)
+
+Migration `0050_object_image_by_id.sql` changes the key that ties an object to its image (`samples_parent_fkey`): it
+names the image by its id, where it named the image's dataset beside it. The changelog says what is quicker for it. It
+writes no row, so followers see no change.
+
+- **How long:** nearly all of it is one read of the whole table, for the new index, with the table locked. So reckon the
+  size of `samples` (`SELECT pg_size_pretty(pg_table_size('samples'))`) divided by what your disk reads in a second.
+  Measured on a local NVMe disk, with nothing of the table in memory: 1.5 seconds for 520,000 samples in 0.79 GB, and
+  7.8 seconds for 4.55 million in 6.94 GB. Reckoned from those sizes and not measured: a volume that reads 125 MB a
+  second takes about 7 and about 60 seconds for the same two.
+- **Disk:** the new index has an entry for each object that has an image. It takes the place of the old key's
+  (`idx_samples_dataset_parent`), which had one for each sample and goes once the migration has finished, so both are
+  on the disk for a moment. At the two sizes above the new one had 6.4 and 9.0 MB, and the old one 7.4 and 36.8 MB.
+- **With the app stopped** (step 4), as every upgrade has it. Left running, every read and write of samples would wait
+  as long as the migration takes, and then go on (1.2 and 7.3 seconds at the most in the two runs above). The migration
+  gives up after 2 s if a long read holds the table; nothing has changed then: run step 4 again. The same after an
+  interruption, which leaves nothing half done. On a database that has it, running it again changes nothing.
+- **What the key no longer refuses.** Every ordinary write goes through the triggers on `samples`, which give an object
+  an image of its own dataset or none, as before. But with those triggers switched off by hand (a backfill in `psql`),
+  the key used to refuse an object whose image is of another dataset, and now it only refuses an image that does not
+  exist. Deleting such an image, or its dataset, would delete the object of the other dataset with it. So would it a
+  sample that is no object but was given an image, of any dataset now. And an image with objects that is moved to
+  another dataset by hand, which was refused, now goes, and leaves its objects without an image. Nothing in Freedom
+  Ridge switches the triggers off or moves a sample.
+
+**After any work with the triggers off**, count the samples whose column names a sample of another dataset, or one that
+is no image, or that are no objects themselves. It reads samples and changes nothing, and 0 is right:
+
+```sql
+SELECT count(*) FROM samples object JOIN samples image ON image.id = object.parent_id
+WHERE image.dataset_id IS DISTINCT FROM object.dataset_id OR image.media_type = 'object'
+   OR object.media_type <> 'object';
+```
+
+Where it finds some, this has the triggers (on again) give each the image its `metadata.parent_id` names in its own
+dataset, or none:
+
+```sql
+UPDATE samples object SET parent_id = NULL FROM samples image
+WHERE image.id = object.parent_id
+  AND (image.dataset_id IS DISTINCT FROM object.dataset_id OR image.media_type = 'object'
+       OR object.media_type <> 'object');
+```
+
 ## The media cache's damaged files (3.1.0)
 
 Before 3.1.0 a file in the server's media cache could be saved empty, or cut off at a whole number of MiB, when a

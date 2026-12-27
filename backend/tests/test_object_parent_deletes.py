@@ -1,8 +1,8 @@
-"""Deleting an image deletes its objects (0030), whatever deletes it. The key (dataset_id, parent_id) cascades for any
-delete, psql included, and an object it deletes loses what a direct delete of it removes. The app's own paths delete
-the objects first: a sample's delete and a bulk delete count them apart from what was asked, and keep the field caches
-right; a dataset's deletion keeps its units within budget; a revert removes only the samples added since the version.
-Every delete is logged for followers and statistics."""
+"""Deleting an image deletes its objects (0030), whatever deletes it. The key (parent_id, to the image's id) cascades
+for any delete, psql included, and an object it deletes loses what a direct delete of it removes. The app's own paths
+delete the objects first: a sample's delete and a bulk delete count them apart from what was asked, and keep the field
+caches right; a dataset's deletion keeps its units within budget; a revert removes only the samples added since the
+version. Every delete is logged for followers and statistics."""
 
 import asyncio
 import json
@@ -263,9 +263,10 @@ def test_a_revert_removes_only_the_samples_added_since_and_keeps_the_objects_the
     registry_database(scenario)
 
 
-def test_the_key_refuses_a_parent_the_triggers_would_not_give(registry_database):
+def test_with_the_triggers_off_the_key_refuses_only_an_image_that_is_not_there(registry_database):
     """Nothing in the app writes the column: a direct write is overridden by the object's trigger. With the triggers
-    off (a migration's way), the key refuses an image that isn't there, or that is another dataset's."""
+    off (a migration's way), the key refuses an image that isn't there. It accepts one of another dataset: that an
+    object's image is of its dataset is the triggers' to say."""
 
     async def scenario(database):
         image, objects = await image_with_objects(database, 1, 's3://k/a', count=1)
@@ -273,13 +274,18 @@ def test_the_key_refuses_a_parent_the_triggers_would_not_give(registry_database)
         (other,) = await ids(database, 2, 's3://k/other')
         await database.execute('UPDATE samples SET parent_id = 999999 WHERE id = $1', objects[0])
         assert await column(database, *objects) == [image]
-        async with database.pool.acquire() as connection:
-            for bad in (999999, other):
-                with pytest.raises(asyncpg.ForeignKeyViolationError):
-                    async with connection.transaction():
-                        await connection.execute('ALTER TABLE samples DISABLE TRIGGER USER')
-                        await connection.execute('UPDATE samples SET parent_id = $2 WHERE id = $1', objects[0], bad)
+
+        async def without_triggers(parent):
+            async with database.pool.acquire() as connection, connection.transaction():
+                await connection.execute('ALTER TABLE samples DISABLE TRIGGER USER')
+                await connection.execute('UPDATE samples SET parent_id = $2 WHERE id = $1', objects[0], parent)
+                await connection.execute('ALTER TABLE samples ENABLE TRIGGER USER')
+
+        with pytest.raises(asyncpg.ForeignKeyViolationError):
+            await without_triggers(999999)
         assert await column(database, *objects) == [image]
+        await without_triggers(other)
+        assert await column(database, *objects) == [other]
 
     registry_database(scenario)
 
@@ -329,11 +335,24 @@ class _Request:
 
 
 def test_the_index_advisor_counts_the_parent_index_as_the_keys(registry_database):
+    """The one index the parent key relies on, whichever that is: the review lists it as needed, with a reason that
+    names the key, and offers it for removal in no list: neither as unused (or too new to call so, as an unused index
+    of a new database is) nor as made redundant by another."""
+
     async def scenario(database):
         snapshot = await index_advisor.collect(database.pool, None)
         review, _ = index_advisor.build_review(snapshot, None)
-        needed = {item['name']: item['needed'] for item in review['needed']}
-        assert any('samples_parent_fkey' in reason for reason in needed['idx_samples_dataset_parent'])
+        of_the_key = [
+            (item['table'], item['name'])
+            for item in review['needed']
+            if any('samples_parent_fkey' in reason for reason in item['needed'])
+        ]
+        assert len(of_the_key) == 1, of_the_key
+        ((table, name),) = of_the_key
+        assert table == 'samples'
+        assert name not in {item['name'] for item in review['possibly_unused'] + review['too_new']}
+        assert name not in {pair['redundant']['name'] for pair in review['overlapping']}
+        print(f'the parent key relies on {name}')
 
     registry_database(scenario)
 

@@ -6282,6 +6282,12 @@ def field_value_source(
         sql = compiled(compile_pairs)
         parts.append(f"SELECT {value} AS val FROM samples WHERE dataset_id = $1 AND {sql}{has}")
     elif partner:
+        # With nothing filtered, the one statement that can read more since migration 0050: the index of an image's
+        # objects knows no dataset, so where the planner goes along it, it reads the objects of the other datasets too,
+        # and the cost grows with them. The worst seen, in a dataset the statistics know: 100,000 images with an object
+        # each, beside 800,000 objects of another dataset: 1,100,000 rows for 300,000, 26,114 blocks for 7,122, 166 ms
+        # for 89 (in memory, without parallel workers). Mostly it reads the same, or less. In a dataset the statistics
+        # have not seen, the whole of it is read for each image, as before 0050.
         sql = compiled(compile_view(None if own else view.kind))
         parts.append(
             f"SELECT {value} AS val FROM samples WHERE dataset_id = $1 AND samples.media_type <> 'object'{has} "
@@ -6514,7 +6520,7 @@ def _compile_filter_node(
         # table. The dataset id comes from the explicit param OR, for callers that don't thread
         # it (field-stats, map, selection_token), args[0] — every dataset-scoped query seeds args
         # with [dataset_id], so args[0] is reliably it. Without either, an image's objects are
-        # found by its own dataset_id, still one probe of (dataset_id, parent_id).
+        # found by its own dataset_id, still one probe by parent_id.
         # Paired (cg_self with has_matching_object or parent_matches, the page's wrapping), they are read together by
         # backend/grain_reading.py, above. Standing alone, each reads its sub-filter on one row, by the same rule as any
         # filter (a negation needs a value, backend/negation.py): cg_self on the current row, has_matching_object on an
@@ -6545,7 +6551,7 @@ def _compile_filter_node(
             # The link is samples.parent_id (0029): an object's image, NULL unless its metadata.parent_id names a
             # non-object of its dataset. Each operator is one EXISTS keyed on it, which the planner runs either
             # as a hashed set built once (when it expects few partners) or as one index probe per row:
-            # (dataset_id, parent_id) from an image, the (dataset_id, id) key from an object. Neither re-scans
+            # by parent_id from an image, by id from an object. Neither re-scans
             # the table per row, as `IN (subquery)` / EXISTS on the JSON expression they read until 0029 did
             # (30-55 s), nor searches a whole array per row, as `= ANY(ARRAY(subquery))` did for every row a
             # count visits. Every unlinked row is FALSE, where the JSON read gave FALSE or NULL: the same rows,
@@ -6598,7 +6604,7 @@ def _compile_filter_node(
             )
             # A sub-filter within an id list (a selection, a search's results) matches only images of that list, so
             # the object's image must be one of those ids. Said again on the row, `parent_id = ANY(ids)` lets the
-            # planner find those objects by idx_samples_dataset_parent, and the grid's `id in ids OR ...` by two
+            # planner find those objects by idx_samples_image_objects, and the grid's `id in ids OR ...` by two
             # index scans. EXISTS alone is a condition on every object of the dataset, which the planner costs as
             # one probe per object (cost 1.2M on a 37,000-object copy): past jit_inline_above_cost, so each count and
             # page was JIT-compiled, 0.2 to 0.3 s for a 15 ms scan (measured). The rows are the same and never
@@ -9342,14 +9348,15 @@ async def delete_sample(id: int, sample_id: int, user: dict = Depends(require_le
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True, wait=False)
             # Deleting an image deletes its objects (0030). They go first, here, so they are counted and their fields
-            # reach the caches; the key would delete them with the image anyway.
+            # reach the caches; the key would delete them with the image anyway. Both are found by the id alone, the
+            # dataset compared where no index answers it (backend/db/schema.sql, samples_set_parent).
             objects = await conn.fetch(
-                'DELETE FROM samples WHERE dataset_id = $2 AND parent_id = $1 RETURNING metadata',
+                'DELETE FROM samples WHERE parent_id = $1 AND (dataset_id = $2) IS TRUE RETURNING metadata',
                 sample_id,
                 id,
             )
             removed = await conn.fetchrow(
-                'DELETE FROM samples WHERE id = $1 AND dataset_id = $2 RETURNING metadata',
+                'DELETE FROM samples WHERE id = $1 AND (dataset_id = $2) IS TRUE RETURNING metadata',
                 sample_id,
                 id,
             )

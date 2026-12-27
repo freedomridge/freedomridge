@@ -5,7 +5,6 @@ fails because of it. Nothing reads it yet."""
 
 import os
 
-import asyncpg
 import pytest
 from fastapi import HTTPException
 
@@ -124,12 +123,11 @@ def test_the_column_follows_every_write_of_an_object_and_its_image_and_never_fai
         await add(2, [('object', {'parent_id': first})], 's3://p/d')
         (waiting_in_two,) = await ids(database, 2, 's3://p/d')
         assert await column(database, waiting_in_two) == [None]
-        # An image with objects stays in its dataset: the key refuses the move (0030). Without them it moves, and the
-        # objects that name it in its new dataset gain it.
-        with pytest.raises(asyncpg.ForeignKeyViolationError):
-            await database.execute('UPDATE samples SET dataset_id = 2 WHERE id = $1', first)
-        await datasets.update_sample(1, on_first, update(metadata={'parent_id': second}), user=USER)
+        # An image that moves to another dataset leaves its objects behind without an image, and the objects that name
+        # it in its new dataset gain it.
         await database.execute('UPDATE samples SET dataset_id = 2 WHERE id = $1', first)
+        assert await column(database, on_first, waiting_in_two) == [None, first]
+        await datasets.update_sample(1, on_first, update(metadata={'parent_id': second}), user=USER)
         assert await column(database, on_first, waiting_in_two) == [second, first]
 
     registry_database(scenario)

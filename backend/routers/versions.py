@@ -1954,7 +1954,7 @@ async def _restore_version(
                 # image first, as a mirror's object does, and the restore below writes its metadata back.
                 await conn.execute(
                     """UPDATE samples c SET metadata = jsonb_set(c.metadata, '{parent_id}', 'null')
-                       WHERE c.dataset_id = $2 AND c.parent_id IS NOT NULL
+                       WHERE c.dataset_id = $2 AND c.media_type = 'object' AND c.parent_id IS NOT NULL
                          AND EXISTS (SELECT 1 FROM version_snapshots v WHERE v.version_id = $1 AND v.sample_id = c.id)
                          AND NOT EXISTS (SELECT 1 FROM version_snapshots v
                                          WHERE v.version_id = $1 AND v.sample_id = c.parent_id)""",
