@@ -2627,12 +2627,21 @@ other also restores the settings. For anyone without edit in the dataset the but
 `exact_membership=True` also restores deleted samples and removes later additions, samples
 and public saved views alike; it is an explicit destructive operation. An image added since the version goes with its
 object samples, which were added since too: the result's `samples_removed` counts them all. It supports empty
-snapshots. Restores run
-in a serializable transaction and return HTTP 409 on a concurrent-write or filepath
-conflict, with all changes rolled back. Retry a concurrency conflict after the other
-writer finishes. The returned `auto_snapshot_id` can be restored with
+snapshots. The returned `auto_snapshot_id` can be restored with
 `exact_membership=True` to undo membership changes; deleted embeddings/hashes still
 require backfilling.
+
+A revert writes the samples that differ from the version and leaves the others as they are, and only what it changes
+gets a new modified date. After a small change in a large dataset most of its time is the automatic snapshot, which is
+of the whole dataset. `samples_reverted` counts all of the version's samples that were still there, changed or not.
+
+Restores run in a serializable transaction and return HTTP 409 on a concurrent-write or filepath conflict, with all
+changes rolled back. A concurrent write is one to something the revert writes itself: a sample that differs from the
+version, a setting, or a saved view, one made meanwhile under a name the version brings back included. The server tries
+again by itself, twice, before it answers so; retry after the other writer finishes. The server's own writes to samples
+wait for a revert, so only a script or `psql` can write one beside it. A change of that kind to a sample the revert
+leaves as it is doesn't stop it: it ends as if it had been made right after the revert, and the undo snapshot doesn't
+have it.
 
 A revert ends with the dataset's stored values fitting their types, as the upgrade leaves a database
 ([Upgrading](UPGRADING.md#stored-values-made-to-fit-their-types-migration-0046)): a version saved before a value had

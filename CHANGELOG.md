@@ -50,6 +50,16 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   value: a queued one when its turn comes, a stopped one when it is resumed, one that was under way when it goes on.
   What it had changed stays, nothing more is changed, and its error in Job history says to discard it. Other waiting
   jobs go on.
+- **A revert no longer mends two things in passing**, because it leaves the samples that match the version as they are
+  (Fixed, below). They come only from work past the app, or from a dataset older than the columns; each has its own way:
+  - a sample with a place but without the `lon` and `lat` the map reads, in a table that was filled before those columns
+    were there: run `scripts/backfill_sample_lonlat.py` once, as [Deploy to AWS](docs/DEPLOY_TO_AWS.md) has it. It only
+    touches samples that lack them;
+  - an object whose column names no image, or another than its `metadata.parent_id` does, after a backfill in `psql`
+    with the triggers off: `SELECT link_object_parents(<dataset id>)` links each object to the image of its dataset that
+    its `metadata.parent_id` names, and answers how many it changed. It also mends what the statement in
+    [Upgrading](docs/UPGRADING.md#an-objects-image-by-its-id-alone-migration-0050) does not count: a wrong image of the
+    same dataset.
 
 ### Added
 
@@ -153,7 +163,8 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   four times as high. A bulk job also finds the next samples to work on by one index whatever the database knows of the
   dataset, so in one that it has analysed too, tagging the 12,000 reads 48,000 rows where it read 114,000. What stays:
   the sidebar's values of the images under objects, and the grid under a filter, still read such a dataset over and over
-  until the database has analysed it, and a revert reads its version once for each sample.
+  until the database has analysed it. (What a revert read of its version there is ended too: "A revert writes only
+  the samples that changed", below.)
 
   In a dataset the database has analysed, nothing reads more than it did, with one exception: the sidebar's values of
   the images, shown under objects with nothing filtered. The index it could go by is gone, and the one in its place
@@ -278,6 +289,47 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   before it begins: such a save goes through, held up for a moment. When the database is too busy for it, the clean-up
   lets go and tries again a minute later. The emptied table also waits for a long read or an index build to end, on
   whatever dataset, before it is removed.
+- **A revert writes only the samples that changed, and no longer hangs in a dataset uploaded shortly before.** It wrote
+  every sample of the version again, also those that had not changed. And in a dataset uploaded since the database last
+  analysed the samples table by itself, it could compare every sample of the version with every sample of the dataset.
+  Now it writes the samples that differ and finds each by its id, whatever the database knows of the dataset:
+
+  | | before | now |
+  |---|---|---|
+  | one object deleted, of 345,600 samples | 54 s | 14 s |
+  | the same, not analysed yet | given up after 10 minutes | 15 s |
+  | 16,000 objects deleted, of 24,000 samples | 3.6 s | 3.4 s |
+  | the same, not analysed yet | 8.7 s | 3.3 s |
+  | 304,000 objects deleted, of 345,600 samples | 87 s | 81 s |
+
+  (A test machine with 32 processor threads and a load between 4 and 11; the median of two or three runs, before and now
+  by turns, but for the one given up, which ran once, after the others.) Of the 14 seconds, 8 are the automatic snapshot
+  of the whole dataset, so a small change in a large dataset still takes a while. And what was deleted has to be written
+  again: that is 75 of the 81 seconds, and it grows with the number, so a revert that brings back millions of samples
+  can still run into the 10 minutes a statement may take. If one times out, look at the dataset's versions before trying
+  again: it may have gone through. The known limit of 3.4.0 about a dataset uploaded shortly before is gone: a revert
+  no longer reads its version once for each sample of a dataset the database has not analysed.
+
+  A public saved view that somebody makes while a revert runs, under a name the version brings back, no longer ends the
+  revert with "conflict" and words about file paths: it is tried again and goes through. What counts as a conflict is
+  under [Revert to a Version](docs/SDK.md#revert-to-a-version).
+- **What changed since a version no longer keeps you waiting in a dataset uploaded shortly before.** Under Dataset
+  Settings, Versions, a dataset uploaded since the database last analysed the samples table by itself kept you waiting:
+  for the line that says whether there are unsaved changes, for "Diff vs Current", for the comparison of two versions,
+  and most of all for the page of changed samples behind a count. For two versions it was enough that they were that
+  new, in a dataset the database knew well. With 100 samples changed, in a new dataset:
+
+  | | 3,000 samples, before | now | 12,000 samples, before | now |
+  |---|---|---|---|---|
+  | the page of changed samples | 92 s | 0.02 s | no answer in 120 s | 0.09 s |
+  | "Diff vs Current" | 0.7 s | 0.04 s | 10.7 s | 0.15 s |
+  | "Unsaved changes" or the version it matches | 0.4 s | 0.03 s | 5.3 s | 0.08 s |
+  | two versions compared | 0.7 s | 0.02 s | 10.7 s | 0.06 s |
+  | the page of what changed between two | 38 s | 0.01 s | no answer in 120 s | 0.04 s |
+
+  In a dataset of 345,600 samples that the database has analysed, "Diff vs Current" took 7.1 seconds and takes 5.1, two
+  versions compared 4.2 and 2.4, and the others take what they took, 2 to 3 seconds. (The same machine, at a load
+  between 3 and 8, before and now by turns; the median of three, and one run for each that took more than 20 seconds.)
 
 ## 3.4.0 (2026-12-24)
 

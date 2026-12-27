@@ -6,11 +6,9 @@ The state is placed by the test: autovacuum is off on samples, a large dataset i
 the dataset at work came after it ('not seen') or was there too ('seen'). Each case prints what every statement read
 (-s)."""
 
-import inspect
 import itertools
 import json
 import os
-import re
 from collections import Counter
 from contextlib import asynccontextmanager
 
@@ -577,17 +575,6 @@ def has(node):
 WEED = {'field': 'label', 'operator': '=', 'value': 'weed'}
 
 
-def the_linked_objects_a_revert_asks_for():
-    """By the conditions of its statement that names no image."""
-    asked = re.search(
-        r'UPDATE samples c SET .*? (c\.dataset_id = \$2 .*?)\s+AND EXISTS',
-        inspect.getsource(versions),
-        re.S,
-    )
-    assert asked and 'c.parent_id IS NOT NULL' in asked[1]
-    return f'SELECT count(*) FROM samples c WHERE {asked[1]}'.replace('$2', '$1'), [1]
-
-
 def crop_of_the_images_with(*labels):
     """The sidebar's crop, under objects with a label or with nothing filtered."""
     node = grid('object', *({'field': 'label', 'operator': '=', 'value': label} for label in labels))
@@ -630,7 +617,6 @@ def test_nothing_reads_less_with_the_index_the_migration_dropped(registry_databa
                 'SELECT id FROM samples t WHERE t.dataset_id=$1 AND t.parent_id IS NOT NULL ORDER BY t.id LIMIT $2',
                 [1, dataset_deletion.BATCH_SIZE],
             ),
-            "a revert, the dataset's linked objects": the_linked_objects_a_revert_asks_for(),
             'the images of the objects that match': compiled(has(WEED)),
             'the images of listed objects': compiled(has({'field': 'id', 'operator': 'in', 'value': objects})),
             "the images' field, by their objects": crop_of_the_images_with('weed'),

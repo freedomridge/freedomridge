@@ -417,7 +417,7 @@ ALTER TABLE samples ADD CONSTRAINT samples_parent_fkey
 -- non-object's is NULL. A value that names nothing usable gives NULL and never fails the write: a revert, a mirror's
 -- sync and scripts write such ids. Two sides keep it: the object's own writes (samples_set_parent), and its image's
 -- arrival or change (samples_link_new_children, samples_relink_children), so a parent written after its child links
--- it too. link_object_parents links a dataset's objects in one statement, after rows are restored in any order.
+-- it too. link_object_parents links a whole dataset's objects in one statement, after rows were loaded past them.
 -- Whoever has an id looks the sample up by it alone and compares the dataset (and the kind) of what it found, where no
 -- index can answer it: in the SELECT list, or as `(dataset_id = ...) IS TRUE`. Asked as a condition beside the id, the
 -- dataset is one more thing to look up by, which goes wrong as the key's did.
@@ -520,8 +520,8 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- Every object of one dataset, as this migration links them and a revert relinks them (rows it restores can carry a
--- stale column).
+-- Every object of one dataset, as this migration links them. Nothing in the app calls it: a revert's own statements
+-- link what it brings back. The release before this one does, after a revert, so it stays.
 CREATE OR REPLACE FUNCTION link_object_parents(target_dataset INTEGER) RETURNS BIGINT AS $$
 BEGIN
     RETURN link_objects(target_dataset, FALSE);

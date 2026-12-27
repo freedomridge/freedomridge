@@ -192,27 +192,35 @@ async def undone(connection, statement, *args):
     return sorted(tuple(row) for row in rows)
 
 
-def test_a_revert_takes_the_same_objects_from_their_images_with_and_without_the_condition_on_their_kind(
-    registry_database,
-):
-    """Objects that lose an image added since the version: a sample with a parent_id is an object, so the condition
-    leaves none out. Beside them images, objects with an image the version has, objects without one, and one added
-    since."""
+def test_a_revert_takes_the_objects_that_stay_from_the_images_it_deletes(registry_database):
+    """By its statement's own text, given the ids of the samples added since the version. Beside the one object that
+    stays and has such an image: one added since, which goes itself, and two that only a link written past the triggers
+    gives such an image, one no object and one of another dataset. Each of the three is left out by a condition of its
+    own, shown by asking without it. The kind is there for that alone: the statement finds the objects by their image,
+    and needs no index of a dataset's objects as it did when it named no image."""
 
     async def scenario(database):
         await place(database)
-        version = await versions.create_version(1, versions.CreateVersionRequest(name='before'))
         await database.execute(
             """INSERT INTO samples (id, dataset_id, filepath, media_type, metadata) VALUES
-               (99, 1, 'the image 16 waited for', 'image', '{}'), (98, 1, 'later', 'object', '{"parent_id": 99}')""",
+               (99, 1, 'the image 16 waited for', 'image', '{}'), (98, 1, 'later', 'object', '{"parent_id": 99}'),
+               (41, 2, 'theirs', 'object', '{}')""",
         )
-        assert await links(database, 11, 16, 20, 98) == [1, 99, None, 99]
+        await past_the_triggers(database, 'UPDATE samples SET parent_id = 99 WHERE id IN (3, 41)')
+        assert await links(database, 11, 16, 20, 98, 3, 41) == [1, 99, None, 99, 99, 99]
         (statement,) = re.findall(r'"""(UPDATE samples c SET.*?)"""', inspect.getsource(versions), re.S)
-        of_their_kind = " AND c.media_type = 'object'"
-        assert statement.count(of_their_kind) == 1
+        conditions = {
+            'c.id <> ALL($1::int[])': 98,
+            "(c.media_type = 'object') IS TRUE": 3,
+            '(c.dataset_id = $2) IS TRUE': 41,
+        }
         async with database.pool.acquire() as connection:
-            for written in (statement, statement.replace(of_their_kind, '')):
-                assert await undone(connection, f'{written} RETURNING c.id', version['id'], 1) == [(16,)]
+            assert await undone(connection, f'{statement} RETURNING c.id', [98, 99], 1) == [(16,)]
+            for condition, taken_too in conditions.items():
+                assert statement.count(condition) == 1
+                without = statement.replace(condition, '($1::int[], $2::int) IS NOT NULL')
+                found = await undone(connection, f'{without} RETURNING c.id', [98, 99], 1)
+                assert found == sorted([(16,), (taken_too,)])
 
     registry_database(scenario)
 
