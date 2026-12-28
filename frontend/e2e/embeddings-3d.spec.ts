@@ -103,6 +103,14 @@ test.beforeEach(async ({ page }) => {
     });
 });
 
+// A test's body ends when it has seen what it waited for, and a request that one of its routes is answering then (the
+// jobs asked for every five seconds, the map read once more) has nobody left to answer it: the handler's own work on
+// the answer would fail the test after its end ("apiResponse.json: Response has been disposed"). So the routes are
+// taken off first, as in embeddings-patch-3d.spec.ts.
+test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
 const near = (colour: number[], wanted: number[]) => colour.every((channel, i) => Math.abs(channel - wanted[i]) <= 3);
 // A plain point in the 3D view: the panel's blue, dimmed by its depth to no less than a third of itself.
 const blue = (colour: number[]) => {

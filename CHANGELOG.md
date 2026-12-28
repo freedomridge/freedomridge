@@ -350,6 +350,14 @@ graphics card. One migration, `0050`, and three bulk edits a script may hold tha
 - **Images added after a patch map was made are not on it**, in 2D or in 3D. The server places new images on
   whole-image maps only. Make the patch scale's 2D map again, and then its 3D layout, with the SDK.
 - **A 3D layout can't be removed in the app**, only made again. It goes with its field's vectors.
+- **A map's 3D layout can be slow to store, or fail, while the database has no statistics of the map's field.** That
+  is so for about a minute after a field's first map is stored, and for longer where the new field is small beside the
+  installation's other maps (PostgreSQL refreshes a table's statistics by itself only once a tenth of the table has
+  changed). "Make 3D layout" then ends, after its fit, with a server error (500) once storing has taken two minutes;
+  none of the 3D layout is stored and the map is as it was. `compute_visualization(field, dims=3)` uploads in batches
+  that may each take seconds to minutes, and stops at a batch that takes two minutes: the batches before it are
+  stored, so the 3D layout is incomplete until the call is run again. In both cases run `ANALYZE
+  embedding_coordinates;` in the database once (it takes seconds) and make the layout again.
 - **A mirror shows no 3D layout**, of a patch map neither: a primary's 3D layouts are not copied
   ([FOLLOWERS.md](docs/FOLLOWERS.md)). The SDK call the panel names there is for the primary.
 - **A rename, clone or clear of a field works on the whole field.** A filter sent with one through the API is ignored,
@@ -358,9 +366,12 @@ graphics card. One migration, `0050`, and three bulk edits a script may hold tha
 - **A revert that brings back several hundred thousand deleted samples takes over a minute**, and one of millions can
   reach the ten minutes a statement may take. If one times out, look at the dataset's versions before trying again: it
   may have gone through.
-- **Straight after a new dataset's first upload, a field can show no values in the sidebar.** For some seconds the
-  server can take the dataset for empty and say so as if it knew all the field's values (seen for the media type: no
-  boxes to tick). The next statistics run puts it right; reload the page then. Nothing is wrong with the data.
+- **After new values arrive, a field can show too few of them in the sidebar for a while.** Straight after a new
+  dataset's first upload it can show none (seen for the media type: no boxes to tick); an upload into an existing
+  dataset, a mirror's sync, or a new tag, label or other value given to samples, can leave out the values they
+  brought. The filter builder's lists and the SDK's `get_schema` then show the same shorter list. The server takes it
+  for complete until the next statistics run; reload the page after it. No sample is hidden by it, and no filter
+  answers wrongly.
 
 ## 3.4.0 (2026-12-24)
 
