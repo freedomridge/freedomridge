@@ -43,6 +43,14 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 - **New samples on a 3D-only map** are placed from their nearest mapped neighbours' 3D places, and their 2D place is
   derived from that in the same write.
 
+- **The setting in the app.** Dataset Settings has "Embeddings map layouts" with the three choices; a manager's
+  choice is saved at once, each choice says what it does at a map's next fit, and the dialog names the maps whose
+  next fit will remove a layout until those fits are made. The embeddings panel offers the fit the setting allows:
+  on a 2D-only dataset the 3D view offers no fit and a manager can allow 3D layouts from there; on a 3D-only dataset
+  a map is fitted in 3D; under 2D and 3D a field with no map gets both layouts from one click. A 3D-only map opens
+  in the 3D view (in 2D where the filter holds a lasso drawn on its 2D view, and without WebGL2), and its 2D view
+  is labelled "2D view of the 3D layout".
+
 ### Fixed
 
 - **Storing a map's 3D layout no longer depends on what the database knows of the map.** While PostgreSQL had no
@@ -94,6 +102,10 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   A list that is counted for the first time (of a list field just made, or on a mirror) is said to be complete only once
   a statistics run finds a moment in which nothing is being written to the dataset. How it works:
   [Field registry](docs/architecture/FIELD_REGISTRY.md#a-list-is-never-said-complete-while-it-is-not).
+
+- **Embeddings panel, in a narrow panel:** the 3D view's hint line and the SDK lines it shows for a map with no 3D
+  layout ran out of the panel at the right (the hint was cut off; an SDK line with a long field name had no place
+  to break). Both now wrap inside it.
 
 ### Known limits
 

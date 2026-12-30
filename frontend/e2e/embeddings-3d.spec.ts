@@ -38,6 +38,9 @@ let lostId = 0;   // a map whose 3D layout lost every place: its field's vectors
 
 async function makeMap(name: string): Promise<{ id: number; samples: number[] }> {
     const id = (await apiFetch(cookie, '/datasets', { method: 'POST', body: JSON.stringify({ name: `${name}-${Date.now()}` }) })).id;
+    // These maps have a 3D layout beside their 2D one, or are offered one: the dataset's layouts setting is "2D and
+    // 3D". A new dataset starts "2D only", where the 3D view offers no fit (embeddings-layouts-setting.spec.ts).
+    await apiFetch(cookie, `/datasets/${id}`, { method: 'PATCH', body: JSON.stringify({ map_dims: 'both' }) });
     // The last two samples, the ones the 3D layouts here leave out, are a batch of their own for a filter to find.
     const samples = FLAT.map((_, i) => ({
         filepath: `s3://${name}/s${i}.jpg`,

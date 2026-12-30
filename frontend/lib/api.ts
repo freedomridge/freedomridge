@@ -6,6 +6,7 @@ import type { DefaultView } from './default-view';
 import type { AccessLevel } from './access-level';
 import type { MultiPolygon } from 'geojson';
 import type { AssistantCalls } from './assistant-calls';
+import type { MapDims } from './map-layouts';
 
 // Segmentation visualization configuration
 export interface FieldColorConfig {
@@ -56,6 +57,12 @@ export interface Dataset {
     map_layouts?: Record<string, string> | null;
     /** The 3D layout's id of each map that has one (a region drawn on the 3D view records it). */
     map_layouts3?: Record<string, string> | null;
+    // The layouts setting: which layouts the dataset's embeddings maps have (lib/map-layouts.ts).
+    map_dims: MapDims;
+    // GET /datasets/{id} only: the maps whose 2D places are a view of their 3D layout.
+    flat_maps?: string[] | null;
+    // GET /datasets/{id} and a change of map_dims: the maps whose next fit removes a layout, by that layout.
+    will_remove?: { '2d': string[]; '3d': string[] } | null;
     // Set when the dataset is a read-only mirror of one on a primary instance (docs/FOLLOWERS.md).
     mirror?: DatasetMirror | null;
     // The assistant may not read it (docs/ASSISTANT.md): this server's own, a mirror's too. Set at manage.
@@ -1551,6 +1558,8 @@ export interface EmbeddingsResponse {
     /** The map's 3D layout, a second layout of the same points, when it has one: its id changes when it is made
      *  again. Null: the map has no 3D layout (or the server is older than 3D layouts). */
     layout3_id?: string | null;
+    /** The map's 2D places are a view of its 3D layout. */
+    flat?: boolean;
 }
 
 /** Reads the scatter's columnar binary answer (backend/routers/embeddings.py, _embeddings_binary_response) into the
@@ -1605,6 +1614,7 @@ export function parseEmbeddingsBinary(buf: ArrayBuffer): EmbeddingsResponse {
         map_state: header.map_state ?? null,
         layout_id: header.layout_id ?? null,
         layout3_id: header.layout3_id ?? null,
+        flat: header.flat === true,
     };
 }
 
@@ -1983,13 +1993,14 @@ export async function getHistogramPreview(datasetId: number, field: string, filt
     return res.json();
 }
 
-/** Lays the field's map out on the server: in 2D, or with `dims` 3 its 3D layout, a second layout of the points on
- * the map. The server refuses a map too large for it (413) and names the SDK call that does it. */
-export async function reduceEmbeddings(datasetId: number, field: string = "clip", dims: 2 | 3 = 2) {
+/** Lays the field's map out on the server: with no `dims` what the dataset's layouts setting says, with 2 its 2D
+ * layout, with 3 its 3D layout. The server refuses a map too large for it (413) and names the SDK call that does it.
+ * `warning`: the fit is stored, but something the server says in it was left undone. */
+export async function reduceEmbeddings(datasetId: number, field: string = "clip", dims?: 2 | 3): Promise<{ warning?: string }> {
     const res = await fetch(`${API_BASE}/datasets/${datasetId}/embeddings/reduce`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ field_name: field, dims: dims === 3 ? 3 : undefined }),
+        body: JSON.stringify({ field_name: field, dims }),
     });
     await ensureOk(res, 'Failed to reduce embeddings');
     return res.json();

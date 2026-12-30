@@ -463,6 +463,36 @@ on the client, sized to the machine's RAM, and uploads coordinates for every
 sample. The server-side `POST /api/datasets/{id}/embeddings/reduce` endpoint fits
 in the API process and refuses fields with more than 200,000 vectors (HTTP 413).
 
+### Which layouts a dataset's maps have (manage)
+
+A dataset says which layouts the maps of its embedding fields get at their next fit: 2D only (`2d`, what a new
+dataset starts with), 3D only (`3d`), or 2D and 3D (`both`). A manager chooses it in **Dataset Settings → Embeddings
+map layouts**; through the API it is `map_dims`:
+
+```python
+requests.patch(f"{API_URL}/datasets/{dataset_id}", headers=headers, json={"map_dims": "both"}, timeout=30).raise_for_status()
+```
+
+- **Changing it fits nothing and removes nothing.** Each map follows the setting at its next fit. Until then the
+  dialog, and `will_remove` in the dataset's answer, name the maps whose next fit removes a layout.
+- **3D only:** a map is fitted in three dimensions alone, and its 2D view shows that layout from its widest side; the
+  embeddings panel labels it "2D view of the 3D layout". A lasso drawn in that view selects by those places. The
+  panel opens such a map in the 3D view; it opens in 2D where the filter holds a lasso drawn on its 2D view, and
+  in a browser without WebGL2.
+- **2D and 3D:** a fit makes both layouts, in two fits, and takes about twice as long.
+- **2D only:** a fit makes the 2D map, and removes a 3D layout the map still has.
+
+The embeddings panel offers the fit the setting allows. On a 2D-only dataset its 3D view offers no fit; a manager
+can allow 3D layouts from there, which changes the setting to 2D and 3D for all the dataset's maps. On a 3D-only
+dataset a map that still has a 2D layout of its own is fitted in 3D from the 3D view, and its 2D layout is then
+replaced by the view of the 3D one.
+
+A scheduled re-fit makes a 2D layout, so for now 3D only cannot be chosen while a map of the dataset has a re-fit
+scheduled (delete the schedule; one that is switched off counts too) or queued, and not at all once a re-fit has
+laid a map out; and no re-fit is scheduled on a 3D-only dataset, or for a map that still shows its 3D layout flat
+after the setting was changed (fit it once first). The setting does not apply to patch maps, which keep the layouts
+they have. A mirror shows its primary's setting and cannot change it.
+
 ## Default view (edit)
 
 A dataset's default view is a public saved view that the web app opens the dataset on, for example
@@ -665,7 +695,7 @@ Who may call each one: the admin role, or a [level in the dataset](AUTHENTICATIO
 |----------|--------|------|-------------|
 | `/datasets` | POST | admin | Create a dataset; `"is_global": true` makes it global at `everyone_level` (view unless given) |
 | `/datasets/{id}` | GET | view | Dataset details, with your `access_level` |
-| `/datasets/{id}` | PATCH | edit; manage for `name`, `is_global`, `everyone_level` and `assistant_closed`; admin for `storage_config_id` | Update name, description, media fields, `segmentation_config`, `default_view_id`, visibility, whether the [assistant](ASSISTANT.md#closing-a-dataset) may read it |
+| `/datasets/{id}` | PATCH | edit; manage for `name`, `is_global`, `everyone_level`, `assistant_closed` and `map_dims`; admin for `storage_config_id` | Update name, description, media fields, `segmentation_config`, `default_view_id`, visibility, whether the [assistant](ASSISTANT.md#closing-a-dataset) may read it |
 | `/datasets/{id}` | DELETE | manage | Delete (202, server job) |
 | `/datasets/{id}/samples` | POST | edit | Add samples |
 | `/datasets/{id}/samples` | GET | view | List samples (`{"items", "total"}`) |
