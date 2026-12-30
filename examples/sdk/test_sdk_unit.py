@@ -342,6 +342,7 @@ def test_visualization_returns_resolved_fit_size(monkeypatch, requested, expecte
     dataset._id = 7
     dataset.client = Mock()
     dataset.client.get_map_state.return_value = {}
+    dataset.client.get_dataset_by_id.return_value = {'id': 7}  # no map_dims: a server from before the layouts setting
     dataset.client.hold_map_placement.return_value = {'held_until': None}  # a field without a map yet
     dataset.client.get_vectors.return_value = {
         'total': 8,

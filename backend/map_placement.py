@@ -12,6 +12,9 @@ smallest, then the similarity-weighted mean of the neighbours within twice their
 times worse there (docs/architecture/JOBS.md). The sample's place in the map's 3D layout is found the same way, in
 the same write, from those of its neighbours that have a 3D place; with none it gets none.
 
+On a flat map (its 2D places are a view of its 3D layout) the neighbours are taken among those that have a 3D place,
+the sample's 3D place is found from them and its 2D place is the view of that; with none it stays queued.
+
 A scheduler (``schedule_placements``) queues one job per map with samples waiting, up to the newest one
 waiting then (its barrier), so a job ends even while ingest continues and the dataset's other maintenance
 work gets its turn. Each step places one batch: the lookups run in parallel, one batch of samples per
@@ -31,7 +34,13 @@ import asyncpg
 import numpy as np
 
 from . import job_queue
-from .coordinates import SAVE_PROJECTED_COORDINATES, MapModelChanged, MapRefitActive, check_map_fence
+from .coordinates import (
+    SAVE_PROJECTED_COORDINATES,
+    MapModelChanged,
+    MapRefitActive,
+    check_map_fence,
+    lock_map_places,
+)
 from .diskspace import COORDINATE_ROW_BYTES, require_free_space
 from .job_runner import StepResult
 
@@ -67,7 +76,7 @@ CROSS JOIN LATERAL (
     JOIN embedding_coordinates c ON c.sample_id = e.sample_id AND c.field_name = e.field_name
     JOIN samples s ON s.dataset_id = e.dataset_id AND s.id = e.sample_id
     WHERE e.field_name = $2 AND s.dataset_id = $3 AND e.sample_id <> q.sample_id
-      AND c.x IS NOT NULL AND c.y IS NOT NULL
+      AND c.x IS NOT NULL AND c.y IS NOT NULL{in_layout3}
     ORDER BY {order}
     LIMIT {neighbours}
 ) n
@@ -79,9 +88,11 @@ INDEXED = 'e.vector::vector({dimension}) <=> q.vector::vector({dimension})'
 EXACT = '(e.vector::vector({dimension}) <=> q.vector::vector({dimension})) + 0'
 
 
-def lookup_sql(dimension: int, *, exact: bool = False) -> str:
+def lookup_sql(dimension: int, *, exact: bool = False, flat: bool = False) -> str:
+    """`flat`: the map is a flat one, so only mapped samples that have a 3D place are neighbours."""
     order = (EXACT if exact else INDEXED).format(dimension=int(dimension))
-    return _LOOKUP.format(dimension=int(dimension), order=order, neighbours=NEIGHBOURS)
+    in_layout3 = ' AND c.x3 IS NOT NULL' if flat else ''
+    return _LOOKUP.format(dimension=int(dimension), order=order, neighbours=NEIGHBOURS, in_layout3=in_layout3)
 
 
 def place(positions: np.ndarray, distances: np.ndarray) -> np.ndarray:
@@ -95,7 +106,7 @@ def place(positions: np.ndarray, distances: np.ndarray) -> np.ndarray:
     return (positions[close] * weights[close, None]).sum(axis=0) / weights[close].sum()
 
 
-async def _lookup(pool, sample_ids, field, dataset_id, dimension, *, exact=False):
+async def _lookup(pool, sample_ids, field, dataset_id, dimension, *, exact=False, flat=False):
     """{sample_id: [(distance, x, y, x3, y3, z3), ...]} for the samples, nearest first, from one connection; the
     last three None for a neighbour with no place in the 3D layout."""
     async with pool.acquire(timeout=30) as connection, connection.transaction(readonly=True):
@@ -108,7 +119,7 @@ async def _lookup(pool, sample_ids, field, dataset_id, dimension, *, exact=False
             'SET LOCAL plan_cache_mode = force_custom_plan',
         )
         rows = await connection.fetch(
-            lookup_sql(dimension, exact=exact),
+            lookup_sql(dimension, exact=exact, flat=flat),
             list(sample_ids),
             field,
             dataset_id,
@@ -122,20 +133,23 @@ async def _lookup(pool, sample_ids, field, dataset_id, dimension, *, exact=False
     return found
 
 
-async def _neighbours(pool, sample_ids, field, dataset_id, dimension, lookups):
+async def _neighbours(pool, sample_ids, field, dataset_id, dimension, lookups, *, flat=False):
     """Each sample's neighbours, looked up in parallel batches; a sample the index came up short for (a
     dataset that is a small part of a shared field's index) is looked up exactly."""
     batches = [sample_ids[start : start + LOOKUP_BATCH] for start in range(0, len(sample_ids), LOOKUP_BATCH)]
     found: dict = {}
     for start in range(0, len(batches), lookups):
         parts = await asyncio.gather(
-            *(_lookup(pool, batch, field, dataset_id, dimension) for batch in batches[start : start + lookups]),
+            *(
+                _lookup(pool, batch, field, dataset_id, dimension, flat=flat)
+                for batch in batches[start : start + lookups]
+            ),
         )
         for part in parts:
             found.update(part)
     short = [sample_id for sample_id in sample_ids if len(found.get(sample_id, ())) < NEIGHBOURS]
     if short:
-        found.update(await _lookup(pool, short, field, dataset_id, dimension, exact=True))
+        found.update(await _lookup(pool, short, field, dataset_id, dimension, exact=True, flat=flat))
     return found
 
 
@@ -244,17 +258,30 @@ async def _measure(pool, job, lookups):
                 after,
                 upper,
             )
+        flat = await connection.fetchval(
+            'SELECT flat_projection IS NOT NULL FROM embedding_layouts WHERE dataset_id = $1 AND field_name = $2',
+            dataset_id,
+            field,
+        )
         if waiting:
             await require_free_space(connection, len(waiting) * COORDINATE_ROW_BYTES, f'placing {len(waiting)} points')
     sample_ids = [row['sample_id'] for row in waiting]
     matching = [row['sample_id'] for row in waiting if row['dimension'] == dimension]
-    found = await _neighbours(pool, matching, field, dataset_id, dimension, lookups) if matching else {}
+    found = (
+        await _neighbours(pool, matching, field, dataset_id, dimension, lookups, flat=bool(flat)) if matching else {}
+    )
     placed, versions, unplaced = [], [], 0
     for row in waiting:
         neighbours = np.array(found.get(row['sample_id'], ()), dtype=np.float64).reshape(-1, 6)
         neighbours = neighbours[np.isfinite(neighbours[:, :3]).all(axis=1)]  # a zero vector has no cosine distance
         if not len(neighbours):
             unplaced += 1  # stays queued, for a later job (or a re-fit) to place
+            continue
+        if flat:
+            # Placed in the 3D layout alone: the statement that stores the row derives x, y from that place.
+            spot = place(neighbours[:, 3:], neighbours[:, 0])
+            placed.append((row['sample_id'], None, None, *(float(v) for v in spot)))
+            versions.append(row['vector_version'])
             continue
         x, y = place(neighbours[:, 1:3], neighbours[:, 0])
         # In the map's 3D layout too, from the neighbours that have a place in it (None became NaN above). With none,
@@ -303,6 +330,8 @@ def handler(pool, lookups: int = 1):
                 # Looked up on a map that is being re-fitted or was replaced: these samples stay queued.
                 logger.info('Map placement on dataset %s, %s: %s', dataset_id, field, error)
                 return
+            # Before the hold's row lock: a write of 3D places holds this one while it updates that row.
+            await lock_map_places(connection, dataset_id, field, shared=True)
             if await _held(connection, dataset_id, field, lock=True):
                 logger.info(
                     'Map placement on dataset %s, %s: a full layout holds it; samples stay queued',

@@ -217,6 +217,8 @@ async def create_schedule(id: int, body: ScheduleCreate, user: dict = Depends(re
                 detail=f"The map of {target!r} comes from this mirror's primary, which re-fits it: its coordinates "
                 'arrive with the sync',
             )
+        if not review:
+            await map_refit.refuse_refit_where_flat(connection, id, target)
         now = await connection.fetchval('SELECT clock_timestamp()')
         rule = {**body.model_dump(), 'time_of_day': _time(body.time)}
         row = await connection.fetchrow(

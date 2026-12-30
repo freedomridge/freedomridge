@@ -6,6 +6,43 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
 ## Unreleased
 
+### Upgrade notes
+
+- **A dataset now says which layouts its maps have** (`map_dims`: `2d` 2D only, `3d` 3D only, or `both` 2D and 3D),
+  by migration `0051_map_dims.sql`; apply it with `scripts/apply_migrations.sh` as usual. It adds two columns and
+  needs no stopped app. A dataset that is there gets `both` where one of its maps has a 3D layout, else `2d`; a new
+  dataset starts with `2d`. Nothing is fitted or removed by the upgrade: a `both` dataset may hold maps that have no
+  3D layout yet, and each gets one at its next fit.
+- **`compute_visualization()` follows the setting.** On a dataset set to `both` it makes two fits where it made one,
+  so a script that runs it nightly on a dataset with a 3D layout takes about twice as long; pass `dims=2` or
+  `dims=3` to make one layout. `dims=3` on a `2d` dataset, and `dims=2` on a `3d` one, raise `ValueError` with how
+  to change the setting.
+- **An SDK older than this release against this server** still uploads a 2D layout and ends without the new last
+  call: on a `2d` dataset an old 3D layout of that map stays until a fit by this release's SDK or by the server
+  removes it, and on a `3d` dataset its 2D layout makes the map an ordinary one with both layouts. A 3D layout it
+  uploads in several requests onto a `3d` dataset is seen from the side its first request was widest on. Upgrade
+  the SDK with the server.
+- **Scheduled re-fits and "3D only" exclude each other for now.** A re-fit makes a 2D layout. `3d` is refused for a
+  dataset with a map that has a re-fit scheduled (one that is switched off too: delete the schedule) or queued (let
+  it finish, or cancel it), and for one with a map that a re-fit has laid out before, which nothing lifts yet. No
+  re-fit is scheduled for a `3d` dataset, or for a map still flat from when its dataset was one (fit it once under
+  the present setting first).
+
+### Added
+
+- **A dataset's layouts setting** (`map_dims`): 2D only, 3D only, or 2D and 3D, changed by a manager of the dataset
+  (`PATCH /datasets/{id}`, `client.update_dataset(id, map_dims=...)`). It decides what the next fit of each map
+  stores; the answer to a change, and the dataset's own answer, list the maps whose next fit removes a layout
+  (`will_remove`). Under 3D only just the 3D layout is fitted, and the map's 2D places are that layout seen from its
+  widest side, so every 2D reader of the map (the 2D view, lassos, a mirror) goes on working. The setting is
+  recorded in a version and put back by a revert, logged for followers, and read-only on a mirror.
+- **The SDK and the server's own fit follow the setting**: `compute_visualization(field)` and
+  `POST /embeddings/reduce` fit what it says, and a fit ends with `POST /embeddings/layout-complete`
+  (`client.layout_complete`), in which the server removes what the setting does not keep and ranks the map. A fit
+  whose dataset's setting changed while it ran is refused (409) and stores nothing more.
+- **New samples on a 3D-only map** are placed from their nearest mapped neighbours' 3D places, and their 2D place is
+  derived from that in the same write.
+
 ### Fixed
 
 - **Storing a map's 3D layout no longer depends on what the database knows of the map.** While PostgreSQL had no
@@ -57,6 +94,12 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   A list that is counted for the first time (of a list field just made, or on a mirror) is said to be complete only once
   a statistics run finds a moment in which nothing is being written to the dataset. How it works:
   [Field registry](docs/architecture/FIELD_REGISTRY.md#a-list-is-never-said-complete-while-it-is-not).
+
+### Known limits
+
+- A sample none of whose neighbours has a 3D place gets no place on a 3D-only map until the map is fitted again.
+- A mirror does not obey the copied setting, and 3D layouts do not travel to a mirror yet.
+- Patch maps are not touched by the setting: a patch scale keeps the layouts it has.
 
 ## 3.5.0 (2026-12-27)
 

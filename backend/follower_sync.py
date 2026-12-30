@@ -1108,10 +1108,11 @@ async def write_settings(connection, dataset_id: int, dataset: dict, primary_hos
     name = await local_name(connection, dataset['name'], primary_host, origin, dataset_id)
     await connection.execute(
         """UPDATE datasets SET name = $2, description = $3, media_fields = $4, grid_media_field = $5,
-                  modal_media_field = $6, segmentation_config = $7::jsonb, default_view_id = $8
+                  modal_media_field = $6, segmentation_config = $7::jsonb, default_view_id = $8,
+                  map_dims = COALESCE($9, map_dims)
            WHERE id = $1 AND (name, description, media_fields, grid_media_field, modal_media_field,
-                              segmentation_config, default_view_id)
-                 IS DISTINCT FROM ($2, $3, $4, $5, $6, $7::jsonb, $8)""",
+                              segmentation_config, default_view_id, map_dims)
+                 IS DISTINCT FROM ($2, $3, $4, $5, $6, $7::jsonb, $8, COALESCE($9, map_dims))""",
         dataset_id,
         name,
         dataset.get('description'),
@@ -1120,6 +1121,7 @@ async def write_settings(connection, dataset_id: int, dataset: dict, primary_hos
         dataset.get('modal_media_field'),
         dataset.get('segmentation_config') or {},
         default_view,
+        dataset.get('map_dims'),  # a primary from before the setting sends none: the copy keeps its own
     )
 
 

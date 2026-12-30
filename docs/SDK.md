@@ -2689,9 +2689,43 @@ dataset.compute_visualization(
 # Method: "umap" (default), "pca" (cheap/deterministic), or "tsne"
 dataset.compute_visualization(field_name="clip", method="pca")
 
-# The map's 3D layout, for the panel's 3D view: a second layout of the same points
+# The map's 3D layout alone, for the panel's 3D view: a second layout of the same points
+# (on a dataset whose layouts setting is "both", see below)
 dataset.compute_visualization(field_name="clip", dims=3)
 ```
+
+Which layouts a call stores is the dataset's **layouts setting**, `map_dims`:
+
+```python
+dataset.map_dims                                    # "2d", "3d" or "both"
+client.update_dataset(dataset.id, map_dims="both")  # needs the manage level; changes what the NEXT fit stores
+dataset.compute_visualization("clip")               # fits what the setting says
+```
+
+- `"2d"`: the 2D map, as before. A 3D layout the map still has from an earlier setting is removed when the fit ends.
+- `"3d"`: only the 3D layout is fitted. The map is then a flat map: each point's 2D place is its 3D place seen from
+  the layout's widest side, so the 2D view shows the same layout from one side. No 2D fit is made.
+- `"both"`: two fits, the 2D first, each a layout of its own. A script that ran `compute_visualization` nightly on a
+  dataset that has a 3D layout now makes both fits and takes about twice as long; pass `dims=2` or `dims=3` to make
+  one.
+
+`dims=` makes that one layout and is refused with `ValueError`, before any vector is read, where it names a layout
+the setting lacks. The answer of `update_dataset` lists, under `will_remove`, the maps whose next fit removes a
+layout under the new value; nothing is removed by the change itself, and `client.get_dataset_by_id` goes on giving
+that list until those fits are made. A fit reads the setting once, before it reads
+a vector, and the server refuses its uploads (409, "the setting changed") if the setting is changed while it runs:
+run it again. The fit ends with one call in which the server removes what the setting does not keep and ranks the
+map (`client.layout_complete`); if that call fails the places are stored, and the error names the call to make
+again without fitting. The result has `layouts`, what was stored (`["2d"]`, `["3d"]` or both).
+
+`"3d"` cannot be chosen for a dataset with a map that has scheduled re-fits (a re-fit makes a 2D layout). The refusal
+names the map and why: a re-fit that is scheduled (delete the schedule) or queued (let it finish, or cancel it), or
+a map that a re-fit has laid out before, which nothing lifts yet. A patch scale is not touched by the setting and
+keeps both layouts. Against
+a server without the setting, and on a mirror, `compute_visualization` is as it was: `dims` alone decides.
+`fridge.flat_view.flat_projection(places)` gives the nine numbers of a flat map's view for places computed
+elsewhere; `client.upload_coordinates3(..., map_dims="3d", flat_projection=numbers)` stores them with the places, and
+without them the server keeps the map's own view or computes one from the first places it is sent.
 
 A fit on a sample projects the points it left out through the fitted model, and for each of them it first finds
 the nearest fitted points. On a machine with a CUDA graphics card and PyTorch (the `cuda` extra) that search is an
@@ -2702,9 +2736,9 @@ over it in parts, so a card that is shared with a training will do. If the card 
 or part way, the run prints why once (and warns) and goes on with the index: it does not fail. Without a card
 nothing changes, and neither does a scheduled re-fit, whose fit runs under a memory allowance of its own.
 
-`dims=3` fits a layout of its own in three dimensions, with the same settings and the same choices of
-`fit_sample_size` and `method`. It is independent of the 2D map: it does not move the map's points, and laying the
-map out again does not move it. A point is on a map by its 2D place, so the field needs its 2D map first
+On a dataset set to `"both"`, `dims=3` fits a layout of its own in three dimensions, with the same settings and the
+same choices of `fit_sample_size` and `method`. It is independent of the 2D map: it does not move the map's points,
+and laying the map out again does not move it. A point is on a map by its 2D place, so the field needs its 2D map first
 (`compute_visualization(field)`, or it raises `ValueError` before reading any vector), and a sample that is not on
 the map gets no 3D place and is counted in the result's `not_on_map`.
 `client.upload_coordinates3(dataset_id, field, [{"sample_id", "x3", "y3", "z3"}, ...])` stores 3D places

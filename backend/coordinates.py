@@ -11,6 +11,7 @@ from typing import Optional
 # every sample of it was deleted. One key lookup, made only when the upload added points and moved none; a map with
 # no count (a patch scale, a map never ranked) isn't asked. A whole-field delete gives the map a new id itself
 # (bulk_jobs). An unchanged point isn't written, and a row the upsert updated has xmax set, one it inserted has 0.
+# Answers `moved` and `added` too, which an upload onto a flat map is judged by.
 SAVE_COORDINATES = """
 WITH written AS (
 INSERT INTO embedding_coordinates AS c (sample_id, field_name, x, y, dataset_id)
@@ -32,7 +33,7 @@ RETURNING c.xmax <> '0'::xid AS moved
 SELECT moved OR (added AND COALESCE(
     (SELECT total_points = 0 FROM embedding_viz_meta WHERE dataset_id = $4 AND field_name = $5),
     FALSE
-))
+)) AS new_layout, moved, added
 FROM summary
 """
 
@@ -44,6 +45,10 @@ FROM summary
 # $7 to $9: each point's place in the map's 3D layout, for a point that comes onto the map with one (the server's
 # placement of a new sample, from its neighbours' 3D places). NULL arrays, or a NULL in them, for none: unnest fills
 # the shorter arrays with NULLs. Only a new point takes them: one already on the map keeps the 3D place it has.
+#
+# On a flat map (embedding_layouts.flat_projection, read here) x, y are the flat view of the 3D place given and the
+# ones given are not used; x, y, x3, y3, z3 are written together, also on a point already there, or not at all (no 3D
+# place given). On any other map a point given without x, y is not written: it was placed for a map that was flat.
 SAVE_PROJECTED_COORDINATES = """
 WITH candidates AS MATERIALIZED (
     SELECT e.sample_id, e.field_name, e.xmin::text AS vector_version, v.x, v.y, v.expected_version, v.x3, v.y3, v.z3
@@ -57,12 +62,25 @@ WITH candidates AS MATERIALIZED (
     JOIN embeddings e ON e.dataset_id = $4 AND e.sample_id = v.sample_id AND e.field_name = $5
     ORDER BY e.sample_id
     FOR SHARE OF e
+), flat AS (
+    SELECT flat_projection FROM embedding_layouts
+    WHERE dataset_id = $4 AND field_name = $5 AND flat_projection IS NOT NULL
+), placed AS (
+    SELECT c.*, f.flat_projection IS NOT NULL AS on_flat, flat_place(c.x3, c.y3, c.z3, f.flat_projection) AS view
+    FROM candidates c LEFT JOIN flat f ON TRUE
 )
 INSERT INTO embedding_coordinates AS c (sample_id, field_name, x, y, dataset_id, x3, y3, z3)
-SELECT sample_id, field_name, x, y, $4, x3, y3, z3 FROM candidates
-WHERE expected_version IS NULL OR vector_version = expected_version
-ON CONFLICT (sample_id, field_name) DO UPDATE SET x = EXCLUDED.x, y = EXCLUDED.y
+SELECT sample_id, field_name, CASE WHEN on_flat THEN view[1] ELSE x END, CASE WHEN on_flat THEN view[2] ELSE y END,
+       $4, x3, y3, z3
+FROM placed
+WHERE (expected_version IS NULL OR vector_version = expected_version)
+  AND CASE WHEN on_flat THEN x3 ELSE x END IS NOT NULL
+ON CONFLICT (sample_id, field_name) DO UPDATE SET x = EXCLUDED.x, y = EXCLUDED.y,
+    x3 = CASE WHEN EXISTS (SELECT 1 FROM flat) THEN EXCLUDED.x3 ELSE c.x3 END,
+    y3 = CASE WHEN EXISTS (SELECT 1 FROM flat) THEN EXCLUDED.y3 ELSE c.y3 END,
+    z3 = CASE WHEN EXISTS (SELECT 1 FROM flat) THEN EXCLUDED.z3 ELSE c.z3 END
 WHERE (c.x, c.y) IS DISTINCT FROM (EXCLUDED.x, EXCLUDED.y)
+   OR (EXISTS (SELECT 1 FROM flat) AND (c.x3, c.y3, c.z3) IS DISTINCT FROM (EXCLUDED.x3, EXCLUDED.y3, EXCLUDED.z3))
 """
 
 # A patch scale ('clip_patch_4x4') has no rows of its own: its points are those of its tiles, the fields
@@ -118,7 +136,8 @@ def scale_tiles(field: str) -> Optional[list[str]]:
 # the order of the samples; the rows are then written through that key, by an upsert that always meets its row (it
 # is locked, so it cannot go) and updates the three columns. A join of the samples given to the map's rows left the
 # planner the choice of where to begin, and with no statistics of the field yet (a first map, or a field added since
-# the table was last analysed) it began at the map: measured for 10,000 places on a map of 50,000, 4.8 s and 3.5 s
+# the table was last analysed, which is what a fit of both layouts meets: the 3D places come seconds after the 2D
+# ones) it began at the map: measured for 10,000 places on a map of 50,000, 4.8 s and 3.5 s
 # against 0.12 s with statistics, and once 45 s. And the rows are not written by their address: after a wait for
 # another write of a row, the lock holds the row's new version, which this statement's own snapshot does not see, so
 # a write by address stores nothing there and says nothing (a tile's writers are not kept apart by a lock of their
@@ -161,12 +180,73 @@ SELECT (SELECT count(*) FROM given) AS given,
                    WHERE c.dataset_id = $5 AND c.field_name = ANY($7::text[]) AND c.x3 IS NOT NULL)) AS had_layout
 """
 
+# The 3D places of points of a flat map, or of a map this write makes one: x, y (flat_place) and x3, y3, z3 are
+# written together. $7: the nine numbers the request brings or the server computed from it; NULL: the map's own, read
+# here, so that a change of them after the caller's look-up cannot mix. $8: a sample with a vector that is not on the
+# map is put on it. Last occurrence wins, and a row that is that already is not written. Answers how many samples were
+# given, how many of them are on the map now, how many rows were written, and whether one that was on it changed.
+#
+# No join to embedding_coordinates or to embeddings: each sample given is looked up by the tables' keys (OFFSET 0
+# keeps the look-up one a sample), and the rows are written through the primary key (ON CONFLICT). A join left the
+# planner the choice of walking the whole map once for each sample given, which it took on a table it had no
+# statistics of yet (a first map, written again within the minute): measured, 58 s for 20,000 points against 0.7 s.
+SAVE_FLAT_PLACES = """
+WITH given AS (
+    SELECT DISTINCT ON (sample_id) sample_id, x3, y3, z3
+    FROM unnest($1::int[], $2::float8[], $3::float8[], $4::float8[]) WITH ORDINALITY AS u(sample_id, x3, y3, z3, ord)
+    ORDER BY sample_id, ord DESC
+), placed AS MATERIALIZED (
+    SELECT g.sample_id, g.x3, g.y3, g.z3, known.on_map, known.has_vector,
+           flat_place(g.x3, g.y3, g.z3, COALESCE($7::float8[], (
+               SELECT flat_projection FROM embedding_layouts WHERE dataset_id = $5 AND field_name = $6))) AS flat
+    FROM given g
+    CROSS JOIN LATERAL (
+        SELECT EXISTS (SELECT 1 FROM embedding_coordinates c
+                       WHERE c.sample_id = g.sample_id AND c.field_name = $6 AND c.dataset_id = $5) AS on_map,
+               EXISTS (SELECT 1 FROM embeddings e
+                       WHERE e.dataset_id = $5 AND e.sample_id = g.sample_id AND e.field_name = $6) AS has_vector
+        OFFSET 0
+    ) known
+), written AS (
+    INSERT INTO embedding_coordinates AS c (sample_id, field_name, x, y, dataset_id, x3, y3, z3)
+    SELECT p.sample_id, $6, p.flat[1], p.flat[2], $5, p.x3, p.y3, p.z3
+    FROM placed p
+    WHERE p.on_map OR ($8::boolean AND p.has_vector)
+    ORDER BY p.sample_id
+    ON CONFLICT (sample_id, field_name)
+        DO UPDATE SET x = EXCLUDED.x, y = EXCLUDED.y, x3 = EXCLUDED.x3, y3 = EXCLUDED.y3, z3 = EXCLUDED.z3
+        WHERE (c.x, c.y, c.x3, c.y3, c.z3)
+              IS DISTINCT FROM (EXCLUDED.x, EXCLUDED.y, EXCLUDED.x3, EXCLUDED.y3, EXCLUDED.z3)
+    RETURNING c.xmax <> '0'::xid AS was_there
+)
+SELECT (SELECT count(*) FROM given) AS given,
+       (SELECT count(*) FROM placed WHERE on_map) + (SELECT count(*) FROM written WHERE NOT was_there) AS on_map,
+       (SELECT count(*) FROM written) AS written,
+       EXISTS (SELECT 1 FROM written WHERE was_there) AS moved
+"""
+
 # After a whole 3D layout was stored in one write (the server's own fit): the 3D place of every other point on the
 # map goes. Such a point came onto the map while the layout was fitted and took its place from the layout being
 # replaced; under the new layout's id it would be a point of another layout. It counts as not in the 3D layout.
 CLEAR_OTHER_PLACES_3D = """
 UPDATE embedding_coordinates c SET x3 = NULL, y3 = NULL, z3 = NULL
 WHERE c.dataset_id = $1 AND c.field_name = $2 AND c.x3 IS NOT NULL AND NOT (c.sample_id = ANY($3::int[]))
+"""
+
+# The server's own 3D fit on a flat map: a row of the map the fit did not cover ($3: the samples it did) goes, and its
+# trigger queues the sample to be placed again. Its x, y would be a view of a layout that is no more.
+DELETE_OTHER_ROWS = """
+DELETE FROM embedding_coordinates WHERE dataset_id = $1 AND field_name = $2 AND NOT (sample_id = ANY($3::int[]))
+"""
+
+# After a '3d' fit's uploads: the rows of its flat map that are not the flat view of their own 3D place by the map's
+# projection (none, of an older layout, or another fit's). Plain equality: x, y came from flat_place with these numbers.
+DELETE_OFF_FLAT_VIEW = """
+DELETE FROM embedding_coordinates c USING embedding_layouts l
+WHERE c.dataset_id = $1 AND c.field_name = $2 AND l.dataset_id = $1 AND l.field_name = $2
+  AND l.flat_projection IS NOT NULL
+  AND (c.x3 IS NULL OR c.x <> (flat_place(c.x3, c.y3, c.z3, l.flat_projection))[1]
+       OR c.y <> (flat_place(c.x3, c.y3, c.z3, l.flat_projection))[2])
 """
 
 # A field with scheduled re-fits has one current model. Projection writes hold this
@@ -178,6 +258,14 @@ FROM embedding_map_state m LEFT JOIN jobs j ON j.id = m.active_job_id
 WHERE m.dataset_id = $1 AND m.field_name = $2
 FOR SHARE OF m
 """
+
+
+async def lock_map_places(connection, dataset_id: int, field: str, *, shared: bool = False) -> None:
+    """For the transaction: a write of 3D places, which may make a map flat or change its view, excludes every other
+    write of the map's places. 2D uploads and the placement of new samples share it."""
+    function = 'pg_advisory_xact_lock_shared' if shared else 'pg_advisory_xact_lock'
+    key = json.dumps(['map_places', dataset_id, field])
+    await connection.execute(f'SELECT {function}(hashtextextended($1, 0))', key)
 
 
 class MapRefitActive(Exception):

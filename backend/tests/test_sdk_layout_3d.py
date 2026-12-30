@@ -23,6 +23,9 @@ class RecordingClient:
     def get_map_state(self, dataset_id, field_name):
         return {'managed': True} if self.managed else {}
 
+    def get_dataset_by_id(self, dataset_id):
+        return {'id': dataset_id}  # no map_dims: a server from before the layouts setting
+
     def query_embeddings(self, dataset_id, field='clip', filters=None, sample_pct=100, include_fields=None):
         return {'points': [], 'total': len(self.on_map)}
 

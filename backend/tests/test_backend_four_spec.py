@@ -1493,6 +1493,9 @@ DATASET_KEYS = {
     'default_view',
     'map_layouts',
     'map_layouts3',
+    'flat_maps',
+    'will_remove',
+    'map_dims',
     'mirror',
 }
 

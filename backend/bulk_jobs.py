@@ -929,7 +929,7 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None, held=None
             )
             if not renewed:
                 await connection.execute(
-                    'UPDATE embedding_layouts SET layout3_id = NULL '
+                    'UPDATE embedding_layouts SET layout3_id = NULL, flat_projection = NULL '
                     'WHERE dataset_id = $1 AND field_name = $2 AND layout3_id IS NOT NULL',
                     dataset_id,
                     scale or request['field_name'],

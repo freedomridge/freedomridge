@@ -177,6 +177,7 @@ def sdk_fixture(monkeypatch, managed=False, refuse=False):
     sdk._id = 1
     sdk.client = SimpleNamespace(
         get_map_state=Mock(return_value={'managed': managed, 'model_id': str(uuid.uuid4()) if managed else None}),
+        get_dataset_by_id=Mock(return_value={'id': 1}),  # no map_dims: a server from before the layouts setting
         get_vectors=Mock(return_value={'total': 8, 'items': [{'sample_id': i, 'vector': [i, 1]} for i in range(1, 9)]}),
         upload_coordinates=Mock(side_effect=RuntimeError('upload refused') if refuse else None),
         recompute_viz_rank=Mock(),

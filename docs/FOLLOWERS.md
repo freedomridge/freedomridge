@@ -221,6 +221,10 @@ itself after a 429, but not after a 503.
   region of the 3D layout, or by everything outside one, selects no samples on a mirror; its chip and a message say that
   the map has no 3D layout here, the SDK issues a `StaleLassoWarning`, and a bulk delete by it is refused. Making a 3D
   layout on the primary makes every follower read that map's coordinates again, as a re-fit does.
+  The primary's layouts setting (`map_dims`, which layouts its maps have) is copied with its other settings and is
+  read-only on the mirror, but the mirror does not obey it: a map of the mirror's own fields is fitted as before the
+  setting (2D unless a 3D layout is asked for), by the server and by the SDK. A primary's map that is fitted in 3D
+  only arrives as its 2D places, which are that layout seen from its widest side.
 - **Views that use a concept, or a range on sample ids** (`id > 15`, a `parent_id` range), stay on the primary:
   concepts belong to each instance, and each numbers its samples in its own order. The views panel lists them.
   Sample ids named outright (`id in [...]`, an object's `parent_id`) are translated.

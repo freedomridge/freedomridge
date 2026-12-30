@@ -15,7 +15,7 @@ import requests
 from fridge.core import client as sdk_client
 
 from backend import access, coordinates, dataset_schedules, job_queue, main, map_refit
-from backend.routers import auth, schedules
+from backend.routers import auth, datasets, schedules
 from backend.tests import test_field_registry_postgres
 from backend.tests.test_dataset_schedules import add_schedule
 from backend.tests.test_map_refit import FIELD, USER, map_points, seed
@@ -34,6 +34,7 @@ requires_database = pytest.mark.skipif(
 def http(monkeypatch):
     """Exercise production error handlers without starting the application's services."""
     monkeypatch.setattr(auth, 'get_optional_user', AsyncMock(return_value=USER))
+    monkeypatch.setattr(datasets, 'get_optional_user', AsyncMock(return_value=USER))  # the dataset's own answer
     monkeypatch.setitem(main.app.dependency_overrides, auth.get_current_user, lambda: USER)
 
     async def request(database, path, payload=None, params=None, method='POST'):
@@ -41,7 +42,8 @@ def http(monkeypatch):
         monkeypatch.setattr(schedules, 'db', database)
         transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
-            return await client.request(method, f'/api/datasets/1/{path}', json=payload, params=params)
+            address = f'/api/datasets/1/{path}'.rstrip('/')  # '' is the dataset itself
+            return await client.request(method, address, json=payload, params=params)
 
     return request
 
@@ -84,7 +86,7 @@ def test_sdk_waits_past_two_minutes_for_a_siblings_phase(registry_database, monk
 
             async def send(method, url, **kwargs):
                 nonlocal released, refusal
-                path = url.split('/api/datasets/1/')[1]
+                path = url.split('/api/datasets/1', 1)[1].lstrip('/')
                 if path == 'embeddings/coordinates' and refusal is not None:
                     if clock[0] < 180:
                         return refusal

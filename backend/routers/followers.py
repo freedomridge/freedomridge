@@ -809,7 +809,7 @@ async def follower_state(dataset_id: int, follower: dict = Depends(current_follo
     await subscription(db, follower, dataset_id)
     dataset = await db.fetchrow(
         """SELECT id, name, description, media_fields, grid_media_field, modal_media_field, segmentation_config,
-                  default_view_id FROM datasets WHERE id = $1""",
+                  default_view_id, map_dims FROM datasets WHERE id = $1""",
         dataset_id,
     )
     # A metadata field an older release left under a sample's own field's name goes as migration 0043 leaves it.

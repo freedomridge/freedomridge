@@ -97,6 +97,54 @@ places are given on a map where no point has one: that is asked of the points, n
 carries after every place was lost (its vectors replaced). A layout is of every point on the map or of none, so the
 server's own fit takes no limit on how many it fits.
 
+### A Dataset Says Which Layouts Its Maps Have, and a 3D-Only Map Is Seen Flat
+**Decision:** `datasets.map_dims` is `2d`, `3d` or `both`: which layouts the maps of the dataset's embedding fields
+have. It decides what the next fit of each map stores, and changing it writes nothing else. Under `3d` only the 3D
+layout is fitted, and the map is a **flat map**: each point's `x, y` are its 3D place seen from the layout's widest
+side. The map's row of `embedding_layouts` marks it with nine numbers, `flat_projection`: the middle `m` of the 3D
+places and two directions `u`, `v` of length one at right angles, with `x = (p - m) . u` and `y = (p - m) . v`. Null:
+the map's 2D places are a layout of their own.
+
+**Why a flat map keeps `x, y`:** a point is on a map by its 2D place, and the ranks, the scatter's sample, lassos,
+the placement's hold and a mirror all read `x, y`. A map with only 3D places would need a second way through each
+of them. Seen flat, a 3D-only map is an ordinary map to every reader, and a reader that wants to say what the 2D
+view is can: the map's answer has `flat`, the dataset's `flat_maps`.
+
+**One function, inside the statement that writes:** `flat_place(x3, y3, z3, projection)` in SQL derives the flat
+place. Every statement that writes a point of a flat map calls it there, reading the nine numbers from
+`embedding_layouts` in that statement (or taking the ones the request brings), and writes `x, y` and the 3D place
+together or neither. So a view cannot be mixed from two projections by a write that looked one up before another
+write changed it, and "is this row the view of its own 3D place" is plain equality: the row's `x, y` came from the
+same function with the same numbers.
+
+**The nine numbers are the fit's:** the SDK computes them once from the whole fit (the middle, and the two directions
+of greatest spread, each with its component largest in size positive, so the same layout gives the same view) and
+sends them with every upload; the server checks them (`fridge.flat_view`, one function for both). An upload without
+them keeps the map's own view, or on an empty map computes one from the places it brings.
+
+**A fit names the setting it started with, and ends with one call:** a fit takes minutes to hours, and the setting
+may change meanwhile. Every upload of a fit carries the setting it read before it read a vector, and the server
+refuses one that names another setting than the dataset has now (409), so two halves of a map are never stored under
+two settings. The fit's last call, `POST /embeddings/layout-complete`, then drops what the setting does not keep,
+and ranks the map: under `2d` the map's 3D layout, under `3d` the rows that are not the view of their own 3D place
+(points of an older layout that this fit did not cover). The drop is at the end, so an upload that breaks half way
+leaves the old layout whole and running the fit again repairs it; and it is a transaction of its own before the
+rank, so a rank that fails does not undo it.
+
+**Why the drop takes the ranks out first:** each cleared row is otherwise copied into its rank row by the trigger
+that keeps the two equal. Measured on a map of 3.7 million points, before this was built: 162 s and 21 GB of
+write-ahead log with the ranks in place, 70 s and 4.8 GB with them deleted first. The map is marked as having no
+ranks in the same transaction
+(`occupied_cells = 0, rank_stale = TRUE`, as a re-fit's publish marks it), so it is drawn from its coordinates until
+the rank is made, also when that fails. Where there is nothing to drop, nothing is touched.
+
+**What stays apart for now:** a scheduled re-fit makes a 2D layout and nothing else, so `3d` is refused on a dataset
+with a map that is managed or has a re-fit scheduled or queued, no re-fit is scheduled or started on a `3d` dataset
+or for a map that is still flat, and a revert that would restore `3d` beside a re-fit keeps the present setting and
+says so. A patch scale keeps both layouts whatever the setting, and is never flat. A mirror stores the setting its
+primary has, read-only like the dataset's other settings, and does not obey it: its own maps are fitted as before,
+and a flat map of its primary arrives as its `x, y`.
+
 ### A Selection in 3D Is a Region Cut Out by Lassos
 **Decision:** A lasso drawn on the 3D view takes every point the view draws inside its outline, whatever its depth.
 One lasso therefore goes through the whole cloud, and a part of it is selected by several: in 3D each further lasso

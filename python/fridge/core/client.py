@@ -145,6 +145,11 @@ def _raise_for_status(resp):
     raise requests.HTTPError(msg, response=resp)
 
 
+def _map_after(answer) -> dict:
+    """What an upload of places says of the map afterwards; nothing from a server older than the layouts setting."""
+    return {key: answer[key] for key in ("layout_id", "layout3_id", "flat") if key in answer}
+
+
 class _Session(requests.Session):
     """A requests.Session that applies a default timeout to every request.
 
@@ -1049,18 +1054,33 @@ class Client:
             out.setdefault(item["sample_id"], {})[item["field_name"]] = item["vector"]
         return out
 
-    def upload_coordinates(self, dataset_id, field_name, coordinates, batch_size=5000, model_id=None):
+    def upload_coordinates(
+        self,
+        dataset_id,
+        field_name,
+        coordinates,
+        batch_size=5000,
+        model_id=None,
+        map_dims=None,
+    ):
         """Upload 2D layout coordinates in batches, independently of vector storage.
 
         Projected points for a map with scheduled re-fits pass the current map's ``model_id``
         (``get_map_state``); the server refuses them (409) while a re-fit runs or after the map changed.
         Manual full layouts without that identity are refused on managed maps. Run a re-fit to
         change their layout. Managed/stale-model refusals are permanent and are not retried.
+
+        ``map_dims`` is for a fit: the dataset's layouts setting it started with. The server refuses the
+        upload (409) if the setting has changed since. Returns ``{"total"}`` and, as the server said after
+        the last batch, the map's ``layout_id``, ``layout3_id`` and whether it is ``flat``.
         """
         total = len(coordinates)
         params = {"field_name": field_name}
         if model_id is not None:
             params["model_id"] = str(model_id)
+        if map_dims is not None:
+            params["map_dims"] = map_dims
+        after: dict = {}
         for i in range(0, total, batch_size):
             batch = coordinates[i : i + batch_size]
             resp = self.session.post(
@@ -1069,33 +1089,66 @@ class Client:
                 json=batch,
             )
             _raise_for_status(resp)
-        return {"total": total}
+            after = _map_after(resp.json())
+        return {"total": total, **after}
 
-    def upload_coordinates3(self, dataset_id, field_name, coordinates, batch_size=5000) -> dict:
+    def upload_coordinates3(
+        self,
+        dataset_id,
+        field_name,
+        coordinates,
+        batch_size=5000,
+        map_dims=None,
+        flat_projection=None,
+    ) -> dict:
         """Upload a map's 3D layout in batches: ``[{"sample_id", "x3", "y3", "z3"}, ...]``.
 
         A second layout of the map's points, for the Embeddings panel's 3D view. Only a sample that is on
         the map (it has a 2D place) takes a 3D place; the others are counted in ``not_on_map``. The 2D map
-        is not touched. For a patch map give a tile's field name (``clip_patch_4x4_r0c0``): a bare scale's
+        is not touched. Where the dataset's ``map_dims`` is ``'3d'``, or the map is flat already, the upload
+        writes a flat map instead: its 2D places are the view of the 3D places that ``flat_projection`` (nine
+        numbers, see ``fridge.flat_view``) gives, sent with every batch. ``map_dims`` is as in
+        ``upload_coordinates``. For a patch map give a tile's field name (``clip_patch_4x4_r0c0``): a bare scale's
         is refused (400), as is a map with scheduled re-fits (409), which lay it out themselves. Returns
-        ``{"updated", "not_on_map"}`` summed over the batches.
+        ``{"updated", "not_on_map"}`` summed over the batches, with ``layout_id``, ``layout3_id`` and ``flat``
+        as in ``upload_coordinates``.
 
         With no coordinates one empty request is still sent: it stores nothing, and the server answers it
         as it would the real one where the caller has no edit level (403) or the server is older than 3D
         layouts (404). ``compute_visualization(dims=3)`` asks that before its fit.
         """
         summed = {"updated": 0, "not_on_map": 0}
+        params = {"field_name": field_name}
+        if map_dims is not None:
+            params["map_dims"] = map_dims
         for i in range(0, max(len(coordinates), 1), batch_size):
             resp = self.session.post(
                 f"{self.base_url}/datasets/{dataset_id}/embeddings/coordinates3",
-                params={"field_name": field_name},
-                json=coordinates[i : i + batch_size],
+                params=params,
+                json=(
+                    coordinates[i : i + batch_size]
+                    if flat_projection is None
+                    else {"places": coordinates[i : i + batch_size], "flat_projection": list(flat_projection)}
+                ),
             )
             _raise_for_status(resp)
             answer = resp.json()
             summed["updated"] += answer["updated"]
             summed["not_on_map"] += answer["not_on_map"]
+            summed.update(_map_after(answer))
         return summed
+
+    def layout_complete(self, dataset_id, field_name, map_dims, layout_id=None, layout3_id=None) -> dict:
+        """A fit's last call, after all its uploads: ``map_dims`` is the setting it started with, and the ids are
+        those its uploads were answered with, None for a layout it did not store. The server drops what the
+        setting does not keep and ranks the map. Returns ``{"dropped", "reason", "removed", "ranked"}``."""
+        resp = self.session.post(
+            f"{self.base_url}/datasets/{dataset_id}/embeddings/layout-complete",
+            json={"field_name": field_name, "map_dims": map_dims, "layout_id": layout_id, "layout3_id": layout3_id},
+            timeout=(10, 3600),
+        )
+        _raise_for_status(resp)
+        return resp.json()
 
     def get_map_state(self, dataset_id, field_name) -> dict:
         """A field's map: its current model (``model_id``, ``artifact_location``/``artifact_path``,
@@ -1893,7 +1946,7 @@ class Client:
         return resp.json()
 
     def update_dataset(self, dataset_id, **kwargs) -> dict:
-        """Update dataset settings (name, description, media_fields, segmentation_config, etc.)."""
+        """Update dataset settings (name, description, media_fields, segmentation_config, map_dims, etc.)."""
         resp = self.session.patch(f"{self.base_url}/datasets/{dataset_id}", json=kwargs)
         _raise_for_status(resp)
         return resp.json()
