@@ -46,12 +46,12 @@ async function openWith(page: Page, stage: object, fields: string[]) {
     await page.goto(`/datasets/${dsId}`);
 }
 
-// Answers the facet stream with `refusal` in place of every field, the first `times` times.
-async function refuseFacets(page: Page, refusal: object, times: number) {
+// Answers the facet stream with `refusal` in place of every field, for as long as `refusing` says so.
+async function refuseFacets(page: Page, refusal: object, refusing: () => boolean) {
     let refused = 0;
     await page.route(`**/datasets/${dsId}/field-stats`, async (route: Route) => {
         const body = route.request().postDataJSON();
-        if (!body?.fields || refused >= times) return route.continue();
+        if (!body?.fields || !refusing()) return route.continue();
         refused += 1;
         const lines = [...body.fields.map((name: string) => ({ name, refusal })), { done: true }];
         await route.fulfill({ contentType: 'application/x-ndjson', body: lines.map(line => `${JSON.stringify(line)}\n`).join('') });
@@ -60,13 +60,16 @@ async function refuseFacets(page: Page, refusal: object, times: number) {
 }
 
 test('a concept rescored mid-stream: the fields wait for its scoring, then fill in when they retry', async ({ page }) => {
-    const refused = await refuseFacets(page, { status: 409, detail: RESCORED }, 1);
+    // Refused until the sentence was seen: the page retries at the next 5 s of its own clock, which can be a moment away.
+    let seen = false;
+    const refused = await refuseFacets(page, { status: 409, detail: RESCORED }, () => !seen);
     await openWith(page, { type: 'filter', description: 'level >= 55', filter: { field: 'level', operator: '>=', value: 55 } }, ['brightness']);
     await expectTotal(page, 6);
     const sidebar = page.getByTestId('panel-filters');
     const brightness = sidebar.getByTestId('facet-status-brightness');
     await expect(brightness).toHaveText('Dataset values · waiting for concept scoring…');
-    expect(refused()).toBe(1);
+    seen = true;
+    expect(refused()).toBeGreaterThan(0);
     await expect(brightness).toHaveText(/Filtered values/, { timeout: 15_000 });  // the 5 s retry
     await expect(sidebar.getByText('550 - 600', { exact: true })).toBeVisible();
 });
@@ -93,9 +96,11 @@ test('fields refused at different moments retry together, in one request', async
     await expandField(page, 'level');
     await expect(sidebar.getByTestId('facet-status-level')).toHaveText(waiting);
     const levelAsked = requests.findIndex(fields => fields.includes('level'));
-    // Each field used to retry 5 s after its own refusal, in a request of its own.
-    await expect.poll(() => requests.length, { timeout: 12_000 }).toBeGreaterThan(levelAsked + 1);
-    expect(requests[levelAsked + 1]).toEqual(['brightness', 'level']);
+    // Each field used to retry 5 s after its own refusal, in a request of its own. Looked at is level's first retry:
+    // brightness's turn may come once more, alone, while level's first request is still on its way.
+    const levelAgain = () => requests.findIndex((fields, i) => i > levelAsked && fields.includes('level'));
+    await expect.poll(levelAgain, { timeout: 12_000 }).toBeGreaterThan(levelAsked);
+    expect(requests[levelAgain()]).toEqual(['brightness', 'level']);
     const recovering = requests.length;
     refusing = false;
     await expect(sidebar.getByTestId('facet-status-brightness')).toHaveText(/Filtered values/, { timeout: 15_000 });

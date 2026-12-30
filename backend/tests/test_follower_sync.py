@@ -1678,6 +1678,8 @@ def test_patch_search_relays_only_when_the_seed_s_scale_isn_t_held_here(monkeypa
         from backend.models import PatchSearchRequest
         from backend.routers import search
 
+        # What a process remembers of a dataset for a minute: this test's own, not what an earlier one left.
+        monkeypatch.setattr(follower_search, '_held_here', {})
         created, link_id, mirror = await mirror_with_own_patches(monkeypatch, database)
         monkeypatch.setattr(search, 'db', database)
         monkeypatch.setattr(search, 'get_optional_user', AsyncMock(return_value=None))

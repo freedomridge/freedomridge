@@ -76,8 +76,12 @@ test('the rows on the screen are asked for first: cells mounted beyond the scree
         await overlayOn(page, 'masks');
         const { on, beyond } = await cellsOnScreen(page);
         await expect.poll(() => [...on].every(id => media.heldImages.some(ask => ask.sampleId === id)), { timeout: 30_000 }).toBe(true);
-        const beyondAsked = new Set(media.heldImages.map(ask => ask.sampleId).filter(id => beyond.has(id)));
-        expect(beyondAsked.size, 'cells beyond the screen whose images were asked for (more than 16, to wait)').toBeGreaterThan(16);
+        // The browser may ask for the images beyond the screen after those on it.
+        const askedBeyond = () => new Set(media.heldImages.map(ask => ask.sampleId).filter(id => beyond.has(id)));
+        await expect.poll(() => askedBeyond().size, {
+            timeout: 30_000, message: 'cells beyond the screen whose images were asked for (more than 16, to wait)',
+        }).toBeGreaterThan(16);
+        const beyondAsked = askedBeyond();
 
         // The cells beyond the screen load first, and take the 16 places.
         await letImagesGo(media, beyondAsked);

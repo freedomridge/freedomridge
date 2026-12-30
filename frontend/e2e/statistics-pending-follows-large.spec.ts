@@ -32,7 +32,9 @@ const WIDE = 1_200;
 // The name is the run's own: the id of the shared fixture dataset its global setup made (e2e/api.ts, readState), new
 // for every Playwright run against a server. A run that was stopped, or whose last test never began, leaves its
 // dataset under another name, and the next run's first beforeAll removes it (removeLeftovers), as global setup removes
-// a crashed run's fixture; it is never taken for this run's. (scripts/ci_local.sh gives each run a new database.)
+// a crashed run's fixture; it is never taken for this run's. (scripts/ci_local.sh gives each run a new database.) Its
+// last part is the repeat's number: with --repeat-each several workers run this file at once, each repeat on a dataset
+// of its own, which no other repeat removes.
 const PREFIX = 'g32-spec-large-';
 const COMPLETE = 'g32 large, complete: ';
 
@@ -43,8 +45,9 @@ let lastStarted = false;  // the file's last test began: its worker removes the 
 test.beforeAll(async () => {
     test.setTimeout(1_800_000);
     cookie = await adminLogin();
-    const name = `${PREFIX}${readState().datasetId}`;
-    await removeLeftovers(cookie, PREFIX, name);
+    const run = `${PREFIX}${readState().datasetId}-`;
+    const name = `${run}${test.info().repeatEachIndex}`;
+    await removeLeftovers(cookie, PREFIX, run);
     const listed = await apiFetch(cookie, '/datasets') as Array<{ id: number; name: string; description?: string | null }>;
     const found = listed.find(dataset => dataset.name === name);
     const description = found?.description ?? '';

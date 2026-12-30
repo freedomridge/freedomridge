@@ -836,10 +836,11 @@ for (const outcome of ['LOADED', 'FAILED'] as const) {
             await expect(button).toBeEnabled();
         }
         await expect(status).not.toContainText('A load was already running');
-        expect(loads, 'no load request sent').toBe(0);
-        // The listing is read when the page opens (and reloads), and again when the followed job ends.
+        // The listing is read when the page opens (and reloads), and again when the followed job ends: that last read is on
+        // its way when a failure is already shown (the job's own answer says it), so it is waited for.
+        await expect.poll(() => listings.at(-1), { message: 'the last listing read' }).toBe('after the job');
         expect(listings.filter(read => read === 'while it runs').length, 'listing reads while the job ran').toBeGreaterThanOrEqual(2);
-        expect(listings.at(-1), 'the last listing read').toBe('after the job');
+        expect(loads, 'no load request sent').toBe(0);
     });
 }
 

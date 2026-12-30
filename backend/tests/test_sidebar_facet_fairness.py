@@ -7,15 +7,15 @@ slots a stalled waiter cannot use are not left idle.
 
 import asyncio
 import collections
-import math
 import os
-import time
 
 import asyncpg
 
 from backend.routers import datasets
 from backend.tests.test_field_registry_postgres import registry_database  # noqa: F401
+from backend.tests.test_sidebar_facet_handoff import counting_takes
 from backend.tests.test_sidebar_facet_r3 import worker_pool
+from backend.tests.test_sidebar_facet_stream import until
 
 
 async def four(connection):
@@ -99,6 +99,7 @@ def test_a_small_request_runs_at_its_share_beside_a_big_one_in_another_worker(
         other = await worker_pool()
         big_slots, small_slots = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
         big, small = datasets._FacetSlots(8, big_slots), datasets._FacetSlots(8, small_slots)
+        won = counting_takes(small_slots)
         hold, count = 0.05, 40
 
         async def field(worker, owner):
@@ -107,13 +108,17 @@ def test_a_small_request_runs_at_its_share_beside_a_big_one_in_another_worker(
 
         fields = [asyncio.ensure_future(field(big, 'big')) for _ in range(1000)]
         try:
-            await asyncio.sleep(1.5 * hold)  # the big request holds every slot
-            asked = time.monotonic()
+            await until(
+                'the big request holds every slot and waits for more',
+                lambda: len(big_slots.held) == 4 and big_slots.wanting,
+                lambda: (big_slots.held, big_slots.wanting),
+            )
+            before = sum(each.done() for each in fields)
             await asyncio.wait_for(asyncio.gather(*[field(small, 'small') for _ in range(count)]), 30)
-            took = time.monotonic() - asked
-            share = 4 // 2
-            ideal = hold + math.ceil(count / share) * hold  # one big field, then its half of the slots
-            assert took < ideal + 0.3, (took, ideal)
+            beside = sum(each.done() for each in fields) - before
+            # Counted, not timed: a slow moment holds both requests' fields alike.
+            assert len(won) == 4 // 2, won  # each slot of its half won once, then kept from field to field
+            assert beside < 2 * count, beside  # about one big field for each small one; two beside a third of the slots
             assert sum(each.done() for each in fields) < 1000 / 4  # long before the big request ends
         finally:
             for each in fields:

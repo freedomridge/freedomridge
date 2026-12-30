@@ -160,8 +160,9 @@ test.describe('an applied id list over 50,000', () => {
         await expect.poll(() => saved(page)).toContain('"expired":true');
         expect(await saved(page)).not.toContain(String(ids[ids.length - 1]));
 
+        // As in the Select All test above: what the reloaded page sends, not what the page before it was still sending.
+        await page.reload({ waitUntil: 'commit' });
         const sent = recordRequests(page);
-        await page.reload();
         await expectTotal(page, TOTAL);
         await expectExpired(page, description);
 

@@ -47,6 +47,8 @@ def test_a_worker_alone_keeps_its_slots_for_its_next_fields(registry_database, m
 
     async def scenario(database):
         monkeypatch.setattr(datasets, '_database_slot_count', two)
+        # The wait before asking again, a minute on average here: a pause between fields would outlast the ceiling.
+        monkeypatch.setattr(datasets, '_FACET_SLOT_RETRY_S', 60)
         database_slots = datasets._DatabaseSlots(database.pool)
         won = counting_takes(database_slots)
         slots = datasets._FacetSlots(4, database_slots)
@@ -61,13 +63,10 @@ def test_a_worker_alone_keeps_its_slots_for_its_next_fields(registry_database, m
                 await asyncio.sleep(0.02)
                 state['running'] -= 1
 
-        started = time.monotonic()
         try:
             await asyncio.wait_for(asyncio.gather(*[field(owner) for owner in 'AB' * 15]), 30)
-            elapsed = time.monotonic() - started
             assert len(won) == 2  # one key per slot, each kept from field to field
             assert state['peak'] == 2
-            assert elapsed < 30 * 0.02 / 2 + 0.25  # 15 rounds of 0.02 s, without a pause per field
             for n in range(1, len(starts) + 1):  # the requests still alternate
                 assert abs(starts[:n].count('A') - starts[:n].count('B')) <= 1
             assert slots.busy == 0 and not slots.turns

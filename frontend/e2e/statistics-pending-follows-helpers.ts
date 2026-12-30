@@ -782,11 +782,11 @@ export async function openBeforeFirstRun(page: Page, cookie: string, label: stri
 
 // --- The large spec's one dataset ---
 
-/** Every dataset whose name starts with `prefix` but `keep`, removed: what a run that was stopped, or whose last test
- * never began, left (the dataset of an earlier Playwright run against the same server). */
+/** Every dataset whose name starts with `prefix` but not with `keep`, removed: what a run that was stopped, or whose last
+ * test never began, left (the dataset of an earlier Playwright run against the same server). */
 export async function removeLeftovers(cookie: string, prefix: string, keep: string) {
     const listed = await apiFetch(cookie, '/datasets') as Array<{ id: number; name: string }>;
-    for (const dataset of listed.filter(each => each.name.startsWith(prefix) && each.name !== keep)) {
+    for (const dataset of listed.filter(each => each.name.startsWith(prefix) && !each.name.startsWith(keep))) {
         console.log(`G32SPEC removing a leftover large dataset: ${dataset.name} (${dataset.id})`);
         await removeDataset(cookie, dataset.id, 600_000).catch(error => {
             // One listed while its deletion was ending is gone by the time it is deleted again.
