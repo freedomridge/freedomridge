@@ -13,11 +13,13 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
+from backend import field_registry
 from backend.field_registry import cached_distinct_values, lock_field_lifecycle
 from backend.routers import datasets, versions
 from backend.tests import test_field_registry_postgres
 from backend.tests.statistics_helpers import refresh_during, run_refresh
 from backend.tests.test_field_registry_postgres import USER, ingest
+from backend.tests.test_map_refit_swap_ingest import pauses_at_the_gate
 from backend.tests.test_registry_rereview_refresh import settle
 
 registry_database = test_field_registry_postgres.registry_database
@@ -112,18 +114,18 @@ def test_interactive_exclusive_write_waits_for_an_ingest_in_flight(registry_data
     registry_database(scenario)
 
 
-def test_interactive_exclusive_write_gives_up_with_a_retryable_409(registry_database):
+def test_interactive_exclusive_write_gives_up_with_a_retryable_409(registry_database, monkeypatch):
     async def scenario(database):
         ids = (await ingest([{'a': 1}, {'a': 2}]))['ids']
         async with database.pool.acquire() as operation:
             async with operation.transaction():
                 await operation.execute('SELECT pg_advisory_xact_lock_shared(20261016, 1)')  # a long write
-                started = time.monotonic()
+                pauses, started = pauses_at_the_gate(monkeypatch), time.monotonic()
                 with pytest.raises(HTTPException) as error:
-                    await asyncio.wait_for(datasets.delete_sample(1, ids[0], USER), 10)
+                    await asyncio.wait_for(datasets.delete_sample(1, ids[0], USER), 30)
                 waited = time.monotonic() - started
         assert error.value.status_code == 409 and error.value.headers == {'Retry-After': '1'}
-        assert 1.5 < waited < 5
+        assert 1.5 < waited and sum(pauses) < 5
         assert await database.fetchval('SELECT count(*) FROM samples WHERE id = $1', ids[0]) == 1
 
     registry_database(scenario)
@@ -246,17 +248,16 @@ def test_two_callers_adopting_the_same_array_field_do_not_block_each_other(regis
                 holding.append(connection)
                 if len(holding) == 2:
                     both_holding.set()
-                await asyncio.wait_for(both_holding.wait(), 5)
+                await asyncio.wait_for(both_holding.wait(), 30)
 
         monkeypatch.setattr(datasets, 'lock_field_lifecycle', together)
-        started = time.monotonic()
-        await asyncio.gather(
-            *(
-                datasets.create_array_field(1, datasets.CreateArrayFieldRequest(field_name='reviewed'), USER)
-                for _ in range(2)
-            ),
-        )
-        assert time.monotonic() - started < 1.5
+        # One that waited for the other's gate would try for a minute, past the ceiling.
+        monkeypatch.setattr(field_registry, 'BOUNDED_LIFECYCLE_WAIT_SECONDS', 60)
+        creations = [
+            datasets.create_array_field(1, datasets.CreateArrayFieldRequest(field_name='reviewed'), USER)
+            for _ in range(2)
+        ]
+        await asyncio.wait_for(asyncio.gather(*creations), 30)
         assert (
             await database.fetchval(
                 "SELECT origin FROM dataset_fields WHERE dataset_id = 1 AND field_name = 'reviewed'",

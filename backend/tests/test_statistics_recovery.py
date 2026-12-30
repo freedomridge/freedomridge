@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import time
 
 import pytest
 
@@ -24,14 +23,14 @@ def test_blackholed_measurement_releases_its_snapshot_and_pool_connection(regist
             async def read(connection):
                 nonlocal backend_pid
                 backend_pid = await connection.fetchval('SELECT pg_backend_pid()')
+                await connection.execute('SET LOCAL idle_in_transaction_session_timeout = 0')  # the server ends nothing
                 port = connection._transport.get_extra_info('sockname')[1]
                 flows[port].set()
                 await connection.execute('SELECT 1')
 
-            started = time.monotonic()
+            # The proxy drops the connection for good: a wait for an answer on it would not end within the ceiling.
             with pytest.raises(statistics_measure.MeasurementTooLarge):
-                await asyncio.wait_for(statistics_measure._read_snapshot(pool, read), 3)
-            assert time.monotonic() - started < 2.5
+                await asyncio.wait_for(statistics_measure._read_snapshot(pool, read), 30)
 
             async def released():
                 return not await database.fetchval(
@@ -39,11 +38,12 @@ def test_blackholed_measurement_releases_its_snapshot_and_pool_connection(regist
                     backend_pid,
                 )
 
-            await wait_until(released, timeout=2)
+            await wait_until(released, timeout=30)
+            monkeypatch.setattr(statistics_measure, 'MEASURE_SECONDS', 20)  # the next one is not cut short
             assert (
                 await asyncio.wait_for(
                     statistics_measure._read_snapshot(pool, lambda connection: connection.fetchval('SELECT 42')),
-                    2,
+                    30,
                 )
                 == 42
             )

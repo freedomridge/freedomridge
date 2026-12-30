@@ -253,9 +253,9 @@ def test_tighter_route_timeout_and_sidebar_fallbacks(auth_database, monkeypatch)
                 await connection.execute("SET LOCAL statement_timeout='20ms'")
                 assert await connection.fetchval('SHOW statement_timeout') == '20ms'
                 # Run the sidebar helpers themselves with a real PostgreSQL timeout.
-                result = await datasets._safe_filter_query(connection.fetchval('SELECT pg_sleep(1)'))
+                result = await datasets._safe_filter_query(connection.fetchval('SELECT pg_sleep(60)'))
                 assert result is None
-            source, result = await datasets._facet_query(database.fetchval('SELECT pg_sleep(1)'), None)
+            source, result = await datasets._facet_query(database.fetchval('SELECT pg_sleep(60)'), None)
             assert source in ('cached', 'out_of_budget') and result is None
             fields = await label_fields.discover_fields(database.pool, 1, '__heatmap_fields__')
             return {'cached': ['all', 'values'], 'discovered': fields}
@@ -267,11 +267,10 @@ def test_tighter_route_timeout_and_sidebar_fallbacks(auth_database, monkeypatch)
                 'SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
                 'overlay-discovery:1:__heatmap_fields__',
             )
-            started = time.monotonic()
-            response = await client.get('/fallback')
+            # Each slow statement outlasts the ceiling, and the lock is held: only the time limits bring an answer.
+            response = await asyncio.wait_for(client.get('/fallback'), 30)
             assert response.status_code == 200, response.text
             assert response.json() == {'cached': ['all', 'values'], 'discovered': []}
-            assert time.monotonic() - started < 0.8
 
     auth_database(scenario)
 
@@ -285,14 +284,13 @@ def test_route_cannot_raise_guest_timeout_ceiling(auth_database, monkeypatch):
         @app.get('/raised-budget')
         async def raised_budget(user=Depends(auth.get_current_user)):
             async with database.pool.acquire() as connection, connection.transaction():
-                await connection.execute("SET LOCAL statement_timeout='10s'")
-                await connection.fetchval('SELECT pg_sleep(1)')
+                await connection.execute("SET LOCAL statement_timeout='60s'")
+                await connection.fetchval('SELECT pg_sleep(60)')
 
         await account(database, 'ceiling-guest')
         login_as(client, 'ceiling-guest')
-        started = time.monotonic()
-        assert (await client.get('/raised-budget')).status_code == 504
-        assert time.monotonic() - started < 0.5
+        # The route's own limit and its statement both outlast the ceiling: only the guest's limit brings the 504.
+        assert (await asyncio.wait_for(client.get('/raised-budget'), 30)).status_code == 504
 
     auth_database(scenario)
 

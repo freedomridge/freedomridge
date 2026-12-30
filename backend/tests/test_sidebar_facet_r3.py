@@ -7,7 +7,6 @@ import asyncio
 import json
 import logging
 import os
-import time
 
 import asyncpg
 import pytest
@@ -16,7 +15,7 @@ from fastapi import HTTPException
 from backend.routers import datasets
 from backend.tests.statistics_helpers import run_refresh
 from backend.tests.test_field_registry_postgres import USER, registry_database  # noqa: F401
-from backend.tests.test_sidebar_facet_stream import allow_access, lines_of, slow_brightness, stream_post
+from backend.tests.test_sidebar_facet_stream import allow_access, lift_budgets, lines_of, stream_post, until
 from backend.tests.test_sidebar_on_open import SELECTIVE, by_name, client, seed
 
 IMAGE = {'logic': 'AND', 'filters': [{'field': 'media_type', 'operator': '!=', 'value': 'object'}]}
@@ -104,14 +103,27 @@ def test_a_promoted_range_does_not_wait_for_a_slot(registry_database, monkeypatc
 
     async def scenario(database):
         await seed(database, monkeypatch)
-        slow_brightness(database, monkeypatch, 1.5)
+        lift_budgets(monkeypatch)
+        scanning, go_on, original = asyncio.Event(), asyncio.Event(), database.fetchrow
+
+        async def fetchrow(sql, *args):
+            if "MIN((metadata->>'brightness')" in sql:  # the scan lasts until the test lets it go on
+                scanning.set()
+                await go_on.wait()
+            return await original(sql, *args)
+
+        monkeypatch.setattr(database, 'fetchrow', fetchrow)
         busy = asyncio.ensure_future(datasets._get_dataset_field_stats_impl(1, SELECTIVE, fields=['brightness']))
-        await asyncio.sleep(0.3)  # brightness holds this worker's only slot (pool of 5)
-        started = time.monotonic()
-        [score] = await datasets._get_dataset_field_stats_impl(1, SELECTIVE, fields=['score'])
-        assert time.monotonic() - started < 0.6
-        assert (score['min'], score['max'], score['provenance']) == (18, 20, 'exact')
-        await busy
+        try:
+            # brightness holds this worker's only slot (pool of 5)
+            await until('the brightness scan', scanning.is_set, lambda: busy, busy)
+            reading = datasets._get_dataset_field_stats_impl(1, SELECTIVE, fields=['score'])
+            [score] = await asyncio.wait_for(reading, 30)  # a wait for the slot would not end
+            assert not busy.done()
+            assert (score['min'], score['max'], score['provenance']) == (18, 20, 'exact')
+        finally:
+            go_on.set()
+            await busy
 
     registry_database(scenario)
 

@@ -7,7 +7,6 @@ and per-field budget. Lightning-off stays eager.
 
 import asyncio
 import json
-import time
 from typing import cast
 
 import pytest
@@ -175,12 +174,14 @@ def test_opened_field_fills_in_under_the_unchanged_gates(registry_database, monk
     registry_database(scenario)
 
 
-def slow_probe(database, monkeypatch):
+def slow_probe(database, monkeypatch, seconds=5):
     original = database.fetchval
 
     async def fetchval(sql, *args):
         if PROBE in sql:
-            return await original('SELECT count(*) FROM (SELECT pg_sleep(5)) slow_probe')
+            async with database.pool.acquire() as connection:
+                await connection.execute('SET statement_timeout = 0')  # the pool's reset puts it back
+                return await connection.fetchval(f'SELECT count(*) FROM (SELECT pg_sleep({seconds})) slow_probe')
         return await original(sql, *args)
 
     monkeypatch.setattr(database, 'fetchval', fetchval)
@@ -190,12 +191,12 @@ def slow_probe(database, monkeypatch):
 def test_sidebar_budget_includes_a_slow_probe_and_leaves_nothing_running(registry_database, monkeypatch):  # noqa: F811
     async def scenario(database):
         await seed(database, monkeypatch)
-        original = slow_probe(database, monkeypatch)
-        started = time.monotonic()
-        fields = by_name(await datasets._get_dataset_field_stats_impl(1, SELECTIVE))
-        elapsed = time.monotonic() - started
-        # The shared budget (0.9 s) includes the probe; before, the request waited out the probe's own 2 s.
-        assert elapsed < 1.6, elapsed
+        # The shared budget (0.9 s) includes the probe; before, the request waited out the probe's own 2 s: here a
+        # minute, as the probe itself, so that a request waiting for either would not end within the ceiling.
+        monkeypatch.setattr(datasets, '_LIGHTNING_PROBE_BUDGET_S', 60)
+        original = slow_probe(database, monkeypatch, 60)
+        sidebar = datasets._get_dataset_field_stats_impl(1, SELECTIVE)
+        fields = by_name(await asyncio.wait_for(sidebar, 30))
         # Breadth undecided: every filter-sensitive field fills in when opened.
         assert {name: fields[name]['provenance'] for name in FACETS} == dict.fromkeys(FACETS, 'pending')
         # The cut-off probe was cancelled and its connection returned: no query still runs and
@@ -369,7 +370,11 @@ def test_a_disconnected_client_cancels_the_facet_queries(registry_database, monk
 
         async def fetchrow(sql, *args):
             if "MIN((metadata->>'brightness')" in sql:
-                return await original('SELECT NULL::float AS min_val, NULL::float AS max_val FROM pg_sleep(5) gone')
+                async with database.pool.acquire() as connection:
+                    await connection.execute('SET statement_timeout = 0')  # the pool's reset puts it back
+                    return await connection.fetchrow(
+                        'SELECT NULL::float AS min_val, NULL::float AS max_val FROM pg_sleep(60) gone',
+                    )
             return await original(sql, *args)
 
         monkeypatch.setattr(database, 'fetchrow', fetchrow)
@@ -411,16 +416,15 @@ def test_a_disconnected_client_cancels_the_facet_queries(registry_database, monk
             return status, payload
 
         body = {'filters': SELECTIVE, 'lightning_mode': True, 'fields': ['brightness']}
-        started = time.monotonic()
-        status, _ = await post(body, 0.3)
-        elapsed = time.monotonic() - started
+        # The query and the per-field budget (5 s) outlast the ceiling here: only the client's leaving ends the request.
+        monkeypatch.setattr(datasets, '_LIGHTNING_FIELD_STATS_BUDGET_S', 60)
+        status, _ = await asyncio.wait_for(post(body, 0.3), 30)
         assert status == 499
-        assert elapsed < 1.5, elapsed  # not the 5 s per-field budget
         # The cancellation was awaited: nothing still runs and every connection is back.
         assert database.pool.get_idle_size() == database.pool.get_size()
         running = await database.fetchval(
             "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state <> 'idle' "
-            "AND query LIKE '%pg_sleep(5) gone%'",
+            "AND query LIKE '%pg_sleep(60) gone%'",
         )
         assert running == 0
         # A client that stays gets its answer.

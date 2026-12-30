@@ -3,7 +3,6 @@
 import asyncio
 import os
 import threading
-import time
 
 import asyncpg
 import pytest
@@ -34,19 +33,18 @@ def test_session_shutdown_is_bounded_when_its_thread_is_stalled(monkeypatch):
 
         def stall():
             entered.set()
-            release.wait(1.5)
+            release.wait(60)  # until the test lets go
 
         await session.start()
         assert session.loop is not None
         session.loop.call_soon_threadsafe(stall)
-        await asyncio.to_thread(entered.wait, 1)
+        assert await asyncio.to_thread(entered.wait, 30)
         try:
-            started = time.monotonic()
-            await session.close()
-            assert time.monotonic() - started < 0.7
+            await asyncio.wait_for(session.close(), 30)
+            assert session.thread.is_alive()  # still stalled: the shutdown did not wait for it
         finally:
             release.set()
-            await asyncio.to_thread(session.thread.join, 3)
+            await asyncio.to_thread(session.thread.join, 30)
         assert not session.thread.is_alive()
 
     asyncio.run(scenario())

@@ -61,11 +61,13 @@ def test_fast_promotion_answers_final_message_and_appears_in_history(registry_da
     async def scenario(database):
         monkeypatch.setattr(jobs_router, 'db', database)
         monkeypatch.setattr(access, 'db', database)
+        # A real job ends inside the five seconds here, unless the machine is slow. With ten minutes in their place the
+        # answer comes as the job ends, and one that waited for the time to run out would not come within the ceiling.
+        assert job_wait.ANSWER_SECONDS == 5
+        monkeypatch.setattr(job_wait, 'ANSWER_SECONDS', 600)
         await ingest([{'score': value} for value in range(20)])
         async with job_helpers.runner(database, kinds=[KIND]):
-            started = time.monotonic()
-            result = await datasets.promote_field(1, 'score', USER)
-            assert time.monotonic() - started <= job_wait.ANSWER_SECONDS + 1
+            result = await asyncio.wait_for(datasets.promote_field(1, 'score', USER), 60)
         assert result == {'message': 'Field score promoted successfully'}
         assert await promoted(database) and await index_state(database) is True
         assert await datasets.promote_field(1, 'score', USER) == {'message': 'Field score is already promoted'}

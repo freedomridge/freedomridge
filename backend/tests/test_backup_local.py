@@ -441,6 +441,20 @@ def test_a_stop_during_a_long_count_ends_pg_dump_at_once(tmp_path, scratch_datab
         return query(session, sql.replace('SELECT count(*) FROM ONLY', 'SELECT count(*) FROM pg_sleep(60), ONLY'))
 
     monkeypatch.setattr(backup_local.SnapshotSession, 'query', slow_counts)
+    ending = []
+    stop_backends, close = backup_local.stop_backends, backup_local.SnapshotSession.close
+
+    def stopping(*args):
+        stop_backends(*args)
+        ending.append('the database sessions were ended')
+
+    def closing(session):
+        close(session)
+        killed = session.process.poll() in (None, -signal.SIGKILL)
+        ending.append('the snapshot session was waited for in vain' if killed else 'the snapshot session closed')
+
+    monkeypatch.setattr(backup_local, 'stop_backends', stopping)
+    monkeypatch.setattr(backup_local.SnapshotSession, 'close', closing)
     stopped = []
 
     def stop_once_dumping():
@@ -449,7 +463,7 @@ def test_a_stop_during_a_long_count_ends_pg_dump_at_once(tmp_path, scratch_datab
             if time.monotonic() > deadline:
                 return
             time.sleep(0.05)
-        stopped.append(time.monotonic())
+        stopped.append(True)
         os.kill(os.getpid(), signal.SIGTERM)  # main() handles it while this test runs main() in-process
 
     watcher = threading.Thread(target=stop_once_dumping, daemon=True)
@@ -457,7 +471,8 @@ def test_a_stop_during_a_long_count_ends_pg_dump_at_once(tmp_path, scratch_datab
     assert run_backup(tmp_path, container, user, source, '--threads', '1') == 1
     watcher.join()
     assert stopped, 'the dump never started'
-    assert time.monotonic() - stopped[0] < 8
+    # Nothing waited for the count, which goes on for a minute: in the other order, closing the session would have.
+    assert ending == ['the database sessions were ended', 'the snapshot session closed']
     assert 'stopped by SIGTERM' in failure(tmp_path)
     deadline = time.monotonic() + 1.5
     while psql('postgres', copying).strip() != '0':

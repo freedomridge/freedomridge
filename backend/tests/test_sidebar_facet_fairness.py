@@ -34,6 +34,16 @@ async def facet_locks(connection) -> int:
     )
 
 
+async def fields_time(database, count, hold):
+    """The time of `count` fields of `hold` seconds each, in a field's own steps (its sleep, then four statements on the
+    locks: its slot's check, and what asks for another once one is given back). What slows the fields slows it too."""
+    async with database.pool.acquire() as connection:
+        for _ in range(count):
+            await asyncio.sleep(hold)
+            for _ in range(4):
+                await facet_locks(connection)
+
+
 async def assert_all_given_back(database, *slots):
     await all_given_back(*slots)
     async with database.pool.acquire() as connection:
@@ -287,7 +297,7 @@ def test_running_fields_never_share_a_slot_with_fractional_shares(registry_datab
                     for request in range(layout[index])
                 ]
                 try:
-                    await asyncio.sleep(3.0)
+                    await fields_time(database, round(3 / hold), hold)
                 finally:
                     for each in fields:
                         each.cancel()
@@ -295,7 +305,7 @@ def test_running_fields_never_share_a_slot_with_fractional_shares(registry_datab
                     await asyncio.sleep(0.2)
                     for slot in db_slots:
                         await slot._drop()
-                assert seen['fields'] > 2 * k / hold, (k, layout, seen)  # the slots stayed busy
+                assert seen['fields'] > 2 * k / hold, (k, layout, seen)  # of 3 x k / hold: the slots stayed busy
                 assert seen['shared'] == 0 and seen['peak'] <= k, (k, layout, seen)
         finally:
             for pool in others:
@@ -330,25 +340,28 @@ def test_a_worker_at_its_capacity_keeps_its_share(registry_database, monkeypatch
         other = await worker_pool()
         crowded_slots, alone_slots = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
         crowded, alone = datasets._FacetSlots(3, crowded_slots), datasets._FacetSlots(8, alone_slots)
-        started = dict.fromkeys(['a1', 'a2', 'a3', 'b'], 0)
         state = {'counting': False}
         given = counting_give_backs(crowded_slots, state)
 
         async def field(worker, owner):
             async with worker.slot(owner):
-                if state['counting']:
-                    started[owner] += 1
                 await asyncio.sleep(0.1)
 
         requests = [(crowded, 'a1'), (crowded, 'a2'), (crowded, 'a3'), (alone, 'b')]
         fields = [asyncio.ensure_future(field(worker, owner)) for _ in range(100) for worker, owner in requests]
         try:
-            await asyncio.sleep(0.5)  # the shares settle: 3 slots for the 3 requests at capacity, 1 for b
-            state['counting'] = True
-            await asyncio.sleep(3.0)
+            await until(
+                'the shares settle: 3 slots for the 3 requests at capacity, 1 for b',
+                lambda: (len(crowded_slots.held), len(alone_slots.held)) == (3, 1),
+                lambda: (crowded_slots.held, alone_slots.held),
+            )
+            state['counting'], held = True, []
+            for _ in range(30):  # looked at after each of thirty fields' time, not worked out from the clock
+                await fields_time(database, 1, 0.1)
+                held.append(len(crowded_slots.held))
             state['counting'] = False
-            in_use = sum(started[owner] for owner in ('a1', 'a2', 'a3')) * 0.1 / 3.0
-            assert in_use >= 2.6 and len(given) <= 3, (in_use, len(given), started)
+            in_use = sum(held) / len(held)
+            assert in_use >= 2.6 and len(given) <= 3, (in_use, len(given), held)
         finally:
             for each in fields:
                 each.cancel()
@@ -373,26 +386,28 @@ def test_slots_a_stalled_waiter_cannot_use_are_not_left_idle(registry_database, 
         other = await worker_pool()
         active_slots, stalled = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
         active = datasets._FacetSlots(12, active_slots)
-        state = {'running': 0}
-        samples: list = []
+        running: collections.Counter = collections.Counter()  # by round
+        peaks: list = []
+        let_go = [asyncio.Event(), asyncio.Event()]
 
-        async def field():
+        async def field(turn):
             async with active.slot('a'):
-                state['running'] += 1
+                running[turn] += 1
+                peaks.append(sum(running.values()))
                 try:
-                    await asyncio.sleep(0.5)
+                    await let_go[turn].wait()
                 finally:
-                    state['running'] -= 1
+                    running[turn] -= 1
 
         await stalled.want(3)  # says that 3 requests wait, and never asks for a slot
-        fields = [asyncio.ensure_future(field()) for _ in range(200)]
+        fields = [asyncio.ensure_future(field(turn)) for turn in (0, 1) for _ in range(20)]
         try:
-            await asyncio.sleep(0.5)
-            for _ in range(300):  # 3 s
-                samples.append(state['running'])
-                await asyncio.sleep(0.01)
-            # Its share is 8 x 1 / (1 + 3) = 2; the other 6 slots wait for nobody who can use them.
-            assert max(samples) <= 8 and sum(samples) / len(samples) >= 4, (max(samples), sum(samples) / len(samples))
+            # Its share is 8 x 1 / (1 + 3) = 2; the other 6 slots wait for nobody who can use them: every slot runs a
+            # field, and does again once those fields have ended and given their slots back.
+            for turn in (0, 1):
+                await until('all 8 slots run a field', lambda turn=turn: running[turn] == 8, lambda: running)
+                let_go[turn].set()
+            assert max(peaks) <= 8, max(peaks)
         finally:
             for each in fields:
                 each.cancel()
@@ -424,7 +439,7 @@ def test_a_field_granted_before_a_lost_connection_does_not_pass_its_slot_on(
         worker = datasets._FacetSlots(8, slots)
         keys: dict = {}  # field task -> the slot key it was granted
         running: collections.Counter = collections.Counter()
-        seen = {'counting': False, 'peak': 0, 'shared': 0, 'fields': 0}
+        seen = {'counting': False, 'peak': 0, 'shared': 0, 'fields': 0, 'begun': 0}
         acquire = worker._acquire
 
         async def recorded(owner):
@@ -437,6 +452,7 @@ def test_a_field_granted_before_a_lost_connection_does_not_pass_its_slot_on(
             async with worker.slot(owner):
                 key = keys[asyncio.current_task()]
                 running[key] += 1
+                seen['begun'] += 1
                 if seen['counting']:
                     seen['fields'] += 1
                     seen['shared'] += running[key] > 1
@@ -454,14 +470,23 @@ def test_a_field_granted_before_a_lost_connection_does_not_pass_its_slot_on(
             for owner in ('a', 'b', 'c')
         ]
         try:
-            await asyncio.sleep(0.6)
+            await until(
+                'every slot runs a field, and the last three to begin (the 16th to 18th) take the longest',
+                lambda: sum(running.values()) == 4 and seen['begun'] >= 18,
+                lambda: (running, seen),
+            )
             async with database.pool.acquire() as connection:
                 await connection.execute('SELECT pg_terminate_backend($1)', slots.connection.get_server_pid())
-            await asyncio.sleep(0.5)  # the fields granted before the loss have ended (0.3 s at most)
+            granted = [each for each in fields if each in keys and not each.done()]
+            await until(
+                'the fields granted before the loss have ended',
+                lambda: all(each.done() for each in granted),
+                lambda: (len(granted), seen),
+            )
             seen['counting'] = True
-            await asyncio.sleep(2.0)
+            await fields_time(database, 10, 0.2)  # a field takes 0.2 s on average
             seen['counting'] = False
-            assert seen['fields'] > 2 * 4 / 0.3, seen  # the slots stayed busy after the reconnection
+            assert seen['fields'] > 2 * 4 / 0.3, seen  # of 40: the slots stayed busy after the reconnection
             assert seen['shared'] == 0 and seen['peak'] <= 4, seen
         finally:
             for each in fields:

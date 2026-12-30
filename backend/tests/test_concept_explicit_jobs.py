@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import sys
-import time
 
 import asyncpg
 import pytest
@@ -88,17 +87,16 @@ async def count_excluded(concept_id):
     return (await datasets.list_samples_post(1, datasets.SamplesRequest(filters=exclude_filter(concept_id))))['total']
 
 
-def test_fast_create_answers_final_json_within_five_seconds(concept_database):
+def test_fast_create_answers_final_json_within_five_seconds(concept_database, monkeypatch):
     async def scenario(database):
+        # A real job ends inside the five seconds here, unless the machine is slow. With ten minutes in their place the
+        # answer comes as the job ends, and one that waited for the time to run out would not come within the ceiling.
+        assert job_wait.ANSWER_SECONDS == 5
+        monkeypatch.setattr(job_wait, 'ANSWER_SECONDS', 600)
         seeds = await add_samples(database, 20)
         async with job_helpers.runner(database, kinds=[KIND]):
-            started = time.monotonic()
-            created = await concepts.create_concept(
-                1,
-                concepts.ConceptCreate(name='leaf', seed_ids=seeds[:3]),
-                user=USER,
-            )
-            assert time.monotonic() - started <= job_wait.ANSWER_SECONDS + 1
+            creation = concepts.create_concept(1, concepts.ConceptCreate(name='leaf', seed_ids=seeds[:3]), user=USER)
+            created = await asyncio.wait_for(creation, 60)
         assert isinstance(created, dict)
         assert set(created) == {
             'id',
@@ -136,9 +134,9 @@ def test_slow_operation_answers_202_and_the_job_returns_the_same_shape(concept_d
     async def scenario(database):
         monkeypatch.setattr(job_wait, 'ANSWER_SECONDS', 0.3)
         seeds = await add_samples(database, 12)
-        started = time.monotonic()
-        handle = body(await concepts.create_concept(1, concepts.ConceptCreate(name='slow', seed_ids=seeds[:2]), USER))
-        assert time.monotonic() - started < 2
+        # No runner takes the job: only the time to answer (0.3 s here) brings this answer.
+        creation = concepts.create_concept(1, concepts.ConceptCreate(name='slow', seed_ids=seeds[:2]), USER)
+        handle = body(await asyncio.wait_for(creation, 30))
         assert handle['state'] == 'queued' and set(handle) == {'job_id', 'state'}
         later = concepts.ConceptCreate(name='later', seed_ids=seeds[:1])
         assert body(await concepts.create_concept(1, later, USER, wait=False))

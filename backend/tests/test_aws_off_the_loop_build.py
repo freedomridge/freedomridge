@@ -29,6 +29,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
@@ -109,19 +110,23 @@ class Making:
     began: float
     ended: float
     lock_held: bool
+    loop_turned: Optional[bool]  # while the making was under way; None where nobody asked
 
 
 class Makings:
     """boto3.client, stood in for. Each making is recorded (its service, its thread, when it began and ended, whether
     the process's making lock was held), takes `seconds`, waits for `hold` when one is set, raises `fail` when set,
-    and gives a stand-in client. The stand-in clients answer from `objects` ({key: bytes}) and record each call and
-    its thread in `calls`; the storage Test's two calls take `call_seconds` each."""
+    and gives a stand-in client. With `loop` set, it asks that loop for a turn first and waits for it, `patience`
+    seconds at most: a loop that something holds until the making is over cannot answer. The stand-in clients answer
+    from `objects` ({key: bytes}) and record each call and its thread in `calls`; the storage Test's two calls take
+    `call_seconds` each."""
 
     def __init__(self, lock):
         self.lock = lock
         self.seconds = 0.0
         self.call_seconds = 0.0
         self.hold = None
+        self.loop, self.patience = None, 30.0
         self.fail = None
         self.begun = 0
         self.records = []
@@ -137,10 +142,16 @@ class Makings:
             self.begun += 1
         if self.hold is not None:
             self.hold.wait(10)
+        turned = None
+        if self.loop is not None:
+            turn = threading.Event()
+            self.loop.call_soon_threadsafe(turn.set)
+            turned = turn.wait(self.patience)
         if self.seconds:
             time.sleep(self.seconds)
+        thread, ended = threading.current_thread().name, time.perf_counter()
         with self.guard:
-            self.records.append(Making(service, threading.current_thread().name, began, time.perf_counter(), lock_held))
+            self.records.append(Making(service, thread, began, ended, lock_held, turned))
         if self.fail is not None:
             raise self.fail
         return StandInEC2(self) if service == 'ec2' else StandInS3(self)
@@ -636,6 +647,7 @@ async def test_evidence_a_slow_making_holds_only_its_own_request(makings, media_
     monkeypatch.setattr(launcher_router, 'db', Mock(fetchrow=AsyncMock(return_value=LAUNCHER)))
     monkeypatch.setattr(storage_router, 'db', Mock(fetchrow=AsyncMock(return_value=TEST_ROW)))
     makings.seconds, makings.call_seconds = STALL_SECONDS, 0.3
+    makings.loop = asyncio.get_running_loop()
     makings.objects.update(
         {
             'a.jpg': JPEG,
@@ -693,18 +705,19 @@ async def test_evidence_a_slow_making_holds_only_its_own_request(makings, media_
         assert checked['ok']
         tested = await measured('storage page Test', lambda: storage_router.test_storage_connection(1, user={}))
         assert tested.success
+        makings.patience = 0.1  # the loop is held by this one for certain: no need to wait long for its turn
         assert await measured('control: the same making on the loop', made_on_the_loop)
     finally:
         heartbeat.running = False
         await beat
 
-    *routes, (_, _, control_late, _, _) = rows
+    *routes, (_, _, control_late, control_made, _) = rows
     for label, took, late, made, calls in routes:
         assert len(made) == 1 and made[0].thread != loop_thread, label
         assert all(thread != loop_thread for _, thread in calls), label
         assert took >= STALL_SECONDS * 0.95, label  # the request waited for its making
-        assert late < STALL_SECONDS / 2, label  # and nothing else did
-    assert control_late >= STALL_SECONDS * 0.75  # the heartbeat sees a held loop
+        assert made[0].loop_turned, label  # and nothing else did: the loop turned while it was under way
+    assert control_late >= STALL_SECONDS * 0.75 and not control_made[0].loop_turned  # a held loop is seen
 
 
 async def test_evidence_ten_first_requests_at_once_make_one_client(makings, media_app):

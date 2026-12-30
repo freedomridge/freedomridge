@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import time
 from unittest.mock import AsyncMock
 
 import asyncpg
@@ -15,6 +14,7 @@ from backend import access, field_registry, job_queue, map_refit
 from backend.map_artifacts import LocalArtifactStore
 from backend.routers import datasets, embeddings, jobs
 from backend.tests import test_field_registry_postgres
+from backend.tests.test_job_launch import wait_until
 from backend.tests.test_map_refit import FIELD, fake_reducer, map_points, map_state, run_job, seed, submit
 from backend.tests.test_map_refit_review import assert_grid_ranks
 
@@ -22,7 +22,13 @@ registry_database = test_field_registry_postgres.registry_database
 pytestmark = pytest.mark.skipif(not os.getenv('FRIDGE_TEST_POSTGRES_DSN'), reason='Disposable PostgreSQL required')
 DSN = os.getenv('FRIDGE_TEST_POSTGRES_DSN')
 ADMIN = {'id': 1, 'role': 'admin'}
-# The rank step holds the gate shared and the rank fence, then pauses (writers are looked at meanwhile).
+# The rank step holds the gate shared and the rank fence, then pauses (writers are looked at meanwhile): for so many
+# seconds, or until the test gives this advisory lock back.
+RANK_PAUSE = 990_063
+HELD_RANK = (
+    'SELECT r FROM (SELECT recompute_viz_rank($1, $2, TRUE) AS r) ranked, '
+    f'LATERAL (SELECT pg_advisory_xact_lock({RANK_PAUSE}) WHERE ranked.r IS NOT NULL) pause'
+)
 SLOW_RANK = (
     'SELECT r FROM (SELECT recompute_viz_rank($1, $2, TRUE) AS r) ranked, '
     'LATERAL (SELECT pg_sleep({seconds}) WHERE ranked.r IS NOT NULL) pause'
@@ -54,30 +60,34 @@ def test_an_exclusive_writer_gets_the_gate_under_overlapping_ingest(registry_dat
     async def scenario(database):
         connections = [await connect(database) for _ in range(3)]
         stop = asyncio.Event()
+        batches: list = []  # whose, in the order they got the gate
 
         async def ingest(connection, offset):
             await asyncio.sleep(offset)
             while not stop.is_set():
                 async with connection.transaction():
                     await field_registry.lock_field_lifecycle(connection, 1)
+                    batches.append(connection)
                     await connection.execute(f'SELECT pg_sleep({hold})')
 
         clients = [asyncio.create_task(ingest(c, i * hold / 2)) for i, c in enumerate(connections[:2])]
         await asyncio.sleep(hold + 0.3)
-        started = time.monotonic()
+        before = len(batches)
         try:
             async with connections[2].transaction():
                 await asyncio.wait_for(
                     field_registry.lock_field_lifecycle(connections[2], 1, exclusive=True),
-                    timeout=15,
+                    timeout=30,
                 )
-                acquired = time.monotonic() - started
+                since = batches[before:]
         finally:
             stop.set()
             await asyncio.gather(*clients, return_exceptions=True)
             for connection in connections:
                 await connection.close()
-        assert acquired < 2 * hold + 1
+        # Batches in front of it, not seconds: a client gets in as the writer asks, and once more as its bounded first
+        # wait ends and it queues again; behind a queued writer none does.
+        assert max(since.count(client) for client in connections[:2]) <= 2, [connections.index(each) for each in since]
 
     registry_database(scenario)
 
@@ -131,7 +141,7 @@ def test_writers_during_the_rank_step(registry_database, tmp_path, monkeypatch, 
     fast; a manual coordinate upload and a vector change to a placed point get a 409 with the
     re-rank's end after a few seconds, never a 500 or a wait for the whole rank; an exclusive
     writer's 409 says ingest goes on and gives an end close to the rank's budget."""
-    monkeypatch.setattr(map_refit, 'RANK_SQL', SLOW_RANK.format(seconds=10))
+    monkeypatch.setattr(map_refit, 'RANK_SQL', HELD_RANK)
     for module in (embeddings, datasets):
         monkeypatch.setattr(module, 'require_free_space', AsyncMock())
         monkeypatch.setattr(module, 'validate_embedding_dims', AsyncMock())
@@ -153,27 +163,41 @@ def test_writers_during_the_rank_step(registry_database, tmp_path, monkeypatch, 
             "INSERT INTO embeddings(dataset_id,sample_id,field_name,vector) VALUES ("
             "(SELECT dataset_id FROM samples WHERE id = 5001),5001,'other','[1,2,3,4]')",
         )
-        original = map_refit._rank
+        original, refuse = map_refit._rank, embeddings.map_write_refusal
+        by_its_state: list = []  # refused by what the map is, not by a wait for a lock that ran out
+        holder = await connect(database)
+        await holder.execute('SELECT pg_advisory_lock($1)', RANK_PAUSE)
 
-        async def timed(name, coroutine):
-            started = time.monotonic()
+        async def refusal(dataset_id, connection, error, fields):
+            by_its_state.append((type(error).__name__, fields))
+            return await refuse(dataset_id, connection, error, fields)
+
+        monkeypatch.setattr(embeddings, 'map_write_refusal', refusal)
+
+        async def answered(name, coroutine):
             try:
-                await coroutine
-                seen[name] = ('ok', round(time.monotonic() - started, 1), None)
+                await asyncio.wait_for(coroutine, 30)  # one that waited for the rank would not be answered
+                seen[name] = ('ok', None)
             except HTTPException as error:
-                seen[name] = (error.status_code, round(time.monotonic() - started, 1), error)
+                seen[name] = (error.status_code, error)
             except Exception as error:  # noqa: BLE001
-                seen[name] = (type(error).__name__, round(time.monotonic() - started, 1), error)
+                seen[name] = (type(error).__name__, error)
+
+        async def paused():
+            return await holder.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objid = $1 AND NOT granted)",
+                RANK_PAUSE,
+            )
 
         async def observed(pool, job, store_):
             ranking = asyncio.create_task(original(pool, job, store_))
-            await asyncio.sleep(1.5)  # the rank step holds the gate shared and the fence (sleeping)
+            await wait_until(paused, timeout=30)  # the rank step holds the gate shared and the fence
             state = await map_refit.read_state(database, 1, FIELD)
             assert state is not None
             seen['active'] = state['active']
             await asyncio.gather(
-                timed('add_samples', datasets.add_samples(1, {'samples': [{'filepath': 'new.jpg'}]}, user=ADMIN)),
-                timed(
+                answered('add_samples', datasets.add_samples(1, {'samples': [{'filepath': 'new.jpg'}]}, user=ADMIN)),
+                answered(
                     'new embedding',
                     embeddings.upload_embeddings(
                         1,
@@ -181,7 +205,7 @@ def test_writers_during_the_rank_step(registry_database, tmp_path, monkeypatch, 
                         ADMIN,
                     ),
                 ),
-                timed(
+                answered(
                     'projected upload',
                     embeddings.upload_coordinates(
                         1,
@@ -191,7 +215,7 @@ def test_writers_during_the_rank_step(registry_database, tmp_path, monkeypatch, 
                         model_id=str(state['model_id']),
                     ),
                 ),
-                timed(
+                answered(
                     'manual upload',
                     embeddings.upload_coordinates(
                         1,
@@ -200,7 +224,7 @@ def test_writers_during_the_rank_step(registry_database, tmp_path, monkeypatch, 
                         ADMIN,
                     ),
                 ),
-                timed(
+                answered(
                     'changed vector',
                     embeddings.upload_embeddings(
                         1,
@@ -208,24 +232,29 @@ def test_writers_during_the_rank_step(registry_database, tmp_path, monkeypatch, 
                         ADMIN,
                     ),
                 ),
-                timed('delete', datasets.delete_sample(1, ids[4], ADMIN)),
+                answered('delete', datasets.delete_sample(1, ids[4], ADMIN)),
             )
             seen['rank_running'] = not ranking.done()
+            await holder.execute('SELECT pg_advisory_unlock($1)', RANK_PAUSE)
             return await ranking
 
         monkeypatch.setattr(map_refit, '_rank', observed)
-        finished = await run_job(database, await submit(database), store)
+        try:
+            finished = await run_job(database, await submit(database), store)
+        finally:
+            await holder.close()  # gives the lock back too, if the test failed before
         assert finished['state'] == 'succeeded'
-        assert seen['active'] is True and seen['rank_running'] is True
-        assert seen['add_samples'][0] == 'ok' and seen['add_samples'][1] < 1.5
-        assert seen['new embedding'][0] == 'ok' and seen['new embedding'][1] < 1.5
-        assert seen['projected upload'][0] == 409 and seen['projected upload'][1] < 1.5  # map active
-        for name, limit in (('manual upload', 7), ('changed vector', 4)):  # bounded, never a 500
-            status, seconds, error = seen[name]
-            assert status == 409 and seconds < limit, (name, seen[name])
+        assert seen['active'] is True and seen['rank_running'] is True  # every answer came while the rank ran
+        assert seen['add_samples'][0] == 'ok', seen['add_samples']
+        assert seen['new embedding'][0] == 'ok', seen['new embedding']
+        assert seen['projected upload'][0] == 409, seen['projected upload']
+        assert by_its_state == [('MapRefitActive', [FIELD])]  # map active: the projected upload waited for no lock
+        for name in ('manual upload', 'changed vector'):  # bounded, never a 500
+            status, error = seen[name]
+            assert status == 409, (name, seen[name])
             assert field_registry.MAP_SWAP_HEADER in (error.headers or {}), name
-        status, seconds, error = seen['delete']
-        assert status == 409 and seconds < 4
+        status, error = seen['delete']
+        assert status == 409, seen['delete']
         assert 'ingest goes on' in error.detail
         assert int(error.headers[field_registry.MAP_SWAP_HEADER]) <= map_refit.PUBLISH_MIN_SECONDS + 10
         assert (await map_state(database))['active_job_id'] is None  # the rank step ended the hold

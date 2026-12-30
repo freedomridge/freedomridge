@@ -9,9 +9,10 @@ from uuid import uuid4
 
 import pytest
 
-from backend import job_queue
+from backend import job_heartbeat, job_queue, job_runner
 from backend.job_runner import StepResult
 from backend.tests import test_field_registry_postgres
+from backend.tests.test_job_launch import wait_until
 from backend.tests.test_job_runner import job_state, make_worker
 
 registry_database = test_field_registry_postgres.registry_database
@@ -122,16 +123,28 @@ def test_attempt_end_is_recorded_once_a_transient_holder_releases_the_job_row(re
     registry_database(scenario)
 
 
-def test_recording_gives_up_with_the_lease_and_the_expiry_path_takes_over(registry_database, caplog):
+def test_recording_gives_up_with_the_lease_and_the_expiry_path_takes_over(registry_database, caplog, monkeypatch):
     """Retries never outlive the lease: the slot moves on, writes nothing, and the job is claimable at expiry."""
 
     async def scenario(database):
         caplog.set_level(logging.WARNING, logger='backend.job_runner')
         locked = asyncio.Event()
-        holders = []
+        holders, monitors, past_the_lease = [], [], []
+        defer = job_queue.defer_job
+
+        def watched(*args):
+            monitors.append(job_heartbeat.LeaseMonitor(*args))
+            return monitors[-1]
+
+        async def counted(*args, **options):
+            past_the_lease.append(time.monotonic() >= monitors[-1].renew_by)
+            return await defer(*args, **options)
+
+        monkeypatch.setattr(job_runner, 'LeaseMonitor', watched)
+        monkeypatch.setattr(job_queue, 'defer_job', counted)
 
         async def handler(job):
-            holders.append(asyncio.create_task(hold_job_row(database, job['id'], locked, 3)))
+            holders.append(asyncio.create_task(hold_job_row(database, job['id'], locked, 60)))
             await locked.wait()
             raise ConnectionError('database connection interrupted')
 
@@ -139,24 +152,30 @@ def test_recording_gives_up_with_the_lease_and_the_expiry_path_takes_over(regist
         worker = await make_worker(
             database,
             {'example': handler},
-            lease_seconds=0.8,
+            lease_seconds=3,
             heartbeat_seconds=0.1,
             retry_seconds=0.01,
         )
         try:
-            started = time.monotonic()
-            assert await asyncio.wait_for(worker.run_once(), 3)
-            assert time.monotonic() - started < 2, 'Recording retried past the lease'
+            assert await asyncio.wait_for(worker.run_once(), 30)
+            # One try may begin past the lease, on a slow machine: it was judged before the pause ahead of it.
+            assert past_the_lease.count(True) <= 1, 'Recording retried past the lease'
             assert not holders[0].done(), 'The slot waited for the holder instead of its lease'
         finally:
-            await asyncio.gather(*holders)
+            for holder in holders:
+                holder.cancel()  # lets the row go
+            await asyncio.gather(*holders, return_exceptions=True)
         assert 'could not record failure' in caplog.text
         stranded = await job_state(database, submitted)
         assert stranded['state'] == 'running' and stranded['error'] is None
-        assert await database.fetchval(
-            'SELECT lease_expires_at <= clock_timestamp() FROM jobs WHERE id=$1',
-            submitted['id'],
-        )
+
+        async def expired():
+            return await database.fetchval(
+                'SELECT lease_expires_at <= clock_timestamp() FROM jobs WHERE id=$1',
+                submitted['id'],
+            )
+
+        await wait_until(expired, timeout=30)
         successor = await job_queue.claim_job(database.pool, 'successor', kinds=['example'])
         assert successor is not None and successor['id'] == submitted['id']
         assert successor['attempt'] == 2 and successor['failures'] == 1
@@ -186,11 +205,10 @@ def test_recording_stops_when_the_lease_moves_to_another_worker(registry_databas
             raise ConnectionError('database connection interrupted')
 
         submitted = await job_queue.enqueue_job(database.pool, 'example', dataset_id=1)
-        worker = await make_worker(database, {'example': handler}, **LEASE)
+        # Ten minutes' lease: retries that went on to its end would outlast the ceiling.
+        worker = await make_worker(database, {'example': handler}, **{**LEASE, 'lease_seconds': 600})
         try:
-            started = time.monotonic()
-            assert await asyncio.wait_for(worker.run_once(), 6)
-            assert time.monotonic() - started < LEASE['lease_seconds'] / 2
+            assert await asyncio.wait_for(worker.run_once(), 30)
         finally:
             await asyncio.gather(*holders)
         row = await job_state(database, submitted)

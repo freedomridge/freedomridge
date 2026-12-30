@@ -3,7 +3,7 @@
 import asyncio
 import json
 import subprocess
-import time
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -335,15 +335,18 @@ def test_a_dump_cut_short_after_it_was_verified_is_not_counted(tmp_path):
 
 def test_a_stuck_backup_folder_is_unreadable_and_does_not_block_other_threads(monkeypatch, tmp_path):
     monkeypatch.setattr(system_status, "BACKUP_READ_SECONDS", 0.2)
-    monkeypatch.setattr(system_status, "read_backup_folder", lambda *args: time.sleep(1))
+    let_go = threading.Event()
+    monkeypatch.setattr(system_status, "read_backup_folder", lambda *args: let_go.wait(60))
 
     async def check():
-        started = time.monotonic()
-        status = await system_status.backups(_VersionDb(None), str(tmp_path))
-        # The shared pool (images, crops) is still free while the backup reader is stuck.
-        assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 0.5) == "free"
-        return status, time.monotonic() - started
+        # The reader is stuck until the test lets it go: whatever waited for it would not end within the ceiling.
+        try:
+            status = await asyncio.wait_for(system_status.backups(_VersionDb(None), str(tmp_path)), 30)
+            # The shared pool (images, crops) is still free while the backup reader is stuck.
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 30) == "free"
+            return status
+        finally:
+            let_go.set()
 
-    status, took = asyncio.run(check())
+    status = asyncio.run(check())
     assert status["level"] == "unreadable" and "no answer from the folder" in status["error"]
-    assert took < 0.8

@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from backend import access, field_types, job_queue, statistics
+from backend import access, field_types, job_queue, label_fields, statistics
 from backend.fields_digest import _DIGEST, digest_and_marker, fields_digest
 from backend.label_fields import DISCOVERY_SQL, DISCOVERY_TYPES, discover_fields
 from backend.routers import datasets, jobs
@@ -365,7 +365,9 @@ def test_a_reader_who_leaves_during_the_first_scan_stops_it(registry_database, m
     async def scenario(database):
         await ingest([metadata('a', 1), metadata('b', 2)])
         cache, original = '__probability_fields__', DISCOVERY_SQL['__probability_fields__']
-        monkeypatch.setitem(DISCOVERY_SQL, cache, f'(SELECT TRUE FROM pg_sleep(30) g26_first_scan) AND ({original})')
+        # The scan, and the limit on it (10 s), outlast the ceiling below: only the reader's leaving ends it.
+        monkeypatch.setitem(DISCOVERY_SQL, cache, f'(SELECT TRUE FROM pg_sleep(60) g26_first_scan) AND ({original})')
+        monkeypatch.setattr(label_fields, 'DISCOVERY_TIMEOUT_MS', 60_000)
 
         async def sessions(condition: str) -> int:
             return await database.fetchval(
@@ -385,10 +387,9 @@ def test_a_reader_who_leaves_during_the_first_scan_stops_it(registry_database, m
         sleeping = "state = 'active' AND query LIKE '%g26_first_scan%'"
         await until('the first scan holding its lock', lambda: sessions(sleeping))
         assert not answer.done()
-        left = time.monotonic()
         leaving.gone.set()
-        response = await asyncio.wait_for(answer, 10)
-        assert response.status_code == 499 and time.monotonic() - left < 5
+        response = await asyncio.wait_for(answer, 30)
+        assert response.status_code == 499
 
         async def ended() -> bool:
             scanning = await sessions("query LIKE '%g26_first_scan%' AND state <> 'idle'")

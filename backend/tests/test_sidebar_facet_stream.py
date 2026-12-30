@@ -114,17 +114,6 @@ def brightness_waits_for_lock(database, monkeypatch, outcome):
     monkeypatch.setattr(database, 'fetchrow', fetchrow)
 
 
-def slow_brightness(database, monkeypatch, seconds):
-    original = database.fetchrow
-
-    async def fetchrow(sql, *args):
-        if "MIN((metadata->>'brightness')" in sql:
-            await original(f'SELECT pg_sleep({seconds}) AS slow_brightness')
-        return await original(sql, *args)
-
-    monkeypatch.setattr(database, 'fetchrow', fetchrow)
-
-
 def count_probes(database, monkeypatch, hold=None):
     """Count the selectivity probes; each waits for `hold` (an event) when one is given."""
     probes = []
