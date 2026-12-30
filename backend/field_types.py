@@ -170,7 +170,8 @@ async def convert(
 
 async def change_record(connection: Any, dataset_id: int, field: str, after: str) -> None:
     """The record changed, and what goes with it as it always has: display type and overlay forgotten, statistics
-    forgotten and a full refresh asked."""
+    forgotten and a full refresh asked. The kept row stays, emptied of its list, range and date: never counted as the
+    new type ("Statistics pending"), and still where a writer and a run meet (field_registry.empty_value_rows)."""
     await connection.execute(
         'UPDATE dataset_fields SET field_type = $3, display_type = NULL, overlay_config = NULL '
         'WHERE dataset_id = $1 AND field_name = $2',
@@ -179,9 +180,11 @@ async def change_record(connection: Any, dataset_id: int, field: str, after: str
         after,
     )
     await connection.execute(
-        'DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2',
+        'UPDATE dataset_field_stats SET field_type = $3, unique_values = NULL, values_complete = FALSE, '
+        'min_value = NULL, max_value = NULL, last_updated = NULL WHERE dataset_id = $1 AND field_name = $2',
         dataset_id,
         field,
+        after,
     )
     await connection.execute(REQUEST_FULL_REFRESH, dataset_id)
 

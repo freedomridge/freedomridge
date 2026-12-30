@@ -35,6 +35,29 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   for the next statistics run: a value that a sync takes away keeps its box, which finds nothing, and a number's or a
   date's range does not reach to a new lowest or highest value.
 
+- **A field's list of values in the sidebar no longer lacks values that were just uploaded or edited in.** The server
+  could count a field while an upload or an edit was still being written, and then say it knew all the field's values
+  when it did not. On a new dataset the list was empty: no boxes to tick for the media type, the tags or a list field,
+  and boxes drawn as a plain list without their labels. On a dataset that was not new the just added value was missing,
+  most often after an upload that updates samples (`on_duplicate="update"`) or an edit of tags. A page opened then
+  stayed so until it was reloaded. It lasted until the dataset's next statistics run, some seconds as a rule. No sample
+  was hidden and no filter answered wrongly. Now a new dataset's tags, media types and kinds of overlay are right at the
+  first upload's end, before any statistics run; and a list that may lack something says so: the sidebar shows a search
+  box, which asks the server, until the list is counted.
+  This ends the rest of 3.5.0's known limit "After new values arrive, a field can show too few of them in the sidebar
+  for a while."; the part about mirrors has an item of its own. Three limits stay:
+  - while uploads go on without a pause, a list that has to be counted anew (after an edit of tags, say) keeps its
+    search box in place of the boxes until they pause. It is counted again meanwhile, though: the list is there again
+    within seconds of the edit, where it could stay away for as long as the uploads went on. That can take a little of
+    the uploads' pace when several post without a pause;
+  - after a delete, the media type and the list fields can still offer a value that no sample has any more, until the
+    next statistics run; ticking it finds nothing. On a mirror the same holds for a value the primary took away;
+  - a page opened while a list is not complete keeps its search box until it is reloaded or the filter changes.
+
+  A list that is counted for the first time (of a list field just made, or on a mirror) is said to be complete only once
+  a statistics run finds a moment in which nothing is being written to the dataset. How it works:
+  [Field registry](docs/architecture/FIELD_REGISTRY.md#a-list-is-never-said-complete-while-it-is-not).
+
 ## 3.5.0 (2026-12-27)
 
 Patch maps can be seen in three dimensions: the SDK makes a patch scale's 3D layout, the embeddings panel shows it, and

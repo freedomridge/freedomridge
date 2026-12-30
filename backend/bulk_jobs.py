@@ -1058,7 +1058,8 @@ async def _mutate(connection, job, ids, removed_fields, targeted=None, held=None
         await copy_discovery(connection, dataset_id, request['field_name'], request['new_name'])
     await invalidate_values(connection, dataset_id, names)
     if operation in ('rename', 'clone', 'clear'):
-        await datasets._invalidate_field_derivations(connection, dataset_id, names)
+        going = {request['field_name']} if operation in ('rename', 'clear') else set()
+        await datasets._invalidate_field_derivations(connection, dataset_id, names - going, going)
     return count
 
 

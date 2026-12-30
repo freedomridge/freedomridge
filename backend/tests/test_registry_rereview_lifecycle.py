@@ -429,10 +429,15 @@ def test_field_lifecycle_invalidates_derived_annotation_caches(registry_database
             endpoint = datasets.clone_field if operation == 'clone' else datasets.rename_field
             await endpoint(1, 'source_labels', datasets.FieldRenameRequest(new_name=parent, overwrite=True), USER)
 
-        assert not await database.fetchval(
-            'SELECT EXISTS (SELECT 1 FROM dataset_field_stats WHERE dataset_id = 1 AND field_name = $1)',
+        cached = await database.fetchrow(
+            'SELECT unique_values, values_complete FROM dataset_field_stats WHERE dataset_id = 1 AND field_name = $1',
             derived,
-        ), 'A renamed, replaced, or removed annotation parent retained its obsolete child label cache'
+        )
+        # Where the parent goes its child cache goes; where it is replaced the row stays, emptied, to be counted anew.
+        gone = operation in ('clear', 'rename_source')
+        assert (None if cached is None else tuple(cached)) == (None if gone else (None, False)), (
+            'A removed or renamed annotation parent keeps no child label cache, a replaced one keeps it emptied'
+        )
         assert (
             await database.fetchval(
                 "SELECT xmin::text FROM dataset_field_stats WHERE dataset_id = 1 AND field_name = 'unrelated_score'",

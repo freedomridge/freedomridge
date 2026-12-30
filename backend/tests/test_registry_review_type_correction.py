@@ -33,9 +33,11 @@ def test_explicit_type_correction_changes_semantics_not_samples(registry_databas
         assert await database.fetchval('SELECT metadata FROM samples WHERE id = $1', sample_id) == before
         assert (await definitions(database))['score']['field_type'] == 'number'
         assert await database.fetchval('SELECT stats_full_refreshed_at FROM datasets WHERE id = 1') is None
-        assert not await database.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM dataset_field_stats WHERE dataset_id = 1 AND field_name = 'score')",
+        cached = await database.fetchrow(
+            'SELECT unique_values, values_complete, min_value, max_value FROM dataset_field_stats '
+            "WHERE dataset_id = 1 AND field_name = 'score'",
         )
+        assert cached is not None and tuple(cached) == (None, False, None, None)  # emptied, to be counted anew
         assert (await versions.version_status(1))['has_changes']
         await run_refresh(database)
         schema = {field['name']: field for field in await datasets.get_dataset_schema(1)}

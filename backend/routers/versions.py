@@ -609,29 +609,29 @@ async def _invalidate_restored_statistics(conn, dataset_id: int, affected=None):
     """Keep stale measurements usable without presenting old categories as complete.
 
     ``affected`` names the fields whose values or definitions the restore changed (None: all of
-    them, as when samples were removed or re-created). Only those lose their value preview and
-    completeness; a field the restore did not touch keeps its list. Datetime bounds live in
+    them, as when samples were removed or re-created). Only those, and media_type, lose their value
+    preview and completeness, their rows kept (field_registry.empty_value_rows); a field the restore
+    did not touch keeps its list. Datetime bounds live in
     unique_values rather than the numeric range columns. Discovery caches stay available until
     statistics republishes them; measurements without a surviving owner are removed.
     """
     await conn.execute(
         """DELETE FROM dataset_field_stats statistics WHERE dataset_id = $1
            AND field_name <> ALL($2::text[])
-           AND (field_name = 'media_type'
-                OR (field_name <> 'tags'
-                    AND NOT EXISTS (
-                        SELECT 1 FROM dataset_fields definition
-                        WHERE definition.dataset_id = statistics.dataset_id
-                          AND definition.field_name = statistics.field_name
-                          AND definition.origin <> 'system')
-                    AND NOT (
-                        (field_name LIKE '%.label' OR field_name = 'segmentation.labels')
-                        AND EXISTS (
-                            SELECT 1 FROM dataset_fields parent
-                            WHERE parent.dataset_id = statistics.dataset_id
-                              AND parent.field_name = CASE WHEN statistics.field_name='segmentation.labels'
-                                                       THEN 'segmentation' ELSE left(statistics.field_name,-6) END
-                              AND parent.origin = 'metadata'))))""",
+           AND field_name NOT IN ('media_type', 'tags')
+           AND NOT EXISTS (
+               SELECT 1 FROM dataset_fields definition
+               WHERE definition.dataset_id = statistics.dataset_id
+                 AND definition.field_name = statistics.field_name
+                 AND definition.origin <> 'system')
+           AND NOT (
+               (field_name LIKE '%.label' OR field_name = 'segmentation.labels')
+               AND EXISTS (
+                   SELECT 1 FROM dataset_fields parent
+                   WHERE parent.dataset_id = statistics.dataset_id
+                     AND parent.field_name = CASE WHEN statistics.field_name='segmentation.labels'
+                                              THEN 'segmentation' ELSE left(statistics.field_name,-6) END
+                     AND parent.origin = 'metadata'))""",
         dataset_id,
         list(DISCOVERY_TYPES),
     )
@@ -647,9 +647,9 @@ async def _invalidate_restored_statistics(conn, dataset_id: int, affected=None):
                               AND definition.field_type = 'datetime')
                    THEN statistics.unique_values END
            WHERE dataset_id = $1 AND field_name <> ALL($3::text[])
-             AND ($2::text[] IS NULL OR field_name = ANY($2::text[]))""",
+             AND ($2::text[] IS NULL OR field_name = ANY($2::text[]) OR field_name = 'media_type')""",
         dataset_id,
-        None if affected is None else sorted(_value_names(affected, context.label_fields, context.registered)),
+        None if affected is None else sorted(_value_names(affected, context.may_have_labels, context.registered)),
         list(DISCOVERY_TYPES),
     )
 

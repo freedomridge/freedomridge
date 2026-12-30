@@ -539,11 +539,13 @@ async def get_available_fields(dataset_id: int):
             continue  # id / foreign-key fields are numeric but meaningless to diversify on
         if r["field_name"] in RESERVED_METADATA_KEYS:
             continue  # statistics a stored key named as a sample's own field left: no field
+        # No number yet for a field that no statistics run has counted for good (field_registry.empty_value_rows).
+        counted = "" if r["sample_count"] is None else f" ({r['sample_count']} samples)"
         available.append(
             {
                 "name": r["field_name"],
                 "type": "numeric",
-                "description": f"Numeric metadata ({r['sample_count']} samples)",
+                "description": f"Numeric metadata{counted}",
             },
         )
 

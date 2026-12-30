@@ -766,8 +766,16 @@ competing unbounded scan. `scripts/populate_field_stats.py` submits and waits on
   checkpoint. Cancelling an unfinished full rebuild leaves its full request pending for another pass.
 - Aggregate units read at most 128 cached parts for one field, with adaptive page-size reduction.
   The job captures a finite field list. Aggregate checkpoints survive retries without double
-  counting. Final per-field publication uses a shared try-only lifecycle gate and NOWAIT cache
-  locks, never an interactive exclusive gate or a registry write.
+  counting. Final per-field publication uses a shared try-only lifecycle gate, waits for a cache row a
+  writer holds no longer than the queue's transactions wait for any lock (100 ms), and never writes the
+  registry. A list's first count, and that of a row a write made, is for good only with the gate held
+  alone, tried and never waited for
+  ([A list is never said complete while it is not](FIELD_REGISTRY.md#a-list-is-never-said-complete-while-it-is-not)).
+- **A field that met a busy gate** gets one more run by itself. The gate can be held shared for many
+  minutes (a map's re-rank), and each run goes over every field, so these runs come further and further
+  apart: 2, 4, 8 ... seconds after the last one's end, at most 120, the waits of a job put back for a
+  row lock. The last run's result holds the wait (`gate_wait_seconds`); it starts at 2 again once a run
+  has left no field. Work to be counted never waits for it: a write gets its run at the next pass.
 - Publication validates registry row ID, declared type and origin. Index/display changes are not
   semantic identity changes. Removed definitions cannot be resurrected; deleted caches are not
   overwritten. Previews with unmeasured writes merge conservatively. Pending work may retain a complete
@@ -815,6 +823,11 @@ check under the lock. Concurrent API workers share the result. Discovery uses a 
 statement timeout (the same server budget as statistics measurements; the older sidebar discovery
 scans had no server timeout). A timeout returns no discovered fields, releases the lock and leaves
 publication to statistics or a later sidebar request. Empty published lists are cache hits.
+What the scan found is kept only with the dataset's lifecycle gate held alone, tried for a moment and
+never waited for: then no write is open, and the fields of what was written since the scan began are
+added, from the blocks counted meanwhile and from the changes not counted yet. With the gate busy, or
+too much changed to read within a second, the sidebar answers with what it found and keeps nothing: a
+record that lacked an overlay would be believed. Statistics makes a missing record by the same rule.
 Statistics publishes all six discovery caches, including empty ones, before dependent `.label`
 rows, in deterministic C-collation order.
 
@@ -842,8 +855,8 @@ benchmark-derived deadline.
 Discovery writes remain append-only. Statistics owns removals. Until the next relevant statistics
 run, these accepted limitations remain:
 
-- An ingest racing a first scan while its cache is absent can miss that scan's snapshot and cannot
-  append to an absent row; the new overlay is temporarily undiscovered.
+- An upload that brings back a field a record still names, just as a run that saw the field's last sample
+  go is about to drop the name, can leave the record without it.
 - Reusing a removed field name with a different shape can retain its previous overlay type.
 - A restored field absent from discovery can appear as an ordinary list until the requested full
   refresh finishes.
@@ -921,7 +934,9 @@ Transient-selection cleanup runs every 300 seconds by default
 cutoff in indexed, fenced batches of at most 1,000 rows. Recent selections and dataset contents
 are untouched. A database scheduling gate and the latest job's durable state prevent overlapping
 submissions across runners or restarts. Statistics scheduling runs every five seconds by default
-(`JOB_STATISTICS_SECONDS`), with independent failure backoff. Concept scheduling runs every 60 seconds
+(`JOB_STATISTICS_SECONDS`), with independent failure backoff; a run that is wanted only for a field that
+met a busy gate waits longer ([Incremental statistics](#incremental-statistics)).
+Concept scheduling runs every 60 seconds
 (`JOB_CONCEPT_SECONDS`); committed embedding work is delivered every second. Dataset schedules
 (map re-fits, below) are checked every 60 seconds.
 Successful system-owned **incremental** statistics jobs are excluded from dataset history by default;

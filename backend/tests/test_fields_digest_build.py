@@ -90,12 +90,13 @@ def test_the_digest_stays_through_values_writes_update_mode_writes_and_statistic
         await datasets.update_sample(1, sample_id, datasets.SampleUpdate(tags=['checked']), user=USER)
         await step('a tag edit')
         await add(samples('first', 9, ['c'], ['beetle']), on_duplicate='update', replace_tags=True)
-        # The update-mode write took the list field's, the tags' and the media types' statistics away (counted again).
-        statistics_rows = await database.fetchval(
-            'SELECT count(*) FROM dataset_field_stats WHERE dataset_id = 1 AND field_name = ANY($1::text[])',
+        # The update-mode write emptied the list field's, the tags' and the media types' lists (counted again).
+        emptied = await database.fetchval(
+            'SELECT count(*) FROM dataset_field_stats WHERE dataset_id = 1 AND field_name = ANY($1::text[]) '
+            'AND unique_values IS NULL AND NOT values_complete',
             [LIST_FIELD, 'tags', 'media_type'],
         )
-        assert statistics_rows == 0
+        assert emptied == 3
         await step('an update-mode write of the same samples, its list field and replaced tags')
         await run_refresh(database, 1)
         await step('the statistics run after it')
@@ -158,35 +159,19 @@ def test_the_digest_moves_with_each_fact_of_a_fields_kind(registry_database):  #
     registry_database(scenario)
 
 
-async def run_job(database, job_id) -> None:
-    """One statistics job to its end, as the runner runs it (statistics_helpers.run_refresh asks for one of its own,
-    which would take the earlier job's request into its own)."""
-    from backend.tests.test_job_runner import make_worker
-
-    worker = await make_worker(
-        database,
-        {statistics.KIND: statistics.handler(database.pool)},
-        policies={statistics.KIND: statistics.POLICY},
-    )
-    deadline = time.monotonic() + 30
-    while (state := await database.fetchval('SELECT state FROM jobs WHERE id = $1', job_id)) in ('queued', 'running'):
-        assert time.monotonic() < deadline, 'The statistics job did not end within 30 seconds'
-        await worker.run_once()
-    assert state == 'succeeded'
-
-
 @needs_database
 def test_a_record_gaining_a_name_by_a_statistics_run_moves_the_digest_at_that_run(registry_database):  # noqa: F811
-    """Trial B's order on a new dataset: a run asked for before the write publishes the overlay records without the
-    write's field, which the write could not add to a record not yet published; the server calls it a plain object
-    until the next run, whose publication moves the digest."""
+    """A record that lacks a field of its kind (written so here: no run beside a write leaves one any more): the server
+    calls the field a plain object until the next run, whose publication moves the digest."""
 
     async def scenario(database):
-        asked = await statistics.request_refresh(database.pool, 2, created_by=1)
         await ingest([{'thing': {'type': 'heatmap', 'mapPath': 'h.png'}}], dataset_id=2)
+        await run_refresh(database, 2)
+        await database.execute(
+            "UPDATE dataset_field_stats SET unique_values = '{}' "
+            "WHERE dataset_id = 2 AND field_name = '__heatmap_fields__'",
+        )
         written = await fields_digest(database, 2)
-        await run_job(database, asked['id'])
-        assert await fields_digest(database, 2) == written
         fields = {field['name']: field for field in await datasets._get_dataset_field_stats_impl(2, None)}
         assert fields['thing']['type'] == 'object'
         await run_refresh(database, 2)

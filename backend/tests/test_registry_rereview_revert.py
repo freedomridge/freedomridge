@@ -149,7 +149,8 @@ def test_revert_invalidates_system_previews_and_keeps_only_owned_measurements(re
         assert set(discovery_fields) <= after.keys()
         assert all(after[name]['unique_values'] == ['obsolete'] for name in discovery_fields)
         assert all(after[name]['values_complete'] for name in discovery_fields)
-        assert 'media_type' not in after
+        media_type = after.get('media_type', {})  # emptied, its row kept, to be counted anew
+        assert (media_type.get('unique_values'), media_type.get('values_complete')) == (None, False)
         assert 'unowned_metadata' not in after
         assert 'polygons.label' not in after
         assert ('later_only' in after) is not exact_membership

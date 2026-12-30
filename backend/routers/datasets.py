@@ -66,6 +66,7 @@ from backend.field_registry import (
     SYSTEM_FIELDS,
     cached_distinct_values,
     declared_types,
+    empty_value_rows,
     field_stats,
     fits,
     forget_definitions,
@@ -73,6 +74,7 @@ from backend.field_registry import (
     judge,
     leftover_row_sql,
     lock_field_lifecycle,
+    make_first_rows,
     presentation_type,
     prune_fields,
     refuse,
@@ -370,6 +372,7 @@ async def create_dataset(dataset: DatasetCreate, user: dict = Depends(require_ro
                     row['id'],
                     user['id'],
                 )
+                await make_first_rows(connection, row['id'])
             return _parse_dataset_row(row)
         except asyncpg.UniqueViolationError:
             raise HTTPException(status_code=400, detail="Dataset with this name already exists")
@@ -1027,10 +1030,10 @@ async def _read_fields_headers(id: int, headers: Dict[str, str]) -> None:
 async def _publish_first_records(id: int) -> Dict[str, List[str]]:
     """The sidebar's first scan (label_fields.discover_fields) of each overlay record the dataset has not published,
     made before the answer's digest is read; what each scan found, by record. A record it published is read back by
-    the answer after the digest. One it found but could not publish (a dataset being deleted, readable to the end, or
-    sealed while it scanned) is answered with what it found, as on main, and not scanned a second time: names of a
-    record that stays unpublished are no digest fact (the digest has none for it). One it did not scan (out of time, a
-    full refresh running) found nothing."""
+    the answer after the digest. One it found but could not publish (a write open on the dataset, or a dataset being
+    deleted, readable to the end, or sealed while it scanned) is answered with what it found, and not scanned a second
+    time: names of a record that stays unpublished are no digest fact (the digest has none for it). One it did not scan
+    (out of time, a full refresh running) found nothing."""
     published = await db.fetch(
         'SELECT field_name FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = ANY($2::text[]) '
         'AND unique_values IS NOT NULL',
@@ -9131,12 +9134,8 @@ def _merge_batch_field_stats(stats: Dict[str, Any], current: Optional[Any]) -> t
         new_uniques = uniques_list
         if len(uniques_list) > 100:
             new_uniques = None  # Stop tracking uniques if too many
-        if (
-            field_type == 'string'
-            and current
-            and current['unique_values'] is None
-            and current.get('values_complete') is False
-        ):
+        # An emptied list, or one of too many values, stays so: this batch's values are not all of it.
+        if current and current['unique_values'] is None and current.get('values_complete') is False:
             new_uniques = None
 
     return field_type, new_min, new_max, new_uniques
@@ -9336,13 +9335,14 @@ async def add_samples(id: int, payload: Any = Body(...), user: dict = Depends(re
                     # its values are in the batch, so its range is exact. A field that existed without a counted row
                     # (after a type change, a rename or clone onto one with values, a restore) gets a row never
                     # counted, so it stays "Statistics pending" until a statistics run counts it, never showing one
-                    # batch's range as its own. A row that exists keeps its last_updated.
+                    # batch's range as its own. A row that exists keeps its last_updated. That row is marked too, its
+                    # sample_count NULL: nobody has counted it (field_registry.empty_value_rows).
                     await conn.execute(
                         """
                         INSERT INTO dataset_field_stats (dataset_id, field_name, field_type, sample_count,
                                                          min_value, max_value, unique_values, values_complete,
                                                          last_updated)
-                        VALUES ($1, $2, $3::varchar, $4, $5, $6,
+                        VALUES ($1, $2, $3::varchar, CASE WHEN $10::boolean THEN $4::int END, $5, $6,
                                 CASE WHEN $3::varchar = 'number' AND $7::text[] IS NOT NULL THEN
                                     ARRAY(SELECT DISTINCT CASE WHEN value = ANY($9::text[])
                                                                THEN value::jsonb #>> '{}' ELSE value END
@@ -9676,10 +9676,7 @@ async def update_sample(
                 | ({'tags'} if request.tags is not None else set()),
             )
             if request.tags is not None:
-                await conn.execute(
-                    "DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = 'tags'",
-                    id,
-                )
+                await empty_value_rows(conn, id, ['tags'])
             if request.remove_metadata_keys:
                 await prune_fields(conn, id, request.remove_metadata_keys)
 
@@ -10122,7 +10119,8 @@ async def tag_samples(id: int, request: BulkTagRequest, user: dict, made_by: str
                 await conn.execute(
                     """
                     UPDATE dataset_field_stats
-                    SET unique_values = ARRAY(SELECT DISTINCT unnest(unique_values || $2::text[]) ORDER BY 1 LIMIT 200),
+                    SET unique_values = CASE WHEN unique_values IS NOT NULL THEN
+                            ARRAY(SELECT DISTINCT unnest(unique_values || $2::text[]) ORDER BY 1 LIMIT 200) END,
                         values_complete = values_complete AND
                             (SELECT count(*) FROM (SELECT DISTINCT unnest(unique_values || $2::text[])
                              LIMIT 201) distinct_values) <= 200
@@ -10134,7 +10132,7 @@ async def tag_samples(id: int, request: BulkTagRequest, user: dict, made_by: str
                 )
 
             if request.remove_tags:
-                await conn.execute("DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2", id, col)
+                await empty_value_rows(conn, id, [col])
 
     return {"updated_count": updated, "message": f"Updated {col} for {updated} samples"}
 
@@ -10411,20 +10409,27 @@ class FieldRenameRequest(BaseModel):
 _DISCOVERY_CACHES = list(DISCOVERY_TYPES)
 
 
-async def _invalidate_field_derivations(connection, dataset_id: int, field_names):
-    """Drop only derived vocabularies as metadata keys change; keep discovery warm."""
-    names = set(field_names)
+async def _invalidate_field_derivations(connection, dataset_id: int, staying=(), going=()):
+    """Forget only derived vocabularies as metadata keys change; keep discovery warm. A field that stays keeps its label
+    list's row, emptied (empty_value_rows); one that goes, cleared or renamed away, takes it along."""
     context = await label_context(connection, dataset_id)
-    derived = {
-        f'{name}.label' for name in names if name in context.label_fields and f'{name}.label' not in context.registered
-    }
-    if 'segmentation' in names:
-        derived.add('segmentation.labels')
-    await connection.execute(
-        'DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = ANY($2::text[])',
-        dataset_id,
-        sorted(derived),
-    )
+
+    def derived(names):
+        lists = {
+            f'{name}.label'
+            for name in names
+            if name in context.may_have_labels and f'{name}.label' not in context.registered
+        }
+        return lists | ({'segmentation.labels'} if 'segmentation' in names else set())
+
+    if going:
+        await connection.execute(
+            'DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = ANY($2::text[])',
+            dataset_id,
+            sorted(derived(going)),
+        )
+    if staying:
+        await empty_value_rows(connection, dataset_id, derived(staying))
 
 
 async def _carry_segmentation_entries(
@@ -10775,7 +10780,7 @@ async def rename_field(
                 )
             await copy_discovery(conn, id, field_name, request.new_name)
             await _carry_segmentation_entries(conn, id, field_name, request.new_name, keep_source=False)
-            await _invalidate_field_derivations(conn, id, [field_name, request.new_name])
+            await _invalidate_field_derivations(conn, id, staying=[request.new_name], going=[field_name])
             # Being rebuilt: the new name is rebuilt instead, and the old name's index goes below.
             moved = rebuilding and await index_jobs.move_field_rebuild(conn, id, field_name, request.new_name)
             await conn.execute(
@@ -10859,9 +10864,9 @@ async def clone_field(
                     """
                     INSERT INTO dataset_field_stats
                         (dataset_id, field_name, field_type, sample_count,
-                         min_value, max_value, unique_values, values_complete)
+                         min_value, max_value, unique_values, values_complete, last_updated)
                     SELECT dataset_id, $3, field_type, sample_count,
-                           min_value, max_value, unique_values, values_complete
+                           min_value, max_value, unique_values, values_complete, last_updated
                     FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2
                     """,
                     id,
@@ -10870,7 +10875,7 @@ async def clone_field(
                 )
             await copy_discovery(conn, id, field_name, request.new_name)
             await _carry_segmentation_entries(conn, id, field_name, request.new_name, keep_source=True)
-            await _invalidate_field_derivations(conn, id, [request.new_name])
+            await _invalidate_field_derivations(conn, id, staying=[request.new_name])
             await conn.execute(
                 REQUEST_FULL_REFRESH,
                 id,
@@ -10922,7 +10927,7 @@ async def clear_field(
                 id,
                 field_name,
             )
-            await _invalidate_field_derivations(conn, id, [field_name])
+            await _invalidate_field_derivations(conn, id, going=[field_name])
             moved = rebuilding and await index_jobs.move_field_rebuild(conn, id, field_name, None)
         if was_promoted or moved:
             await _drop_promoted_index(conn, id, field_name)

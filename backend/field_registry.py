@@ -15,12 +15,14 @@ from .api_errors import CodedHTTPException
 from .datetimes import parse_instant
 from .field_descriptions import BUILT_IN_FIELDS
 from .label_fields import (
+    DISCOVERY_TYPES,
     LABEL_CACHES,
     LEGACY_GEOMETRY_FIELDS,
     LEGACY_LABEL_FIELDS,
     LIST_ONLY_CACHES,
     label_context,
     overlay_type,
+    record_type,
 )
 
 FIELD_TYPES = frozenset({'unknown', 'boolean', 'number', 'string', 'datetime', 'list', 'object'})
@@ -698,10 +700,47 @@ def _value_names(names: Iterable[str], label_fields=LEGACY_LABEL_FIELDS, registe
     return affected
 
 
+# A field's kept row (dataset_field_stats) is where a writer and whoever counts the field meet, so three rules hold
+# (docs/architecture/FIELD_REGISTRY.md, "A list is never said complete while it is not"):
+# - where the field stays and its list has to be counted anew, a writer EMPTIES the row (empty_value_rows: no list, not
+#   complete) and does not delete it; a writer that joins its values to an emptied row leaves it without a list, and
+#   writes it all the same, so that a count measured before finds the row changed;
+# - a row that is made for a field that was there before is MARKED as counted by nobody for good (sample_count NULL):
+#   another writer, open since before the row, may have looked for it and found none;
+# - a list without a row, or with a marked one, is said complete only behind the dataset's lifecycle gate held
+#   alone, when no writer can be open: by a run (statistics._publish_field) and by an opened page alike
+#   (cached_distinct_values, label_fields.discover_fields). It is tried, never waited for.
+
+
+async def empty_value_rows(connection: Any, dataset_id: int, names: Iterable[str]) -> None:
+    """Forget these fields' kept lists and keep their rows (above). A field without a row stays without one."""
+    await connection.execute(
+        'UPDATE dataset_field_stats SET unique_values = NULL, values_complete = FALSE '
+        'WHERE dataset_id = $1 AND field_name = ANY($2::text[])',
+        dataset_id,
+        sorted(names),
+    )
+
+
+async def make_first_rows(connection: Any, dataset_id: int) -> None:
+    """The kept rows of the lists every dataset has (its tags, its media types and the overlay records), made with the
+    dataset, in its own transaction: it has no sample, so each is empty and complete, and no writer can be open. The
+    first upload meets them and joins its values."""
+    types = {'tags': 'enum', 'media_type': 'enum', **{cache: record_type(cache) for cache in DISCOVERY_TYPES}}
+    await connection.execute(
+        """INSERT INTO dataset_field_stats
+               (dataset_id, field_name, field_type, sample_count, unique_values, values_complete, last_updated)
+           SELECT $1, name, kind, 0, '{}', TRUE, now() FROM unnest($2::text[], $3::text[]) AS first(name, kind)""",
+        dataset_id,
+        list(types),
+        list(types.values()),
+    )
+
+
 async def lock_value_rows(connection: Any, dataset_id: int, names: Iterable[str]) -> None:
     """Lock every cache row a writer will touch in one shared, deterministic order."""
     context = await label_context(connection, dataset_id)
-    affected = _value_names(names, context.label_fields, context.registered)
+    affected = _value_names(names, context.may_have_labels, context.registered)
     if affected:
         await connection.fetch(
             'SELECT field_name FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = ANY($2::text[]) '
@@ -712,15 +751,16 @@ async def lock_value_rows(connection: Any, dataset_id: int, names: Iterable[str]
 
 
 async def invalidate_values(connection: Any, dataset_id: int, names: Iterable[str]) -> None:
-    """Invalidate changed fields and derived label lists in the data-write transaction."""
+    """Invalidate changed fields and derived label lists in the data-write transaction. A field without a row gets a
+    marked one (above), a label list none."""
     original_names = set(names)
     context = await label_context(connection, dataset_id)
-    affected = _value_names(original_names, context.label_fields, context.registered)
+    affected = _value_names(original_names, context.may_have_labels, context.registered)
     if affected:
         await lock_value_rows(connection, dataset_id, affected)
         await connection.execute(
-            """INSERT INTO dataset_field_stats (dataset_id, field_name, field_type, last_updated)
-               SELECT $1, candidate.name, COALESCE(definition.field_type, 'enum'), NULL
+            """INSERT INTO dataset_field_stats (dataset_id, field_name, field_type, last_updated, sample_count)
+               SELECT $1, candidate.name, COALESCE(definition.field_type, 'enum'), NULL, NULL
                FROM unnest($2::text[]) candidate(name)
                LEFT JOIN dataset_fields definition
                  ON definition.dataset_id = $1 AND definition.field_name = candidate.name
@@ -774,7 +814,8 @@ async def prune_fields(connection: Any, dataset_id: int, names: Iterable[str]) -
 
 
 async def merge_annotation_values(connection: Any, dataset_id: int, metadata, inserted_fields: set[str]) -> None:
-    """Merge effective written labels atomically, preserving rather than inventing completeness."""
+    """Merge effective written labels atomically, preserving rather than inventing completeness. A list this write makes
+    for a field that was there before is marked, and an emptied one stays without a list (empty_value_rows)."""
     context = await label_context(connection, dataset_id)
     known = context.label_fields | {
         name
@@ -817,13 +858,14 @@ async def merge_annotation_values(connection: Any, dataset_id: int, metadata, in
         await connection.execute(
             """INSERT INTO dataset_field_stats
                    (dataset_id, field_name, field_type, sample_count, unique_values, values_complete)
-               VALUES ($1, $2, 'enum', 0, $3, $4)
+               VALUES ($1, $2, 'enum', CASE WHEN $5 THEN 0 END, $3, $4)
                ON CONFLICT (dataset_id, field_name) DO UPDATE SET
-                   unique_values = ARRAY(SELECT DISTINCT unnest(
-                       COALESCE(dataset_field_stats.unique_values, '{}') || $3::text[]) ORDER BY 1 LIMIT 200),
+                   unique_values = CASE WHEN dataset_field_stats.unique_values IS NOT NULL THEN
+                       ARRAY(SELECT DISTINCT unnest(
+                           dataset_field_stats.unique_values || $3::text[]) ORDER BY 1 LIMIT 200) END,
                    values_complete = dataset_field_stats.values_complete AND $4
                        AND (SELECT count(*) FROM (SELECT DISTINCT unnest(
-                           COALESCE(dataset_field_stats.unique_values, '{}') || $3::text[]) LIMIT 201) values) <= 200
+                           dataset_field_stats.unique_values || $3::text[]) LIMIT 201) values) <= 200
                """,
             dataset_id,
             field_name,
@@ -839,6 +881,7 @@ async def merge_annotation_values(connection: Any, dataset_id: int, metadata, in
                 )
                 is True
             ),
+            parent in inserted_fields,
         )
 
 
@@ -867,18 +910,21 @@ async def cached_distinct_values(
     The caller's query returns ``val`` and at most ``cap + 1`` rows, or every
     distinct value when ``cap`` is None. A new
     placeholder commits under a try-only exclusive lifecycle gate so writers cannot
-    miss an uncommitted row. A busy gate returns an incomplete uncached preview.
+    miss an uncommitted row; a row marked as counted by nobody (above) is read under it too,
+    since a writer from before that row may still be open. A busy gate returns an incomplete
+    uncached preview, and keeps nothing.
     Measurement holds no row or lifecycle locks. Its
     publication compares the row's MVCC identity, never an increasing checkpoint;
     a competing write makes the returned preview explicitly incomplete.
     """
     async with pool.acquire() as connection:
-        cached = await connection.fetchrow(
-            'SELECT xmin::text AS token FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2',
-            dataset_id,
-            field_name,
+        kept_row = (
+            'SELECT xmin::text AS token, sample_count FROM dataset_field_stats '
+            'WHERE dataset_id = $1 AND field_name = $2'
         )
-        if cached is None:
+        cached = await connection.fetchrow(kept_row, dataset_id, field_name)
+        if cached is None or cached['sample_count'] is None:
+            cached = None
             async with connection.transaction():
                 can_publish = await _briefly_try_lifecycle(connection, dataset_id, 'pg_try_advisory_xact_lock')
                 if can_publish:
@@ -888,12 +934,7 @@ async def cached_distinct_values(
                         dataset_id,
                         field_name,
                     )
-            if can_publish:
-                cached = await connection.fetchrow(
-                    'SELECT xmin::text AS token FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2',
-                    dataset_id,
-                    field_name,
-                )
+                    cached = await connection.fetchrow(kept_row, dataset_id, field_name)
         rows = await connection.fetch(query, *args)
         values = [row['val'] for row in rows[:cap] if row['val'] is not None and row['val'] != '']
         complete = cap is None or len(rows) <= cap
@@ -909,7 +950,7 @@ async def cached_distinct_values(
                        FOR UPDATE SKIP LOCKED
                    )
                    UPDATE dataset_field_stats cache SET unique_values = $3, values_complete = $4,
-                       field_type = 'enum', last_updated = now()
+                       field_type = 'enum', last_updated = now(), sample_count = COALESCE(cache.sample_count, 0)
                    FROM writable WHERE cache.id = writable.id""",
                 dataset_id,
                 field_name,

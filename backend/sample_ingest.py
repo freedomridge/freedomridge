@@ -8,6 +8,7 @@ from .api_errors import CodedHTTPException
 from .database import planned_for_any_values
 from .field_registry import (
     declared_types,
+    empty_value_rows,
     invalidate_values,
     judge,
     lock_value_rows,
@@ -285,21 +286,18 @@ async def insert_samples(
                 )
             },
         )
-        # Merged tags only add values to the list; replaced ones may take some away, so it is counted again.
+        # Merged tags only add values to the list; replaced ones may take some away, so it is counted again. An emptied
+        # list stays emptied (this write's values are not all of it), its row written all the same (empty_value_rows).
         if on_duplicate == 'update' and (name != 'tags' or replace_tags):
-            await connection.execute(
-                'DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2',
-                dataset_id,
-                name,
-            )
+            await empty_value_rows(connection, dataset_id, [name])
         elif values:
             await connection.execute(
                 """UPDATE dataset_field_stats SET
-                       unique_values = ARRAY(SELECT DISTINCT unnest(
-                           COALESCE(unique_values, '{}') || $3::text[]) ORDER BY 1 LIMIT 200),
+                       unique_values = CASE WHEN unique_values IS NOT NULL THEN
+                           ARRAY(SELECT DISTINCT unnest(unique_values || $3::text[]) ORDER BY 1 LIMIT 200) END,
                        values_complete = values_complete AND $4 AND
-                           (SELECT count(*) FROM (SELECT DISTINCT unnest(
-                               COALESCE(unique_values, '{}') || $3::text[]) LIMIT 201) distinct_values) <= 200
+                           (SELECT count(*) FROM (SELECT DISTINCT unnest(unique_values || $3::text[])
+                            LIMIT 201) distinct_values) <= 200
                    WHERE dataset_id = $1 AND field_name = $2""",
                 dataset_id,
                 name,

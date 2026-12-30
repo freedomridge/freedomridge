@@ -149,26 +149,12 @@ test('value-search typing is debounced and changing the query cancels an in-flig
 });
 
 test('changing draft filters restarts a pending value search instead of leaving a stuck spinner', async ({ page }) => {
-    test.setTimeout(180_000);  // up to 120 s of it for the wait below, the usual 60 s for the rest
     await withColors(async datasetId => {
-        // media_type shows checkboxes only once its values are known complete. On a new dataset, two
-        // sidebar requests at once (the dev server mounts the page twice) can leave the page's answer
-        // incomplete, a search box instead: ask first, so the page's requests read the cached answer.
-        //
-        // The wait is for the values as well, because of a known fault of the SERVER, not of this test: after a new
-        // dataset's first upload, /field-stats can answer that media_type's list is complete and EMPTY, for some
-        // seconds, until the dataset's next statistics run. (A run that measured the dataset while it was still empty
-        // keeps its empty list as complete.) A page opened then draws no checkbox and doesn't ask again. This wait is
-        // why the test doesn't fail by that fault; once the server is mended, `values_complete` alone is enough here.
-        // The 120 s are a ceiling for that next run on a busy server; the failure shows the last answer.
-        const cookie = await adminLogin();
-        const sidebarFilter = { logic: 'AND', filters: [{ field: 'media_type', operator: '!=', value: 'object' }] };
-        await expect.poll(async () => {
-            const fields = await apiFetch(cookie, `/datasets/${datasetId}/field-stats`, {
-                method: 'POST', body: JSON.stringify({ filters: sidebarFilter }),
-            });
-            return fields.find((field: { name: string }) => field.name === 'media_type');
-        }, { timeout: 120_000, message: "/field-stats never gave media_type's complete list of what the dataset holds" })
+        // Right at the first asking: a dataset has its built-in lists from its creation, and an upload joins its values.
+        const fields = await apiFetch(await adminLogin(), `/datasets/${datasetId}/field-stats`, {
+            method: 'POST', body: JSON.stringify({}),
+        });
+        expect(fields.find((field: { name: string }) => field.name === 'media_type'))
             .toMatchObject({ values: ['image'], values_complete: true });
         await incompleteColorPreview(page, datasetId, ['red'], 'enum');
         let requests = 0;
