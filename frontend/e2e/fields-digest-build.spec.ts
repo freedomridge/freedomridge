@@ -101,7 +101,8 @@ test('a kind the statistics take away reaches an open page within a poll of the 
         const weeds = answersFor(page, id, 'weeds');
         await page.goto(`/datasets/${id}`);
         await expect(page.getByTestId('overlay-toggle-weeds')).toBeVisible();
-        expect(weeds.at(-1)).toEqual(['class_probabilities']);
+        // The page can draw an answer before this test's own listener has read it.
+        await expect.poll(() => weeds.at(-1)).toEqual(['class_probabilities']);
 
         const since = Date.now() - 1000;
         const classified = written.map(sample => ({ ...sample, metadata: { ...sample.metadata, weeds: { label: 'weed' } } }));

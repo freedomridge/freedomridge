@@ -822,12 +822,13 @@ test('a worker that dies is not silent: the cells of the files it had count them
         await expect.poll(() => unsettled([...on]), { timeout: 45_000 }).toEqual([]);
         // The file the worker had in hand counts as not loaded: its cell is marked.
         await expect(page.getByTestId('grid-cell').getByTestId('cell-mask-missing').first()).toBeVisible();
-        // No cell on the screen is left loading (12.7's `data-masks`).
-        const loading = await page.getByTestId('grid-cell').evaluateAll((cells, wanted) => cells.filter(cell => {
+        // No cell on the screen is left loading (12.7's `data-masks`). One marked for the lost file may still be reading
+        // its other file, by the new worker: waited for.
+        const loading = () => page.getByTestId('grid-cell').evaluateAll((cells, wanted) => cells.filter(cell => {
             const id = Number(cell.querySelector('img[src*="/api/samples/"]')?.getAttribute('src')?.match(/\/api\/samples\/(\d+)\/media/)?.[1]);
             return wanted.includes(id) && cell.querySelector('[data-masks="loading"]') !== null;
         }).length, [...on]);
-        expect(loading, 'cells on the screen still loading').toBe(0);
+        await expect.poll(loading, { timeout: 45_000, message: 'cells on the screen still loading' }).toBe(0);
         // A new worker takes its place, and the cells asked for afterwards (the end of the grid) are drawn, unmarked.
         await expect.poll(() => workers.filter(at => at > died).length, { timeout: 30_000, message: 'a worker started after one died' }).toBeGreaterThan(0);
         await gridScroller(page).evaluate(node => node.scrollTo({ top: node.scrollHeight }));

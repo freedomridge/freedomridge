@@ -144,9 +144,11 @@ test('a masks list is drawn in one canvas, the smaller over the larger, coloured
     const alpha = Math.round(0.6 * 255);
     const coffee = [...rgb(generateColor('coffee')), alpha];
     const cup = [...rgb('#ff00ff'), alpha];  // the label's colour setting
+    // The page paints file by file, as each arrives. The coffee is looked for last: the cup is in by then, so what shows
+    // where both lie is final.
+    await expect.poll(async () => near(await at(canvas, 20, 20), cup)).toBe(true);
+    await expect.poll(async () => near(await at(canvas, 35, 10), [...rgb(generateColor('saucer')), alpha])).toBe(true);
     await expect.poll(async () => near(await at(canvas, 10, 10), coffee)).toBe(true);
-    expect(near(await at(canvas, 20, 20), cup)).toBe(true);
-    expect(near(await at(canvas, 35, 10), [...rgb(generateColor('saucer')), alpha])).toBe(true);
     expect((await at(canvas, 31, 10))[3]).toBe(0);
     // Each file once, named by its element's id, with the version's id.
     expect(asked(requests.filter(r => r.includes('maskPath')))).toEqual([
