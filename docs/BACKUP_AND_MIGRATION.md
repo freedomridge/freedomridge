@@ -267,6 +267,15 @@ checks the gzip stream, copies each dump to `BACKUP_S3_URI` when set, and keeps 
 `freedomridge_*.sql.gz` files by modification time. Its dumps have no manifest and no row-count
 check.
 
+When the service starts, as it does in every upgrade, it dumps at once only if no local dump is younger than the
+interval. Otherwise it waits until the next one is due, and first uploads the newest dump if its copy on S3 is
+missing or not whole. To make a dump now, ask the running service; the dump and its upload are in the service's log:
+
+```bash
+docker compose -f docker-compose.prod.yml exec backup backup_loop.sh now
+docker compose -f docker-compose.prod.yml logs --tail=20 backup
+```
+
 **The Backups card is empty on the production stack.** Settings → System status → Backups reads
 only `FRIDGE_BACKUP_DIR`, which `docker-compose.prod.yml` does not pass to the backend, and the
 backend container has no backups volume. So the card shows **NOT SET UP** there, and its hint to

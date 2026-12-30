@@ -27,6 +27,10 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   it finish, or cancel it), and for one with a map that a re-fit has laid out before, which nothing lifts yet. No
   re-fit is scheduled for a `3d` dataset, or for a map still flat from when its dataset was one (fit it once under
   the present setting first).
+- **Restarting the `backup` service no longer starts a dump** when a recent one is there (see "Changed"). If a script
+  of yours makes a backup that way, have it run
+  `docker compose -f docker-compose.prod.yml exec backup backup_loop.sh now` once the server runs this release; for
+  the backup before this upgrade, a restart still does it.
 
 ### Added
 
@@ -55,6 +59,16 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   one line and another opens it again. The points keep their colours either way. The choice is remembered in the
   browser, for every dataset, field and view.
 
+
+### Changed
+
+- **The `backup` service of `docker-compose.prod.yml` doesn't dump again at each start.** Every start of the container
+  made a full dump, however recent the last one was, so each upgrade was followed by one that kept the server busy
+  (about 45 minutes for 1.2 million vectors on a small server). It now dumps at a start only if no local dump is younger
+  than `BACKUP_INTERVAL_SECONDS`, and otherwise when the next one is due. If the newest dump's copy on S3 is missing or
+  not whole, it is uploaded first. `backup_loop.sh now`, run in the container, asks for a dump at once
+  ([Automated daily backups](docs/BACKUP_AND_MIGRATION.md#automated-daily-backups)). Between two dumps the container
+  also stops at once, where Docker had to end it after ten seconds.
 
 ### Fixed
 
@@ -111,6 +125,9 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 - **Embeddings panel, in a narrow panel:** the 3D view's hint line and the SDK lines it shows for a map with no 3D
   layout ran out of the panel at the right (the hint was cut off; an SDK line with a long field name had no place
   to break). Both now wrap inside it.
+- **A dump that was cut short no longer stays on the disk.** When the `backup` container was stopped in the middle of a
+  dump, its unfinished file (`freedomridge_….sql.gz.partial`, up to the size of a whole dump) was never removed. It is
+  removed at the service's next start.
 
 ### Known limits
 

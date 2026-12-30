@@ -834,8 +834,8 @@ this stack; **the sidecar/S3 objects are authoritative**, not that card.
 docker compose -f docker-compose.prod.yml logs --tail=100 backup
 docker compose -f docker-compose.prod.yml run --rm --no-deps --entrypoint sh backup \
   -c 'aws s3 ls "$BACKUP_S3_URI/"'
-# Restart begins a new immediate dump; verify its S3 upload in the log.
-docker compose -f docker-compose.prod.yml restart backup
+# A dump now, besides the daily one; verify its S3 upload in the log. (A restart makes one only when it's due.)
+docker compose -f docker-compose.prod.yml exec backup backup_loop.sh now
 ```
 
 Media in S3 lives in the versioned media bucket: an overwritten or deleted object
