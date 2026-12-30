@@ -21,9 +21,51 @@ from backend.tests.test_sidebar_on_open import SELECTIVE, by_name, client, seed
 IMAGE = {'logic': 'AND', 'filters': [{'field': 'media_type', 'operator': '!=', 'value': 'object'}]}
 
 
-async def worker_pool():
-    """A second worker's pool on the same database."""
-    return await asyncpg.create_pool(os.environ['FRIDGE_TEST_POSTGRES_DSN'], min_size=1, max_size=5)
+@pytest.fixture
+def facet_database(registry_database):  # noqa: F811
+    """registry_database for a test that takes facet slots by hand: its pool and worker_pool()'s end with the test,
+    whatever the test did. A slot is a lock of its session that the whole database sees: on a connection that outlived
+    a failed test it would be missing in the tests after it, and they would fail too."""
+
+    def run(scenario):
+        async def with_its_pools(database):
+            database.pools = [database.pool]
+            try:
+                await scenario(database)
+                async with asyncio.timeout(30):  # close() waits for a connection left out, for ever without a limit
+                    for pool in reversed(database.pools):
+                        await pool.close()
+            except BaseException:
+                for pool in database.pools:
+                    pool.terminate()
+                await end_slot_sessions()
+                raise
+
+        registry_database(with_its_pools)
+
+    return run
+
+
+async def end_slot_sessions():
+    """Ends every session that holds a facet slot's lock, and waits until the server has let go of it: by itself it does
+    so only once it sees that the session's client is gone."""
+    connection = await asyncpg.connect(os.environ['FRIDGE_TEST_POSTGRES_DSN'])
+    try:
+        await connection.execute(
+            'SELECT pg_terminate_backend(pid, 30000) FROM (SELECT DISTINCT pid FROM pg_locks '
+            "WHERE locktype = 'advisory' AND classid = $1::int::oid "
+            'AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) AS holding',
+            datasets._FACET_SLOT_LOCK,
+        )
+    finally:
+        await connection.close()
+
+
+async def worker_pool(database):
+    """Another worker's pool on the same database. It ends with the test (facet_database)."""
+    pool = await asyncpg.create_pool(os.environ['FRIDGE_TEST_POSTGRES_DSN'], min_size=1, max_size=5)
+    database.pools.append(pool)
+    return pool
 
 
 def test_the_slot_count_is_the_databases_own(registry_database):  # noqa: F811
@@ -42,33 +84,30 @@ def test_the_slot_count_is_the_databases_own(registry_database):  # noqa: F811
     registry_database(scenario)
 
 
-def test_database_slots_are_shared_by_every_worker(registry_database, monkeypatch):  # noqa: F811
+def test_database_slots_are_shared_by_every_worker(facet_database, monkeypatch):  # noqa: F811
     async def scenario(database):
         async def two(connection):
             return 2
 
         monkeypatch.setattr(datasets, '_database_slot_count', two)
-        other = await worker_pool()
-        try:
-            first, second = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
-            zero, one = await first.take(), await first.take()
-            assert [zero, one, await first.take()] == [0, 1, None]
-            assert zero is not None and one is not None
-            assert await second.take() is None  # the other worker sees the database's slots taken
-            await first.give(zero)
-            again = await second.take()
-            assert again is not None and again == 0
-            await first.give(one)
-            await second.give(again)
-            assert first.connection is None and second.connection is None  # no slot held: back to the pools
-            assert database.pool.get_idle_size() == database.pool.get_size()
-        finally:
-            await other.close()
+        other = await worker_pool(database)
+        first, second = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
+        zero, one = await first.take(), await first.take()
+        assert [zero, one, await first.take()] == [0, 1, None]
+        assert zero is not None and one is not None
+        assert await second.take() is None  # the other worker sees the database's slots taken
+        await first.give(zero)
+        again = await second.take()
+        assert again is not None and again == 0
+        await first.give(one)
+        await second.give(again)
+        assert first.connection is None and second.connection is None  # no slot held: back to the pools
+        assert database.pool.get_idle_size() == database.pool.get_size()
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
-def test_workers_together_never_run_more_scans_than_the_database_slots(registry_database, monkeypatch):  # noqa: F811
+def test_workers_together_never_run_more_scans_than_the_database_slots(facet_database, monkeypatch):  # noqa: F811
     """regression: 12 slots per worker put 24 scans on the database for two users in two workers."""
 
     async def scenario(database):
@@ -76,26 +115,23 @@ def test_workers_together_never_run_more_scans_than_the_database_slots(registry_
             return 2
 
         monkeypatch.setattr(datasets, '_database_slot_count', two)
-        other = await worker_pool()
+        other = await worker_pool(database)
         state = {'running': 0, 'peak': 0}
-        try:
-            workers = [datasets._FacetSlots(4, datasets._DatabaseSlots(pool)) for pool in (database.pool, other)]
+        workers = [datasets._FacetSlots(4, datasets._DatabaseSlots(pool)) for pool in (database.pool, other)]
 
-            async def field(worker, owner):
-                async with worker.slot(owner):
-                    state['running'] += 1
-                    state['peak'] = max(state['peak'], state['running'])
-                    await asyncio.sleep(0.1)
-                    state['running'] -= 1
+        async def field(worker, owner):
+            async with worker.slot(owner):
+                state['running'] += 1
+                state['peak'] = max(state['peak'], state['running'])
+                await asyncio.sleep(0.1)
+                state['running'] -= 1
 
-            requests = [asyncio.ensure_future(field(worker, owner)) for worker, owner in [(w, w) for w in workers] * 6]
-            await asyncio.wait_for(asyncio.gather(*requests), 30)
-            assert state['peak'] == 2  # the database's 2 slots, not 4 per worker
-            assert all(worker.busy == 0 and not worker.turns for worker in workers)
-        finally:
-            await other.close()
+        requests = [asyncio.ensure_future(field(worker, owner)) for worker, owner in [(w, w) for w in workers] * 6]
+        await asyncio.wait_for(asyncio.gather(*requests), 30)
+        assert state['peak'] == 2  # the database's 2 slots, not 4 per worker
+        assert all(worker.busy == 0 and not worker.turns for worker in workers)
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
 def test_a_promoted_range_does_not_wait_for_a_slot(registry_database, monkeypatch):  # noqa: F811

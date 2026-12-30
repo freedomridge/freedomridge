@@ -14,7 +14,7 @@ import asyncpg
 from backend.routers import datasets
 from backend.tests.test_field_registry_postgres import registry_database  # noqa: F401
 from backend.tests.test_sidebar_facet_handoff import all_given_back, counting_takes
-from backend.tests.test_sidebar_facet_r3 import worker_pool
+from backend.tests.test_sidebar_facet_r3 import facet_database, worker_pool  # noqa: F401
 from backend.tests.test_sidebar_facet_stream import until
 
 
@@ -50,14 +50,14 @@ async def assert_all_given_back(database, *slots):
         assert await facet_locks(connection) == 0
 
 
-def test_waiting_requests_share_the_slots_whatever_their_worker(registry_database, monkeypatch):  # noqa: F811
+def test_waiting_requests_share_the_slots_whatever_their_worker(facet_database, monkeypatch):  # noqa: F811
     """regression: the "wanted" lock was one per worker, so the slots were shared per worker: a request
     alone in its worker ran about as many fields as three requests of another worker together (2-2.8x
     the fields of each). Each waiting request now gets the same share, whichever worker serves it."""
 
     async def scenario(database):
         monkeypatch.setattr(datasets, '_database_slot_count', four)
-        other = await worker_pool()
+        other = await worker_pool(database)
         crowded_slots, alone_slots = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
         crowded, alone = datasets._FacetSlots(8, crowded_slots), datasets._FacetSlots(8, alone_slots)
         started = dict.fromkeys(['a1', 'a2', 'a3', 'b'], 0)
@@ -90,18 +90,13 @@ def test_waiting_requests_share_the_slots_whatever_their_worker(registry_databas
             for each in fields:
                 each.cancel()
             await asyncio.gather(*fields, return_exceptions=True)
-        try:
-            await assert_all_given_back(database, crowded_slots, alone_slots)
-        finally:
-            await crowded_slots._drop()  # a failed check must not leave a connection out of its pool
-            await alone_slots._drop()
-            await other.close()
+        await assert_all_given_back(database, crowded_slots, alone_slots)
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
 def test_a_small_request_runs_at_its_share_beside_a_big_one_in_another_worker(
-    registry_database,  # noqa: F811
+    facet_database,  # noqa: F811
     monkeypatch,
 ):
     """regression (fair.py): a small request asked while a big one in another worker holds every slot
@@ -111,7 +106,7 @@ def test_a_small_request_runs_at_its_share_beside_a_big_one_in_another_worker(
 
     async def scenario(database):
         monkeypatch.setattr(datasets, '_database_slot_count', four)
-        other = await worker_pool()
+        other = await worker_pool(database)
         big_slots, small_slots = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
         big, small = datasets._FacetSlots(8, big_slots), datasets._FacetSlots(8, small_slots)
         won = counting_takes(small_slots)
@@ -139,14 +134,9 @@ def test_a_small_request_runs_at_its_share_beside_a_big_one_in_another_worker(
             for each in fields:
                 each.cancel()
             await asyncio.gather(*fields, return_exceptions=True)
-        try:
-            await assert_all_given_back(database, big_slots, small_slots)
-        finally:
-            await big_slots._drop()
-            await small_slots._drop()
-            await other.close()
+        await assert_all_given_back(database, big_slots, small_slots)
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
 class RecordingPool:
@@ -180,7 +170,7 @@ class Recording:
         return recorded
 
 
-def test_a_field_reads_pg_locks_only_when_another_worker_waits(registry_database, monkeypatch):  # noqa: F811
+def test_a_field_reads_pg_locks_only_when_another_worker_waits(facet_database, monkeypatch):  # noqa: F811
     """regression: after every field, keep() read pg_locks, which materializes every lock of the
     server (0.15 ms idle, 7-10 ms with 12,000 locks held). An O(1) lock probe now answers while nobody
     else waits, and pg_locks is read only when somebody does."""
@@ -190,7 +180,7 @@ def test_a_field_reads_pg_locks_only_when_another_worker_waits(registry_database
         recording = RecordingPool(database.pool)
         slots = datasets._DatabaseSlots(recording)
         worker = datasets._FacetSlots(8, slots)
-        other = await worker_pool()
+        other = await worker_pool(database)
         waiting = datasets._DatabaseSlots(other)
         kept = []
         keep = slots.keep
@@ -205,22 +195,17 @@ def test_a_field_reads_pg_locks_only_when_another_worker_waits(registry_database
             async with worker.slot('one'):
                 await asyncio.sleep(0.02)
 
-        try:
-            await asyncio.wait_for(asyncio.gather(*[field() for _ in range(40)]), 30)
-            assert len(kept) >= 30 and all(kept)  # the fields handed their slots on
-            assert not [statement for statement in recording.statements if 'pg_locks' in statement]
+        await asyncio.wait_for(asyncio.gather(*[field() for _ in range(40)]), 30)
+        assert len(kept) >= 30 and all(kept)  # the fields handed their slots on
+        assert not [statement for statement in recording.statements if 'pg_locks' in statement]
 
-            await waiting.want(1)  # another worker's request waits
-            await asyncio.wait_for(asyncio.gather(*[field() for _ in range(8)]), 30)
-            assert [statement for statement in recording.statements if 'pg_locks' in statement]
-            await waiting.want(0)
-            await assert_all_given_back(database, slots, waiting)
-        finally:
-            await slots._drop()
-            await waiting._drop()
-            await other.close()
+        await waiting.want(1)  # another worker's request waits
+        await asyncio.wait_for(asyncio.gather(*[field() for _ in range(8)]), 30)
+        assert [statement for statement in recording.statements if 'pg_locks' in statement]
+        await waiting.want(0)
+        await assert_all_given_back(database, slots, waiting)
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
 def test_parallel_query_off_does_not_leave_the_sidebar_one_scan(registry_database):  # noqa: F811
@@ -245,73 +230,69 @@ def test_parallel_query_off_does_not_leave_the_sidebar_one_scan(registry_databas
     registry_database(scenario)
 
 
-def test_running_fields_never_share_a_slot_with_fractional_shares(registry_database, monkeypatch):  # noqa: F811
+def test_running_fields_never_share_a_slot_with_fractional_shares(facet_database, monkeypatch):  # noqa: F811
     """keep() gave an over-share slot back itself and _hand_on then gave the
     same key number back again; when _run's take() had won that number back meanwhile, the second
     give-back freed the slot of a running field, and the database ran K+1 or K+2 scans. Integer shares
     hid it (take() refuses the re-won key); fractional ones (three requests on 4 or 8 slots) do not."""
 
     async def scenario(database):
-        others = [await worker_pool(), await worker_pool()]
-        try:
-            for k, layout, hold in ((4, (3, 3, 3), 0.05), (8, (1, 1, 1), 0.1)):
+        others = [await worker_pool(database), await worker_pool(database)]
+        for k, layout, hold in ((4, (3, 3, 3), 0.05), (8, (1, 1, 1), 0.1)):
 
-                async def slot_count(connection, k=k):
-                    return k
+            async def slot_count(connection, k=k):
+                return k
 
-                monkeypatch.setattr(datasets, '_database_slot_count', slot_count)
-                db_slots = [datasets._DatabaseSlots(pool) for pool in [database.pool, *others]]
-                workers = [datasets._FacetSlots(12, each) for each in db_slots]
-                keys: dict = {}  # field task -> the slot key it was granted
-                running: collections.Counter = collections.Counter()
-                seen = {'peak': 0, 'shared': 0, 'fields': 0}
+            monkeypatch.setattr(datasets, '_database_slot_count', slot_count)
+            db_slots = [datasets._DatabaseSlots(pool) for pool in [database.pool, *others]]
+            workers = [datasets._FacetSlots(12, each) for each in db_slots]
+            keys: dict = {}  # field task -> the slot key it was granted
+            running: collections.Counter = collections.Counter()
+            seen = {'peak': 0, 'shared': 0, 'fields': 0}
 
-                def record_keys(worker):
-                    acquire = worker._acquire
+            def record_keys(worker):
+                acquire = worker._acquire
 
-                    async def recorded(owner):
-                        keys[asyncio.current_task()] = await acquire(owner)
-                        return keys[asyncio.current_task()]
+                async def recorded(owner):
+                    keys[asyncio.current_task()] = await acquire(owner)
+                    return keys[asyncio.current_task()]
 
-                    worker._acquire = recorded
+                worker._acquire = recorded
 
-                for worker in workers:
-                    record_keys(worker)
+            for worker in workers:
+                record_keys(worker)
 
-                async def field(worker, owner):
-                    async with worker.slot(owner):
-                        key = keys[asyncio.current_task()]
-                        running[key] += 1
-                        seen['fields'] += 1
-                        seen['shared'] += running[key] > 1
-                        seen['peak'] = max(seen['peak'], sum(running.values()))
-                        try:
-                            await asyncio.sleep(hold)
-                        finally:
-                            running[key] -= 1
+            async def field(worker, owner):
+                async with worker.slot(owner):
+                    key = keys[asyncio.current_task()]
+                    running[key] += 1
+                    seen['fields'] += 1
+                    seen['shared'] += running[key] > 1
+                    seen['peak'] = max(seen['peak'], sum(running.values()))
+                    try:
+                        await asyncio.sleep(hold)
+                    finally:
+                        running[key] -= 1
 
-                fields = [
-                    asyncio.ensure_future(field(worker, f'{index}-{request}'))
-                    for _ in range(200)
-                    for index, worker in enumerate(workers)
-                    for request in range(layout[index])
-                ]
-                try:
-                    await fields_time(database, round(3 / hold), hold)
-                finally:
-                    for each in fields:
-                        each.cancel()
-                    await asyncio.gather(*fields, return_exceptions=True)
-                    await asyncio.sleep(0.2)
-                    for slot in db_slots:
-                        await slot._drop()
-                assert seen['fields'] > 2 * k / hold, (k, layout, seen)  # of 3 x k / hold: the slots stayed busy
-                assert seen['shared'] == 0 and seen['peak'] <= k, (k, layout, seen)
-        finally:
-            for pool in others:
-                await pool.close()
+            fields = [
+                asyncio.ensure_future(field(worker, f'{index}-{request}'))
+                for _ in range(200)
+                for index, worker in enumerate(workers)
+                for request in range(layout[index])
+            ]
+            try:
+                await fields_time(database, round(3 / hold), hold)
+            finally:
+                for each in fields:
+                    each.cancel()
+                await asyncio.gather(*fields, return_exceptions=True)
+                await asyncio.sleep(0.2)
+                for slot in db_slots:
+                    await slot._drop()
+            assert seen['fields'] > 2 * k / hold, (k, layout, seen)  # of 3 x k / hold: the slots stayed busy
+            assert seen['shared'] == 0 and seen['peak'] <= k, (k, layout, seen)
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
 def counting_give_backs(slots: datasets._DatabaseSlots, state: dict) -> list:
@@ -329,7 +310,7 @@ def counting_give_backs(slots: datasets._DatabaseSlots, state: dict) -> list:
     return given
 
 
-def test_a_worker_at_its_capacity_keeps_its_share(registry_database, monkeypatch):  # noqa: F811
+def test_a_worker_at_its_capacity_keeps_its_share(facet_database, monkeypatch):  # noqa: F811
     """At its local capacity (a quarter of its pool) a worker holds no "wanted" lock,
     so that the others do not give it slots it cannot use, but its own share then counted one request
     for all it serves: it gave back slots it was owed and took them back, over and over (K = 4, capacity
@@ -337,7 +318,7 @@ def test_a_worker_at_its_capacity_keeps_its_share(registry_database, monkeypatch
 
     async def scenario(database):
         monkeypatch.setattr(datasets, '_database_slot_count', four)
-        other = await worker_pool()
+        other = await worker_pool(database)
         crowded_slots, alone_slots = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
         crowded, alone = datasets._FacetSlots(3, crowded_slots), datasets._FacetSlots(8, alone_slots)
         state = {'counting': False}
@@ -366,24 +347,19 @@ def test_a_worker_at_its_capacity_keeps_its_share(registry_database, monkeypatch
             for each in fields:
                 each.cancel()
             await asyncio.gather(*fields, return_exceptions=True)
-        try:
-            await assert_all_given_back(database, crowded_slots, alone_slots)
-        finally:
-            await crowded_slots._drop()
-            await alone_slots._drop()
-            await other.close()
+        await assert_all_given_back(database, crowded_slots, alone_slots)
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
-def test_slots_a_stalled_waiter_cannot_use_are_not_left_idle(registry_database, monkeypatch):  # noqa: F811
+def test_slots_a_stalled_waiter_cannot_use_are_not_left_idle(facet_database, monkeypatch):  # noqa: F811
     """A worker that says its requests wait but does not ask for slots (its event
     loop stalled) capped every other worker at its share, leaving the rest idle: with a stalled waiter of
     3 requests on K = 8, one request ran on 2 slots. Slots left unclaimed beyond the share are taken."""
 
     async def scenario(database):
         monkeypatch.setattr(datasets, '_database_slot_count', eight)
-        other = await worker_pool()
+        other = await worker_pool(database)
         active_slots, stalled = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
         active = datasets._FacetSlots(12, active_slots)
         running: collections.Counter = collections.Counter()  # by round
@@ -413,18 +389,13 @@ def test_slots_a_stalled_waiter_cannot_use_are_not_left_idle(registry_database, 
                 each.cancel()
             await asyncio.gather(*fields, return_exceptions=True)
         await stalled.want(0)
-        try:
-            await assert_all_given_back(database, active_slots, stalled)
-        finally:
-            await active_slots._drop()
-            await stalled._drop()
-            await other.close()
+        await assert_all_given_back(database, active_slots, stalled)
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
 def test_a_field_granted_before_a_lost_connection_does_not_pass_its_slot_on(
-    registry_database,  # noqa: F811
+    facet_database,  # noqa: F811
     monkeypatch,
 ):
     """After the slot connection was lost, _run won the same key numbers
@@ -492,30 +463,24 @@ def test_a_field_granted_before_a_lost_connection_does_not_pass_its_slot_on(
             for each in fields:
                 each.cancel()
             await asyncio.gather(*fields, return_exceptions=True)
-        try:
-            await assert_all_given_back(database, slots)
-        finally:
-            await slots._drop()
+        await assert_all_given_back(database, slots)
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
-def test_a_bare_slot_number_is_not_a_grant(registry_database, monkeypatch):  # noqa: F811
+def test_a_bare_slot_number_is_not_a_grant(facet_database, monkeypatch):  # noqa: F811
     """A bare number could stand for an old grant of it, so keep() and give() refuse it
     (treating it as the current grant would reopen the double give-back without a test failing)."""
 
     async def scenario(database):
         monkeypatch.setattr(datasets, '_database_slot_count', four)
         slots = datasets._DatabaseSlots(database.pool)
-        try:
-            grant = await slots.take()
-            assert grant is not None and grant == 0 and not await slots.keep(0)
-            await slots.give(0)
-            assert slots.held == {0: grant.serial}  # neither gave the slot back
-            assert await slots.keep(grant)
-            await slots.give(grant)
-            assert not slots.held and slots.connection is None
-        finally:
-            await slots._drop()
+        grant = await slots.take()
+        assert grant is not None and grant == 0 and not await slots.keep(0)
+        await slots.give(0)
+        assert slots.held == {0: grant.serial}  # neither gave the slot back
+        assert await slots.keep(grant)
+        await slots.give(grant)
+        assert not slots.held and slots.connection is None
 
-    registry_database(scenario)
+    facet_database(scenario)

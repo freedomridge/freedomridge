@@ -1,6 +1,7 @@
 """Public-mode authentication regression scenarios, using disposable PostgreSQL."""
 
 import asyncio
+import dataclasses
 import ipaddress
 import os
 import sys
@@ -241,7 +242,7 @@ def test_tag_registry_identity_redaction(auth_database):
 
 
 def test_tighter_route_timeout_and_sidebar_fallbacks(auth_database, monkeypatch):
-    monkeypatch.setenv('FRIDGE_GUEST_STATEMENT_TIMEOUT_SECONDS', '0.2')
+    monkeypatch.setenv('FRIDGE_GUEST_STATEMENT_TIMEOUT_SECONDS', '60')  # past the ceiling: only the route's own ends it
     monkeypatch.setattr(label_fields, 'DISCOVERY_TIMEOUT_MS', 20)
 
     async def scenario(database, client):
@@ -250,11 +251,14 @@ def test_tighter_route_timeout_and_sidebar_fallbacks(auth_database, monkeypatch)
         @app.get('/fallback')
         async def fallback(user=Depends(auth.get_current_user)):
             async with database.pool.acquire() as connection, connection.transaction():
-                await connection.execute("SET LOCAL statement_timeout='20ms'")
-                assert await connection.fetchval('SHOW statement_timeout') == '20ms'
+                await connection.execute("SET LOCAL statement_timeout='50s'")
+                assert await connection.fetchval('SHOW statement_timeout') == '50s'  # the look itself runs under it
                 # Run the sidebar helpers themselves with a real PostgreSQL timeout.
+                await connection.execute("SET LOCAL statement_timeout='20ms'")
                 result = await datasets._safe_filter_query(connection.fetchval('SELECT pg_sleep(60)'))
                 assert result is None
+            guests = dataclasses.replace(public_settings.settings, guest_statement_seconds=0.2)
+            monkeypatch.setattr(public_settings, 'settings', guests)
             source, result = await datasets._facet_query(database.fetchval('SELECT pg_sleep(60)'), None)
             assert source in ('cached', 'out_of_budget') and result is None
             fields = await label_fields.discover_fields(database.pool, 1, '__heatmap_fields__')

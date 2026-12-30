@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlsplit
 
+import botocore.auth
 import httpx
 import pytest
 import requests
@@ -34,6 +35,7 @@ from backend.tests import image_metrics_worker_sdk_stand_ins as stand_ins
 from backend.tests import test_image_metrics_worker_build as built
 from backend.tests import test_regions_spec
 from backend.tests.test_access_rule_spec import ADMIN
+from backend.tests.test_image_metrics_worker_spec_sdk import MovedOn
 
 database = test_regions_spec.database
 regions_world = test_regions_spec.regions_world
@@ -107,15 +109,18 @@ def computing_processes_started(folder, picture: bytes) -> None:
 
 class Store:
     """Objects served at their links (hosts under `s3.test`), by key: bytes, or (status, storage's code). Every link
-    asked of it is recorded; `unreachable` hosts refuse to connect, each attempt counted. A link that arrives past its
-    life by its own signature (X-Amz-Date and X-Amz-Expires) is counted in `expired`; with `slow`, each read is answered
-    that many seconds late, and the most reads in flight at once are counted."""
+    asked of it is recorded; `unreachable` hosts refuse to connect, each attempt counted. A link that arrives past half
+    its life by its own signature (X-Amz-Date, cut to the second, and X-Amz-Expires) is counted in `past_half`; with
+    `slow`, each read is answered that many seconds late, and the most reads in flight at once are counted. With
+    `first_takes`, the first read moves `clock` on by that many seconds: until a host's first answer the worker reads
+    nothing else there, so no link then lies between the worker's look at its age and its arrival here."""
 
     def __init__(self, objects: dict[str, Any], slow: float = 0.0):
         self.objects, self.slow = objects, slow
         self.asked: list[str] = []
         self.unreachable_attempts = 0
-        self.expired = 0
+        self.past_half = 0
+        self.clock, self.first_takes = MovedOn(), 0.0
         self.in_flight = self.most_in_flight = 0
         self.lock = threading.Lock()
 
@@ -126,9 +131,10 @@ class Store:
             raise requests.ConnectionError('the host can not be reached')
         query = parse_qs(parts.query)
         signed = datetime.strptime(query['X-Amz-Date'][0], '%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
+        half = timedelta(seconds=int(query['X-Amz-Expires'][0]) / 2 + 1)
         with self.lock:
-            if datetime.now(timezone.utc) > signed + timedelta(seconds=int(query['X-Amz-Expires'][0])):
-                self.expired += 1
+            if datetime.now(timezone.utc) + timedelta(seconds=self.clock.by) > signed + half:
+                self.past_half += 1
             self.in_flight += 1
             self.most_in_flight = max(self.most_in_flight, self.in_flight)
         try:
@@ -136,6 +142,7 @@ class Store:
         finally:
             with self.lock:
                 self.in_flight -= 1
+                self.clock.by = self.first_takes
         key = parts.path.rsplit('/', 1)[-1]
         self.asked.append(key)
         found = self.objects.get(key, (404, 'NoSuchKey'))
@@ -448,22 +455,31 @@ def test_links_read_objects_and_say_missing_and_refused(regions_world, sdk):
 
 
 def test_no_link_is_used_past_half_its_life_and_reads_go_in_parallel_after_the_first_contact(regions_world, sdk):
-    """8.4, 8.5: links live 2 seconds and each read is answered 1.2 seconds late, with many more samples than the
-    worker reads at once. A link is judged as its request goes, after any wait for the host's first contact, and asked
-    again past half its life: none arrives past its life; and once the host has answered, reads go side by side."""
+    """8.4, 8.5: the first read takes six tenths of a link's life on the clock of the worker, of the signatures and of
+    the store, and there are many more samples than the worker reads at once. A link is judged as its request goes,
+    after any wait for the host's first contact, and asked again past half its life: none arrives past half its life;
+    and once the host has answered, reads (each answered 1.2 seconds late) go side by side."""
 
     async def scenario(r):
         await built.world(r, 0)
         count = 4 * image_metrics_worker._cpus() + 8
         store, ids = await linked(r, {f'{n}.png': png((24 + n % 7, 16)) for n in range(count)}, slow=1.2)
-        r.monkeypatch.setattr(image_metrics, 'LINK_SECONDS', 2)  # read where it is used
+        store.first_takes = 0.6 * image_metrics.LINK_SECONDS  # six minutes: no stall of the machine's comes near
+        r.monkeypatch.setattr(image_metrics, 'WORKER_UNIT_SECONDS', 2 * image_metrics.LINK_SECONDS)  # one unit for all
+        signing = botocore.auth.get_current_datetime
+        r.monkeypatch.setattr(
+            botocore.auth,
+            'get_current_datetime',
+            lambda: signing() + timedelta(seconds=store.clock.by),
+        )
+        r.monkeypatch.setattr(image_metrics_worker, 'time', store.clock)
         sdk.store = store
         client = await sdk.make(r)
         worker_id = await register(client)
         job_id = await built.start(r)
         slot = built.runner(r)
         assert await take_unit(r, slot, client, worker_id) is not None
-        assert store.expired == 0
+        assert store.past_half == 0
         assert store.most_in_flight >= min(4, image_metrics_worker._cpus() + 2)  # side by side, not one after another
         job = await through_the_end(r, job_id, slot, client, worker_id)
         assert job['result']['computed'] == count
