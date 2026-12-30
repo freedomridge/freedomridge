@@ -323,6 +323,59 @@ WHERE image.id = object.parent_id
        OR object.media_type <> 'object');
 ```
 
+## A new dataset's vectors missed (2.9.0 to 3.6.0)
+
+In the instant a dataset is created, a database connection of the server can, very rarely, keep a list of the vector
+table's partitions without the new one. What goes through that connection then misses the new dataset's vectors,
+often without an error (3.6.0's known limits in the [CHANGELOG](../CHANGELOG.md) say what people see). Other datasets
+are not affected. It ends when another dataset is created or the connection is closed, so restarting the server's
+processes after creating a dataset ends it for certain (a server that begins to follow a dataset creates one too):
+
+```bash
+docker compose -f docker-compose.prod.yml restart backend job-runner worker
+```
+
+These four counts find what it may have left behind. They only read, and all four should be 0. Only the last can be
+above 0 for some minutes with nothing wrong, after a dataset was deleted (longer while a backup runs): the server
+removes the deleted dataset's partition by itself. The counts can't show an answer that was empty, or places of a map
+that were never stored (fit the map again, or upload its places again).
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T db psql -U freedomridge -d freedomridge <<'SQL'
+SELECT 'vectors without a sample', count(*) FROM embeddings e
+ WHERE NOT EXISTS (SELECT 1 FROM samples s WHERE s.id = e.sample_id);
+SELECT 'vectors of another dataset than their sample', count(*) FROM embeddings e
+  JOIN samples s ON s.id = e.sample_id WHERE s.dataset_id IS DISTINCT FROM e.dataset_id;
+SELECT 'places without a sample', count(*) FROM embedding_coordinates c
+ WHERE NOT EXISTS (SELECT 1 FROM samples s WHERE s.id = c.sample_id);
+SELECT 'partitions without a dataset', count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+ WHERE i.inhparent = 'embeddings'::regclass
+   AND NOT EXISTS (SELECT 1 FROM datasets d WHERE 'embeddings_d' || d.id = c.relname);
+SQL
+```
+
+If the first count isn't 0, remove those vectors after the restart; their samples are gone already:
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T db psql -U freedomridge -d freedomridge \
+  -c 'DELETE FROM embeddings e WHERE NOT EXISTS (SELECT 1 FROM samples s WHERE s.id = e.sample_id)'
+```
+
+This fault can't bring about the second and third as far as we know: if one of them isn't 0, please open an issue.
+
+A server that follows another one can lose vectors by it, if the *primary* answered through such a connection. To find
+out, run `SELECT field_name, count(*) FROM embeddings WHERE dataset_id = <the dataset's id there> GROUP BY 1;` in
+`psql` on both. If the mirror has fewer when it is up to date, restart the primary's processes as above. Then have the
+dataset copied again, on the primary under **Settings → Followers**:
+
+1. Note the dataset's options for that follower (tags, views, **Serve images**), and choose **Stop following** beside
+   the dataset.
+2. When the mirror is marked **no longer following**, choose the dataset under **Follow a dataset…**, then **Follow**,
+   and set the options again: they start at their defaults.
+
+The copy goes into the same mirror and reads every vector again; what was added on the mirror's side stays
+([Followers](FOLLOWERS.md#when-it-stops)).
+
 ## The media cache's damaged files (3.1.0)
 
 Before 3.1.0 a file in the server's media cache could be saved empty, or cut off at a whole number of MiB, when a

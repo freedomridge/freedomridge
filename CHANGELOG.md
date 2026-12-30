@@ -4,15 +4,23 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
-## Unreleased
+## 3.6.0 (2026-12-30)
+
+Each dataset now says which layouts its maps have: 2D only, 3D only, or 2D and 3D, and every fit follows that. The
+embeddings panel's colour legend folds away. A map's 3D layout is stored quickly whatever the database knows of the map.
+The sidebar's lists no longer lack values that were just uploaded, edited in, or brought by a sync. The backup service
+no longer makes a second dump right after an upgrade. One quick migration, `0051`, and nginx is to be recreated (Upgrade
+notes). One fault of every release since 2.9.0 is described under "Known limits", with a way out: the vectors of a
+dataset just created can, very rarely, be missed until a restart.
 
 ### Upgrade notes
 
-- **A dataset now says which layouts its maps have** (`map_dims`: `2d` 2D only, `3d` 3D only, or `both` 2D and 3D),
-  by migration `0051_map_dims.sql`; apply it with `scripts/apply_migrations.sh` as usual. It adds two columns and
-  needs no stopped app. A dataset that is there gets `both` where one of its maps has a 3D layout, else `2d`; a new
-  dataset starts with `2d`. Nothing is fitted or removed by the upgrade: a `both` dataset may hold maps that have no
-  3D layout yet, and each gets one at its next fit.
+- **A dataset now says which layouts its maps have** (`map_dims`: `2d` 2D only, `3d` 3D only, or `both` 2D and 3D), by
+  migration `0051_map_dims.sql`; apply it with `scripts/apply_migrations.sh` as usual. It adds a column to each of two
+  small tables, which takes a moment; where a long job holds either of them just then, it gives up after two seconds
+  with nothing changed: run it again. A dataset that is there gets `both` where one of its maps has a 3D layout, else
+  `2d`; a new dataset starts with `2d`. Nothing is fitted or removed by the upgrade: a `both` dataset may hold maps
+  that have no 3D layout yet, and each gets one at its next fit.
 - **`compute_visualization()` follows the setting.** On a dataset set to `both` it makes two fits where it made one,
   so a script that runs it nightly on a dataset with a 3D layout takes about twice as long; pass `dims=2` or
   `dims=3` to make one layout. `dims=3` on a `2d` dataset, and `dims=2` on a `3d` one, raise `ValueError` with how
@@ -27,6 +35,13 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   it finish, or cancel it), and for one with a map that a re-fit has laid out before, which nothing lifts yet. No
   re-fit is scheduled for a `3d` dataset, or for a map still flat from when its dataset was one (fit it once under
   the present setting first).
+- **Recreate nginx: `nginx.conf` has changed.** A fit's last call removes a layout the setting no longer keeps and
+  ranks the map. On a map of millions of points that takes minutes (5 to 9 at 3.7 million), and nginx, which gave up
+  after ten, now waits for it as long as for a fit on the server. It reads its configuration only when its container
+  starts, so after the upgrade run
+  `docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate nginx`.
+  Without that, the fit of a very large map can end with a gateway timeout (504). The map is never left half changed
+  then: the SDK names the call to repeat (`client.layout_complete(...)`), which is safe to run again.
 - **Restarting the `backup` service no longer starts a dump** when a recent one is there (see "Changed"). If a script
   of yours makes a backup that way, have it run
   `docker compose -f docker-compose.prod.yml exec backup backup_loop.sh now` once the server runs this release; for
@@ -58,7 +73,6 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   heading, the name of the field the points are coloured by, is now a button: a click folds the legend down to that
   one line and another opens it again. The points keep their colours either way. The choice is remembered in the
   browser, for every dataset, field and view.
-
 
 ### Changed
 
@@ -94,10 +108,10 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   box, or a new value of a list field, had no box to tick until the server's next statistics run, and a page opened
   before that run went on without it until it was reloaded. The first list of boxes a mirror got was shown as a plain
   list, without its labels, for as long. The sync now adds the values in the same step as the samples. The samples
-  themselves were there all along, and a filter found them. This ends the mirror's part of the known limit of 3.5.0
-  that begins "After new values arrive"; its part about uploads and edits is for a later change. Two things still wait
-  for the next statistics run: a value that a sync takes away keeps its box, which finds nothing, and a number's or a
-  date's range does not reach to a new lowest or highest value.
+  themselves were there all along, and a filter found them. This ends the mirror's part of the known limit of 3.5.0 that
+  begins "After new values arrive"; the item below ends its part about uploads and edits. Two things still wait for the
+  next statistics run: a value that a sync takes away keeps its box, which finds nothing, and a number's or a date's
+  range does not reach to a new lowest or highest value.
 
 - **A field's list of values in the sidebar no longer lacks values that were just uploaded or edited in.** The server
   could count a field while an upload or an edit was still being written, and then say it knew all the field's values
@@ -110,10 +124,14 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   box, which asks the server, until the list is counted.
   This ends the rest of 3.5.0's known limit "After new values arrive, a field can show too few of them in the sidebar
   for a while."; the part about mirrors has an item of its own. Three limits stay:
-  - while uploads go on without a pause, a list that has to be counted anew (after an edit of tags, say) keeps its
-    search box in place of the boxes until they pause. It is counted again meanwhile, though: the list is there again
-    within seconds of the edit, where it could stay away for as long as the uploads went on. That can take a little of
-    the uploads' pace when several post without a pause;
+  - while uploads go on without a pause, a list that has to be counted anew (after an edit of tags, say) shows a search
+    box in place of its boxes until they pause. The boxes are back within seconds of the last upload as a rule; on a
+    small server, after vectors were uploaded into a large dataset, it can take a minute or two. The list is counted
+    again meanwhile, usually within seconds of the edit, and in that same case in a minute or two. Before, it could
+    stay uncounted for as long as the uploads went on. Counting beside uploads takes a little of their pace: measured
+    on two processors, an upload of objects with vectors into a large dataset (345,600 samples) was about 6 % slower
+    (1 to 12 % in three turns) and four uploads at once about 5 % slower; one upload into a new dataset was as fast as
+    before;
   - after a delete, the media type and the list fields can still offer a value that no sample has any more, until the
     next statistics run; ticking it finds nothing. On a mirror the same holds for a value the primary took away;
   - a page opened while a list is not complete keeps its search box until it is reloaded or the filter changes.
@@ -134,6 +152,21 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 - A sample none of whose neighbours has a 3D place gets no place on a 3D-only map until the map is fitted again.
 - A mirror does not obey the copied setting, and 3D layouts do not travel to a mirror yet.
 - Patch maps are not touched by the setting: a patch scale keeps the layouts it has.
+- **On a dataset with both layouts a scheduled re-fit makes a new 2D layout and leaves the 3D one as it was.** Samples
+  that were not on the map yet are missing from the 3D view until its next fit
+  (`compute_visualization(field, dims=3)`). This was so in 3.4.0 and 3.5.0 too.
+- **The vectors of a dataset that was just created can, very rarely, be missed until a restart.** Every release since
+  2.9.0 has this. A database connection that reads the list of the vector table's partitions in the instant a dataset
+  is created can keep a list without the new one (a fault of PostgreSQL itself; its bug report #19690 describes the
+  same order of events). What goes through that connection is then wrong for the new dataset, and for it alone. An
+  upload with vectors is refused with a server error (500), and nothing of it is stored. Or, without an error:
+  searches and coverage come back empty, a deleted sample's vector stays behind, and places for a map are answered as
+  stored and are not. A mirror that asks for the dataset's vectors just then takes over that there are none, deletes
+  those it has, and doesn't get them back by itself. In our tests, on a busy server with a thousand datasets, about 2
+  in 100 first uploads were refused when two clients created datasets within milliseconds of each other; with one
+  client alone none was in 1,082, and 3 answers in 3,246 were empty. It lasts until another dataset is created or the
+  server's processes are restarted. Until it is mended, restart them after creating a dataset. [How, how to find what
+  was left behind, and how to repair a mirror](docs/UPGRADING.md#a-new-datasets-vectors-missed-290-to-360).
 
 ## 3.5.0 (2026-12-27)
 
