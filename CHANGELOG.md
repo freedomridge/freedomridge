@@ -4,6 +4,20 @@ Freedom Ridge has one version for the server, the web app and the Python SDK (th
 file), following [Semantic Versioning](https://semver.org). A release lists **upgrade notes** when
 it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
 
+## Unreleased
+
+### Fixed
+
+- **Storing a map's 3D layout no longer depends on what the database knows of the map.** While PostgreSQL had no
+  statistics of a map's field (for about a minute after a field's first map was stored, and for longer where the new
+  field was small beside the installation's other maps), each request that stored 3D places read the whole map, or
+  read it once for each point it stored. "Make 3D layout" could then end in a server error after two minutes with
+  nothing stored, and `compute_visualization(field, dims=3)` could take minutes a batch or stop part way. Each
+  point's row is now found by its key: on a map of 20,000 points that has a 3D layout, storing 200 places read
+  40,000 of the map's rows before and reads 200 now, with statistics or without. (A request for a map's first 3D
+  layout still reads the map once, as it did, to know that it has none.) The known limit of 3.5.0 about this, and
+  its `ANALYZE`, are no longer needed.
+
 ## 3.5.0 (2026-12-27)
 
 Patch maps can be seen in three dimensions: the SDK makes a patch scale's 3D layout, the embeddings panel shows it, and

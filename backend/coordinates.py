@@ -113,29 +113,46 @@ def scale_tiles(field: str) -> Optional[list[str]]:
 # points, which reads all of them when none has one (2 s on a map of 3.7 million points, measured): for the first
 # requests of a layout sent in many (two of them, measured on a packed map of a million points in batches of 5,000),
 # as the places they write answer it for the rest.
+#
+# Each sample given is looked up by the primary key (OFFSET 0 keeps it one look-up a sample) and its row locked, in
+# the order of the samples; the rows are then written through that key, by an upsert that always meets its row (it
+# is locked, so it cannot go) and updates the three columns. A join of the samples given to the map's rows left the
+# planner the choice of where to begin, and with no statistics of the field yet (a first map, or a field added since
+# the table was last analysed) it began at the map: measured for 10,000 places on a map of 50,000, 4.8 s and 3.5 s
+# against 0.12 s with statistics, and once 45 s. And the rows are not written by their address: after a wait for
+# another write of a row, the lock holds the row's new version, which this statement's own snapshot does not see, so
+# a write by address stores nothing there and says nothing (a tile's writers are not kept apart by a lock of their
+# own).
 SAVE_COORDINATES_3D = """
 WITH given AS (
     SELECT DISTINCT ON (sample_id) sample_id, x3, y3, z3
     FROM unnest($1::int[], $2::float8[], $3::float8[], $4::float8[]) WITH ORDINALITY AS u(sample_id, x3, y3, z3, ord)
     ORDER BY sample_id, ord DESC
 ), before AS MATERIALIZED (
-    SELECT c.sample_id, c.x3 IS NOT NULL AS had
-    FROM embedding_coordinates c JOIN given g ON g.sample_id = c.sample_id
-    WHERE c.dataset_id = $5 AND c.field_name = $6
-    ORDER BY c.sample_id
-    FOR UPDATE OF c
-), written AS (
-    UPDATE embedding_coordinates c SET x3 = g.x3, y3 = g.y3, z3 = g.z3
+    SELECT g.sample_id, g.x3, g.y3, g.z3, point.x, point.y, point.had, point.same
     FROM given g
-    WHERE c.dataset_id = $5 AND c.field_name = $6 AND c.sample_id = g.sample_id
-      AND (c.x3, c.y3, c.z3) IS DISTINCT FROM (g.x3, g.y3, g.z3)
-    RETURNING c.sample_id
+    CROSS JOIN LATERAL (
+        SELECT c.x, c.y, c.x3 IS NOT NULL AS had,
+               (c.x3, c.y3, c.z3) IS NOT DISTINCT FROM (g.x3, g.y3, g.z3) AS same
+        FROM embedding_coordinates c
+        WHERE c.sample_id = g.sample_id AND c.field_name = $6 AND c.dataset_id = $5
+        OFFSET 0
+        FOR UPDATE OF c
+    ) point
+), written AS (
+    INSERT INTO embedding_coordinates AS c (sample_id, field_name, x, y, dataset_id, x3, y3, z3)
+    SELECT b.sample_id, $6, b.x, b.y, $5, b.x3, b.y3, b.z3
+    FROM before b
+    WHERE NOT b.same
+    ORDER BY b.sample_id
+    ON CONFLICT (sample_id, field_name) DO UPDATE SET x3 = EXCLUDED.x3, y3 = EXCLUDED.y3, z3 = EXCLUDED.z3
+    RETURNING 1
 )
 SELECT (SELECT count(*) FROM given) AS given,
        (SELECT count(*) FROM before) AS on_map,
        (SELECT count(*) FROM written) AS written,
-       EXISTS (SELECT 1 FROM written w JOIN before b USING (sample_id) WHERE b.had) AS moved,
-       EXISTS (SELECT 1 FROM written w JOIN before b USING (sample_id) WHERE NOT b.had) AS added,
+       EXISTS (SELECT 1 FROM before WHERE had AND NOT same) AS moved,
+       EXISTS (SELECT 1 FROM before WHERE NOT had AND NOT same) AS added,
        (EXISTS (SELECT 1 FROM before WHERE had)
         OR (cardinality($7::text[]) > 1 AND EXISTS (SELECT 1 FROM given g CROSS JOIN LATERAL (
                 SELECT 1 FROM embedding_coordinates c WHERE c.sample_id = g.sample_id
