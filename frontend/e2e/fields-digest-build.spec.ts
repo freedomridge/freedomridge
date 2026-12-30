@@ -41,7 +41,9 @@ function answersFor(page: Page, id: number, name: string): string[][] {
     const answers: string[][] = [];
     page.on('response', async (response: Response) => {
         if (!sidebarFields(id)(response.request()) || !response.ok()) return;
-        answers.push(((await response.json()) as Field[]).filter(field => field.name === name).map(field => field.type).sort());
+        // An answer whose page goes (the test ends) before its body is read is left alone.
+        const fields: Field[] | null = await response.json().catch(() => null);
+        if (fields) answers.push(fields.filter(field => field.name === name).map(field => field.type).sort());
     });
     return answers;
 }

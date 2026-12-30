@@ -366,22 +366,29 @@ test('the open sample holds the grid by its eyes now: one field turned off and a
 });
 
 test('a grid worker that stops: the files it had count as failed and are marked, a new worker takes its place', async ({ page }) => {
-    // The first worker started fails right after its first answer, the rest of its files still in hand: an error
-    // thrown out of the worker, as a worker that dies sends.
+    // The first worker started fails once it has given its first answer and has another file in hand (each file reaches
+    // it when its request is answered, so none may be there yet at that answer): an error thrown out of the worker, as a
+    // worker that dies sends. It answers nothing from then on.
     let workerScripts = 0;
     await page.route('**/_next/**', async route => {
         if (!route.request().url().includes('turbopack-worker') || workerScripts++ > 0) return route.fallback();
         const response = await route.fetch();
         const stop = `(() => {
-            let stopped = false;
+            let stopped = false, files = 0, answered = 0;
             const post = self.postMessage.bind(self);
-            self.postMessage = (message, transfer) => {
-                post(message, transfer);
-                if (!stopped && message && message.type === 'painted') {
-                    stopped = true;
-                    setTimeout(() => { throw new Error('the worker stops'); });
-                }
+            const stopWithOneInHand = () => {
+                if (stopped || answered === 0 || files === answered) return;
+                stopped = true;
+                setTimeout(() => { throw new Error('the worker stops'); });
             };
+            self.postMessage = (message, transfer) => {
+                if (stopped) return;
+                post(message, transfer);
+                if (message && message.type !== 'checked') { answered++; stopWithOneInHand(); }
+            };
+            self.addEventListener('message', event => {
+                if (event.data && event.data.type === 'file') { files++; stopWithOneInHand(); }
+            });
         })();\n`;
         return route.fulfill({ response, body: stop + await response.text() });
     });

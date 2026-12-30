@@ -32,6 +32,11 @@ test.describe('sidebar facets on open', () => {
     test.beforeEach(async ({ context }) => {
         await asLargeDataset(context, datasetId);
     });
+    // A route of a test may still be fetching the answer of an opened field the test does not wait for as it ends: its
+    // errors are then ignored, not reported against the test.
+    test.afterEach(async ({ page }) => {
+        await page.unrouteAll({ behavior: 'ignoreErrors' });
+    });
 
     async function applyLate(page: Page) {
         await page.goto(`/datasets/${datasetId}`);

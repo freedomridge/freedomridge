@@ -23,9 +23,9 @@ const BATCH = 5_000;
 const ATTEMPTS = 5;
 const CODES = ROUNDS * ATTEMPTS;  // text fields of numbers on ten samples, one for each type change trial
 // Number fields on the same ten samples, so that each statistics run of the dataset, which publishes every field one
-// by one, lasts several seconds (as the first round's large dataset did), and is not over before a trial's page has
-// asked and its sample is open; every trial's own field (zcode_, zfresh_, zbulk_, zraced_) sorts after them, so a run
-// counts it last.
+// by one, lasts several seconds (as the first round's large dataset did), and is not over before the page's question
+// after a trial's change has its answer and its sample is open; every trial's own field (zcode_, zfresh_, zbulk_,
+// zraced_) sorts after them, so a run counts it last.
 const WIDE = 1_200;
 // One dataset for the whole file in one Playwright run, found again by its name: a test that fails ends its worker,
 // and the next worker runs beforeAll again. Its description, written once it is complete, holds ten of its samples.
@@ -141,7 +141,7 @@ for (const change of LARGE) {
             test(title, async ({ page }) => {
                 test.setTimeout(ATTEMPTS * 300_000);
                 await page.clock.install();
-                await withAttempts(`the page asked while the field was pending (${change.title}, large)`, ATTEMPTS, async attempt => {
+                await withAttempts(`the page was told the field is pending (${change.title}, large)`, ATTEMPTS, async attempt => {
                     await quiet(cookie, the().id);
                     const field = change.field(round * ATTEMPTS + attempt);
                     // A type change here is a job: its end's asking is placed before the run (Trial.jobEnd), so the
@@ -166,7 +166,7 @@ RACED.forEach((title, round) => {
         test.setTimeout(ATTEMPTS * 300_000);
         lastStarted ||= round === RACED.length - 1;
         await page.clock.install();
-        await withAttempts('a first write landed while a run was under way, and the page asked while it was pending', ATTEMPTS, async attempt => {
+        await withAttempts('a first write landed while a run was under way, and the page was told its field is pending', ATTEMPTS, async attempt => {
             const field = `zraced_${round * ATTEMPTS + attempt}`;
             await quiet(cookie, the().id);
             const timing: { job?: string; before?: string; after?: string } = {};

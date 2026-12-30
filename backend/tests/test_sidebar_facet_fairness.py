@@ -13,7 +13,7 @@ import asyncpg
 
 from backend.routers import datasets
 from backend.tests.test_field_registry_postgres import registry_database  # noqa: F401
-from backend.tests.test_sidebar_facet_handoff import counting_takes
+from backend.tests.test_sidebar_facet_handoff import all_given_back, counting_takes
 from backend.tests.test_sidebar_facet_r3 import worker_pool
 from backend.tests.test_sidebar_facet_stream import until
 
@@ -35,9 +35,7 @@ async def facet_locks(connection) -> int:
 
 
 async def assert_all_given_back(database, *slots):
-    await asyncio.sleep(0.2)  # the dispatchers stop saying that they wait
-    for each in slots:
-        assert not each.held and not each.wanting and each.connection is None
+    await all_given_back(*slots)
     async with database.pool.acquire() as connection:
         assert await facet_locks(connection) == 0
 
@@ -53,24 +51,31 @@ def test_waiting_requests_share_the_slots_whatever_their_worker(registry_databas
         crowded_slots, alone_slots = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
         crowded, alone = datasets._FacetSlots(8, crowded_slots), datasets._FacetSlots(8, alone_slots)
         started = dict.fromkeys(['a1', 'a2', 'a3', 'b'], 0)
-        state = {'counting': False}
 
         async def field(worker, owner):
             async with worker.slot(owner):
-                if state['counting']:
-                    started[owner] += 1
+                started[owner] += 1
                 await asyncio.sleep(0.1)
 
         requests = [(crowded, 'a1'), (crowded, 'a2'), (crowded, 'a3'), (alone, 'b')]
         fields = [asyncio.ensure_future(field(worker, owner)) for _ in range(100) for worker, owner in requests]
         try:
-            await asyncio.sleep(0.5)  # the shares settle
-            state['counting'] = True
-            await asyncio.sleep(2.0)
-            state['counting'] = False
-            # 4 slots for 4 requests: one each, about 20 fields of 0.1 s each in 2 s.
-            assert max(started.values()) <= 1.3 * min(started.values()), started
-            assert sum(started.values()) >= 0.6 * 4 * 2.0 / 0.1, started  # and the slots stay busy
+            await until(
+                'the shares settle: every request runs fields',
+                lambda: min(started.values()) >= 3,
+                lambda: started,
+            )
+            before = dict(started)
+            async with database.pool.acquire() as connection:
+                # The time of twenty fields, in a field's own steps (its sleep, then a look at the locks as its slot's
+                # check): what slows the fields slows these too.
+                for _ in range(20):
+                    await asyncio.sleep(0.1)
+                    await facet_locks(connection)
+            ran = {owner: count - before[owner] for owner, count in started.items()}
+            # 4 slots for 4 requests: one each, about 20 fields each meanwhile.
+            assert max(ran.values()) <= 1.3 * min(ran.values()), ran
+            assert sum(ran.values()) >= 0.6 * 4 * 20, ran  # and the slots stay busy
         finally:
             for each in fields:
                 each.cancel()

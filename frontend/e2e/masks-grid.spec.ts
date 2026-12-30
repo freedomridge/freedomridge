@@ -898,11 +898,21 @@ const CUED_IN_WORKERS = `;(function () {
 
 interface Cue { worker: string; n: number; at: number; dies: boolean }
 
-/** Puts the stand-in in front of the app's scripts and answers its questions by `decide`; keeps every question and
- * when each worker of the page's own bundle (its script under /_next/) started. */
+/** Puts the stand-in in front of the app's scripts and answers its questions by `decide`; keeps every question. `made`:
+ * how many workers of its own bundle (their script under /_next/) the page has made, counted in the page as it makes
+ * them: Playwright tells of each in a message of its own, which can come after what another of them has drawn. */
 async function cueWorkers(page: Page, decide: (cue: { worker: string; n: number }, cues: Cue[]) => boolean) {
     const cues: Cue[] = [];
-    const started: number[] = [];
+    await page.addInitScript(() => {
+        const counted = window as unknown as { workersMade: number };
+        counted.workersMade = 0;
+        window.Worker = class extends Worker {
+            constructor(url: string | URL, options?: WorkerOptions) {
+                super(url, options);
+                if (new URL(url, location.href).pathname.startsWith('/_next/')) counted.workersMade++;
+            }
+        };
+    });
     await page.route('**/__fr-test/worker-cue**', async route => {
         const url = new URL(route.request().url());
         const cue = { worker: url.searchParams.get('w') ?? '', n: Number(url.searchParams.get('n')) };
@@ -917,8 +927,8 @@ async function cueWorkers(page: Page, decide: (cue: { worker: string; n: number 
         const at = directive ? directive[0].length : 0;
         await route.fulfill({ response, body: body.slice(0, at) + CUED_IN_WORKERS + body.slice(at) });
     });
-    page.on('worker', worker => { if (worker.url().includes('/_next/')) started.push(Date.now()); });
-    return { cues, started, deaths: () => cues.filter(cue => cue.dies) };
+    const made = () => page.evaluate(() => (window as unknown as { workersMade: number }).workersMade);
+    return { cues, made, deaths: () => cues.filter(cue => cue.dies) };
 }
 
 /** A mask's own file (255 where `inside` holds), carrying a 12 KB text chunk that decoders pass over, so that the
@@ -1066,8 +1076,9 @@ test('after a cell\'s worker is lost, the picture is the new worker\'s: a file t
 test('when a replacement worker is lost on the first file of its replay, no further worker starts for that place and the cell ends marked, not loading', async ({ page }) => {
     // One sample. Its worker draws `a` and `b`, then dies on `late` (held until then); the replacement is made to die
     // on the first file it is given, which is one read again: a worker that had not asked the stand-in before the
-    // first death. The page's workers of its own bundle that started before the first death are its places; after
-    // the second death and the cell settled, one more has started, not two. The masks then fail marked (13.8).
+    // first death. The page's workers of its own bundle made before the first death are its places (it makes them all
+    // at once, before it draws anything); after the second death and the cell settled, one more has been made, not two.
+    // The masks then fail marked (13.8).
     test.setTimeout(120_000);
     const FULL: Size = { width: 120, height: 80 };
     const ra: Rect = { x: 10, y: 10, w: 40, h: 60 }, rb: Rect = { x: 60, y: 10, w: 30, h: 60 }, late: Rect = { x: 100, y: 10, w: 15, h: 20 };
@@ -1095,7 +1106,7 @@ test('when a replacement worker is lost on the first file of its replay, no furt
         await expect.poll(() => heldNow(media), { timeout: 30_000 }).toBe(3);
         await letGo(media, ask => ask.element === 'a' || ask.element === 'b');
         await expectColors(canvas, FULL, [[...centre(ra), RED], [...centre(rb), GREEN]], 30_000);
-        const places = workers.started.length;
+        const places = await workers.made();
         expect(places, 'the page\'s workers').toBeGreaterThan(0);
 
         askedBefore = new Set(workers.cues.map(cue => cue.worker));
@@ -1109,7 +1120,7 @@ test('when a replacement worker is lost on the first file of its replay, no furt
         await expectMark(cell, { loaded: 3 });
         await expectColors(canvas, FULL, [[...centre(ra), null], [...centre(rb), null], [...centre(late), null]], 30_000);
         await frames(page);
-        expect(workers.started.length, 'workers of the page\'s bundle started: its places and one replacement').toBe(places + 1);
+        expect(await workers.made(), 'workers of the page\'s bundle made: its places and one replacement').toBe(places + 1);
         expect(workers.deaths().length).toBe(2);
     }, { masks: { cake: RED, cup: GREEN, tea: BLUE } });
 });

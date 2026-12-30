@@ -756,10 +756,11 @@ test('the card, not loaded, follows the load its button starts to its failure, w
     const queued = await jobLike({ id: jobId, kind: 'region_load', state: 'queued', started_at: null, finished_at: null, error: null });
     const running = { ...queued, state: 'running', started_at: new Date().toISOString() };
     const failed = { ...running, state: 'failed', finished_at: new Date().toISOString(), error: { type: 'RegionLoadError', message: DOWNLOAD_FAILED } };
-    let reads = 0;
+    let job: Record<string, unknown> = queued;  // moved on below, once the page was given each state
+    const given: unknown[] = [];
     await page.route(`**/api/jobs/${jobId}`, (route: Route) => {
-        reads += 1;
-        return route.fulfill({ json: reads <= 1 ? queued : reads <= 2 ? running : failed });
+        given.push(job.state);
+        return route.fulfill({ json: job });
     });
 
     await page.goto('/settings/status');
@@ -772,9 +773,13 @@ test('the card, not loaded, follows the load its button starts to its failure, w
     await expect(button).toBeDisabled();
     const status = card.getByTestId('status-regions-job');
     await expect(status).toHaveRole('status');
-    await expect(status).toContainText(/Waiting to start\. It's listed under Background jobs below\.|Loading, started /);
+    // The card says the same of a queued job and of a running one (docs/REGIONS.md), and nothing else.
+    await expect(status).toHaveText(/^Loading, started [^.]+\.$/);
+    job = running;
+    await expect.poll(() => given.at(-1), { message: 'the state the page was last given' }).toBe('running');
     await expect(status).toContainText('Loading, started ', { timeout: 10_000 });
     await expect(status).not.toContainText('Downloading');
+    job = failed;
     await expect(card.getByTestId('status-regions-failure')).toHaveText(`The load failed: ${DOWNLOAD_FAILED}`, { timeout: 15_000 });
     await expect(card.getByTestId('status-regions-badge')).toHaveText('FAILED');
     await expect(button).toBeEnabled();

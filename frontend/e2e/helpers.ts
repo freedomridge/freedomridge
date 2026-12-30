@@ -95,8 +95,14 @@ export function fieldToggle(page: Page, name: string): Locator {
 export async function asLargeDataset(page: Page | BrowserContext, datasetId: number) {
     await page.route(new RegExp(`/api/datasets/${datasetId}$`), async (route: Route) => {
         if (route.request().method() !== 'GET') return route.continue();
-        const response = await route.fetch();
-        await route.fulfill({ response, json: { ...(await response.json()), sidebar_expand_all: false } });
+        try {
+            const response = await route.fetch();
+            await route.fulfill({ response, json: { ...(await response.json()), sidebar_expand_all: false } });
+        } catch (error) {
+            // The page asks for the dataset again when a job of its ends. With that answer on its way as the test ends the
+            // page is gone, and nobody is left to answer; page.unrouteAll does not take off a route set on the context.
+            if (!/Test ended|has been closed|has been disposed/.test(String(error))) throw error;
+        }
     });
 }
 

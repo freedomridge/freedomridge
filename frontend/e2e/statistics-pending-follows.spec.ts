@@ -3,8 +3,8 @@ import { AUTH_STATE, expectTotal } from './helpers';
 import { adminLogin } from './api';
 import {
     CHANGES, FILTER, FIRST_FIELD, HEADER_MARKER, IDS, POLL, POLL_MARKER,
-    account, allSettled, counted, entryOf, expectAllowed, expectFollowed, expectKept, expectNoneAfter,
-    firstSidebarAnswer, openBeforeFirstRun, patchSample, polls, removeAfterTrial, rounds, runEndedAfter,
+    account, allSettled, changeAndTell, counted, entryOf, expectAllowed, expectFollowed, expectKept, expectNoneAfter,
+    firstSidebarAnswer, lastQuestion, openBeforeFirstRun, patchSample, polls, removeAfterTrial, rounds, runEndedAfter,
     runsEnded, serverCounted, sidebarAsked, smallDataset, smallFor, smallTrial, start, stateOf, watch, withAttempts,
     write, type Small, type Started,
 } from './statistics-pending-follows-helpers';
@@ -30,11 +30,13 @@ import {
 // The page is always opened with a filter applied (FILTER, every sample), so that its sidebar's fields requests are
 // told apart from the settings' field list by the `filters` they send.
 //
-// Each trial proves that the page really asked while the field was pending: it reads the fields answer the page
-// received after the change and gives the trial up when that did not say pending; another trial on a fresh dataset
-// follows, ATTEMPTS in all, and the test fails with "precondition" when none had it. The statistics run on the server's
-// own schedule; the test waits for its end through the API, and for the page's own requests. Playwright's clock brings
-// the page's 5 s poll forward once, right after a write from the API, so that the page asks before the run counts.
+// Each trial proves that the page was told the field is pending: it reads the fields answer the page received after the
+// change and gives the trial up when that did not say pending; another trial on a fresh dataset follows, ATTEMPTS in
+// all, and the test fails with "precondition" when none had it. The statistics run on the server's own schedule; the
+// test waits for its end through the API, and for the page's own requests. After a write from the API the test itself
+// asks the page's question at once, and the page's next asking is given that answer (changeAndTell in
+// statistics-pending-follows-helpers.ts), so it does not hang on how soon the page asks; Playwright's clock brings the
+// page's 5 s poll forward once, so that it asks without waiting.
 // The page's own type change is placed, not raced: its dataset's runs publish wide fields for seconds before they
 // reach the changed field (statistics-pending-follows-helpers.ts, WIDE_SMALL), so the Save's own asking sees it
 // pending, and the page's jobs poll is held from that answer until the sample is open (holdPolls), so the page cannot
@@ -52,7 +54,7 @@ for (const change of CHANGES) {
             test.setTimeout(ATTEMPTS * 160_000);
             const cookie = await adminLogin();
             await page.clock.install();
-            await withAttempts(`the page asked while ${change.field} was pending (${change.title})`, ATTEMPTS, async attempt => {
+            await withAttempts(`the page was told ${change.field} is pending (${change.title})`, ATTEMPTS, async attempt => {
                 const small = await smallFor(cookie, `${change.field}-${attempt}`, change);
                 try {
                     const started = await start(page, cookie, smallTrial(cookie, small, change));
@@ -77,7 +79,7 @@ for (const title of rounds('rule 4: one asking per finished run while pending is
         const cookie = await adminLogin();
         await page.clock.install();
         const change = CHANGES[2];  // a PATCH from the API: the page's only other reason to ask is the new field's kind
-        await withAttempts(`the page asked while ${change.field} was pending (rule 4)`, ATTEMPTS, async attempt => {
+        await withAttempts(`the page was told ${change.field} is pending (rule 4)`, ATTEMPTS, async attempt => {
             const small = await smallDataset(cookie, `count-${attempt}`);
             try {
                 // The filter only (its opened sections' facets are what a kind change asks for too): no selection, no
@@ -188,7 +190,7 @@ async function stripMarkers(page: Page, id: number, strip: { header: boolean; po
 }
 
 /** A page with `strip` in place, then a PATCH of a new number field from the API and the poll brought forward: what
- * it goes on from, or the precondition it missed (the page did not ask while fresh was pending). */
+ * it goes on from, or the precondition it missed (the page was not told that fresh is pending). */
 async function pendingWithout(page: Page, cookie: string, small: Small, strip: { header: boolean; poll: boolean }): Promise<Started | string> {
     await stripMarkers(page, small.id, strip);
     const seen = watch(page, small.id);
@@ -198,7 +200,9 @@ async function pendingWithout(page: Page, cookie: string, small: Small, strip: {
     await allSettled(seen);
     await polls(seen, Date.now(), 1);
     const from = Date.now();
-    await patchSample(cookie, small.id, small.ids[0], { fresh: 3.5 });
+    const told = await changeAndTell(page, small.id, 'fresh', lastQuestion(seen),
+        () => patchSample(cookie, small.id, small.ids[0], { fresh: 3.5 }), strip.header ? [HEADER_MARKER] : []);
+    if (told.state !== 'pending') return `the server's answer right after the write showed fresh ${told.state}`;
     await page.clock.runFor(POLL);
     const answer = await firstSidebarAnswer(seen, from);
     if (!answer) return 'the page made no sidebar fields request after the write';
@@ -219,7 +223,7 @@ for (const [what, strip] of NOT_COMPARED) {
             test.setTimeout(ATTEMPTS * 150_000);
             const cookie = await adminLogin();
             await page.clock.install();
-            await withAttempts(`the page asked while fresh was pending (${what})`, ATTEMPTS, async attempt => {
+            await withAttempts(`the page was told fresh is pending (${what})`, ATTEMPTS, async attempt => {
                 const small = await smallDataset(cookie, `nomarker-${attempt}`);
                 try {
                     const started = await pendingWithout(page, cookie, small, strip);
@@ -252,7 +256,7 @@ for (const title of rounds('rule 5 (D3): the header stripped while the poll carr
         test.setTimeout(ATTEMPTS * 160_000);
         const cookie = await adminLogin();
         await page.clock.install();
-        await withAttempts('the page asked while fresh was pending (the header stripped)', ATTEMPTS, async attempt => {
+        await withAttempts('the page was told fresh is pending (the header stripped)', ATTEMPTS, async attempt => {
             const small = await smallDataset(cookie, `proxy-${attempt}`);
             try {
                 const started = await pendingWithout(page, cookie, small, { header: true, poll: false });
@@ -281,23 +285,24 @@ for (const title of rounds('rule 5 (pin, D3): the header stripped while the poll
 // the poll's marker is null; the run's end makes them differ (statistics-pending-follows-helpers.ts,
 // openBeforeFirstRun: the dataset, its first write and the precondition).
 //
-// Not placed, and why: the page must have its fields answer before the dataset's first run ends, and a browser test
-// has nothing that holds that run. The server's statistics schedule (every 5 s) queues a run for every dataset whose
+// The run is not held, and why: the page's fields answer must be of before the dataset's first run ends, and a browser
+// test has nothing that holds that run. The server's statistics schedule (every 5 s) queues a run for every dataset whose
 // statistics were never counted, a new one included, and a free worker runs it at once. No API call pauses the
 // schedule; a cancelled run is queued again at the next tick (only a failed run makes the schedule pass a dataset by
 // for 5 minutes, and no API call makes a run fail); a run waits only behind another running job of its dataset's
 // lane, which lasts as long as its own work, not until the test lets it go. The backend tests hold the run inside the
 // server process (test_statistics_pending_follows_spec.py, its internals header); a browser test reaches the served
-// backend only through its API. So the first write is made wide, so that the run outlasts the page's opening, and a
-// trial whose first run finished before the page's first answer is a precondition miss: another trial follows on a
-// new dataset, FIRST_ATTEMPTS in all, and the test fails "precondition" when none had it, never at a rule.
+// backend only through its API. So the first write is made wide, so that the run lasts, the test asks the page's question
+// right after it, whose answer the page is given as it opens, and a trial whose first run finished before that answer is
+// a precondition miss: another trial follows on a new dataset, FIRST_ATTEMPTS in all, and the test fails "precondition"
+// when none had it, never at a rule.
 const FIRST_ATTEMPTS = 5;
 
 for (const title of rounds("rule 5 (D3): a field pending before the dataset's first-ever run: the page follows that run")) {
     test(title, async ({ page }) => {
         test.setTimeout(FIRST_ATTEMPTS * 180_000);
         const cookie = await adminLogin();
-        const what = `the page asked while ${FIRST_FIELD} was pending, before any run had finished`;
+        const what = `the page was told ${FIRST_FIELD} is pending, before any run had finished`;
         await withAttempts(what, FIRST_ATTEMPTS, async attempt => {
             let id: number | undefined;
             try {
