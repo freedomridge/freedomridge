@@ -1,9 +1,9 @@
 WITH definitions AS MATERIALIZED (
-    SELECT * FROM jsonb_to_recordset($4::jsonb)
+    SELECT * FROM jsonb_to_recordset($2::jsonb)
         AS definition(field_name TEXT, field_type TEXT, origin TEXT, token TEXT, label_list BOOLEAN)
 ), source AS MATERIALIZED (
     SELECT id, metadata, tags, media_type, local_metadata, local_tags, __NATIVE__ AS native
-    FROM samples WHERE dataset_id=$1 AND id >= $2 AND id < $3
+    FROM samples WHERE __SAMPLES__
 ), metadata_entries AS MATERIALIZED (
     SELECT source.id, definition.field_name, definition.field_type, definition.token, definition.label_list, entry.value
     FROM source CROSS JOIN LATERAL jsonb_each(metadata) entry

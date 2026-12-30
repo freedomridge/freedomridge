@@ -771,8 +771,9 @@ competing unbounded scan. `scripts/populate_field_stats.py` submits and waits on
 - Publication validates registry row ID, declared type and origin. Index/display changes are not
   semantic identity changes. Removed definitions cannot be resurrected; deleted caches are not
   overwritten. Previews with unmeasured writes merge conservatively. Pending work may retain a complete
-  value list only when the locked cache row still certifies that ingest merged every arriving value;
-  edits/removals invalidate that certification. Counts can remain pending while the list is complete.
+  value list only when the locked cache row still certifies that ingest (an upload, or a mirror's sync) merged
+  every arriving value; edits/removals invalidate that certification. Counts can remain pending while the list is
+  complete.
   Ordinary string/number previews cap at 100; tags, labels and native arrays
   at 200. Structural overlay field-name indexes are not truncated.
 - Bounds/counts describe observed block states, not one global historical dataset snapshot.

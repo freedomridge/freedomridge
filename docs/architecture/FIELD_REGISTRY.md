@@ -155,9 +155,12 @@ presented as an authoritative "no matches" result.
 
 Incremental statistics merge bounded new values without discarding existing completeness
 proofs. Writers invalidate changed keys atomically; a missing cache is not proof of an empty
-field. Scalar previews use a 100-value cap, tags/labels/native arrays 200, with cap-plus-one
-queries detecting overflow. Numeric enums preserve PostgreSQL's JSONB text representation,
-so displayed choices use the same equality representation as filtering.
+field. Uploads and a mirror's sync merge the values they bring instead, in their own transaction: the
+sync reads them with the statistics' own statement (`statistics_measure.MEASURE_SQL`, in
+`follower_sync.join_kept_lists`), rewrites every row it brings a value for unless its list is complete
+and has them all, and leaves a row without a list without one. Scalar previews use a 100-value cap,
+tags/labels/native arrays 200, with cap-plus-one queries detecting overflow. Numeric enums preserve
+PostgreSQL's JSONB text representation, so displayed choices use the same equality representation as filtering.
 Promoted numeric choices retain index-based numeric equality across grid, scatter, lasso,
 similarity search and filtered facets, and the same matching (a numeric string compares as a
 number) in hash duplicates, sampling, bulk jobs, mirror tag forwarding and version queries, which

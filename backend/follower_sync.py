@@ -24,13 +24,22 @@ import httpx
 import numpy as np
 from fastapi import HTTPException
 
-from . import job_heartbeat, job_queue, list_fields, patch_search
+from . import job_heartbeat, job_queue, list_fields, patch_search, statistics_measure
 from .assistant.rule import NEW_DATASET_CLOSED_SQL
 from .crypto import decrypt_secret
 from .database import planned_for_any_values
 from .diskspace import INGEST_ROW_BYTES, require_free_space
-from .field_registry import EMPTIED_TO_FLAG, LOCAL_PREFIX, lock_field_lifecycle, without_reserved_fields
+from .field_registry import (
+    EMPTIED_TO_FLAG,
+    LOCAL_PREFIX,
+    RESERVED_METADATA_KEYS,
+    canonical_type,
+    lock_field_lifecycle,
+    lock_value_rows,
+    without_reserved_fields,
+)
 from .job_runner import StepResult
+from .label_fields import label_context
 from .routers import datasets as datasets_router
 from .routers import followers
 from .sample_ids import ranges_on_ids, sample_ids_in, translate_ids
@@ -604,6 +613,105 @@ async def _insert_fresh(connection, dataset_id: int, source: str, rows: list, ar
                 SELECT $1, fresh.id, inserted.id, fresh.origin_parent FROM inserted JOIN fresh USING (filepath)""",
             dataset_id,
             rows,
+        )
+
+
+async def values_brought(connection, dataset_id: int, data: dict, keys: set, kept: dict) -> dict:
+    """The values these blocks' samples hold, by field, as the statistics list them: read with the count's own statement
+    (statistics_measure.MEASURE_SQL), so in its form and up to its limits. {field: its row}, for the fields with a value
+    to list. keys: the samples' metadata keys that are fields of the primary's."""
+    fields = {
+        field['field_name']: field
+        for field in await statistics_measure.definitions(connection, dataset_id)
+        if field['origin'] != 'local'  # this instance's own
+    }
+    # The feed brings the samples of a new field before its definition (feed_step): a list or an overlay record kept
+    # from before that says nothing of them would be believed once the definition is here.
+    for name in keys:
+        if fields.get(name, {}).get('origin') != 'metadata':
+            field_type = canonical_type(kept[name]['field_type'] if name in kept else 'unknown')
+            fields[name] = {'field_name': name, 'field_type': field_type, 'origin': 'metadata', 'token': None}
+    for name in data['array_fields']:
+        fields[name] = {'field_name': name, 'field_type': 'list', 'origin': 'native_array', 'token': None}
+    context = await label_context(connection, dataset_id)
+    for name, field in fields.items():
+        field['label_list'] = name in context.label_fields
+    lists = ', '.join(
+        statistics_measure.quote_identifier(name) for name, field in fields.items() if field['origin'] == 'native_array'
+    )
+    native = f'(SELECT to_jsonb(native_fields) FROM (SELECT {lists}) native_fields)' if lists else "'{}'::jsonb"
+    # write_samples points objects of other blocks at the images here too, so one object of each image is read as well.
+    # Only while the list of parents says it is complete: that one holds 100 images at most, and another says that some
+    # are missing. Planned as the linking is: planned for this mirror, one the statistics had not seen was read whole.
+    async with planned_for_any_values(connection, 'mirror_samples'):
+        written = await connection.fetch(
+            """SELECT sample_id FROM mirror_samples WHERE dataset_id = $1 AND origin_id = ANY($2::int[])
+               UNION
+               SELECT min(sample_id) FROM mirror_samples
+               WHERE $3 AND dataset_id = $1 AND origin_parent_id = ANY($2::int[]) GROUP BY origin_parent_id""",
+            dataset_id,
+            [sample['id'] for sample in data['samples']],
+            'parent_id' in kept and kept['parent_id']['values_complete'],
+        )
+    # Found by the ids alone, as detach_children asks.
+    these = 'id = ANY($3::int[]) AND (dataset_id=$1) IS TRUE'
+    rows = await connection.fetch(
+        statistics_measure.MEASURE_SQL.replace('__SAMPLES__', these).replace('__NATIVE__', native),
+        dataset_id,
+        list(fields.values()),
+        [row['sample_id'] for row in written],
+    )
+    return {row['field_name']: row for row in rows if row['unique_values']}
+
+
+async def join_kept_lists(connection, dataset_id: int, data: dict) -> None:
+    """Join the values these blocks brought into the kept lists (dataset_field_stats) that lack them, as an upload joins
+    its own, so no list says it is complete without them until the next statistics run. The rows of all the fields the
+    samples can hold are locked first, in the writers' shared order: a run meets the sync there. A field without a row
+    gets none, and where none of them has one, as at the start of a first copy, no sample is read.
+
+    A complete list that holds the values is left as it is. Any other row a value is brought for is written even if
+    nothing in it changes, one without a list above all, which gets none of these few values: a page counting the list
+    meanwhile (cached_distinct_values) goes by the row's identity, and a count from before this commit must not be
+    kept. What a sync takes away stays listed until the next run."""
+    if not data['samples']:
+        return
+    keys = {key for sample in data['samples'] for key in sample['metadata'] or {} if not key.startswith(LOCAL_PREFIX)}
+    keys -= RESERVED_METADATA_KEYS
+    names = {'media_type', 'tags', 'parent_id', 'segmentation.labels', *statistics_measure.INDEX_TYPES}
+    names |= {*data['array_fields'], *keys, *(f'{key}.label' for key in keys)}
+    await lock_value_rows(connection, dataset_id, names)
+    kept = {
+        row['field_name']: row
+        for row in await connection.fetch(
+            """SELECT field_name, field_type, unique_values, values_complete FROM dataset_field_stats
+               WHERE dataset_id = $1 AND field_name = ANY($2::text[])""",
+            dataset_id,
+            sorted(names),
+        )
+    }
+    if not kept:
+        return
+    brought = await values_brought(connection, dataset_id, data, keys, kept)
+    for name in sorted(kept.keys() & brought.keys()):
+        values, complete = kept[name]['unique_values'], kept[name]['values_complete']
+        count = brought[name]
+        if values is not None:
+            if complete and count['values_complete'] and set(values).issuperset(count['unique_values']):
+                continue
+            # Past the field's limit, as the statistics publish it: not complete, and a text field keeps no list.
+            limit = statistics_measure.value_limit(count['field_type'])
+            values = sorted({*values, *count['unique_values']})
+            fits = count['values_complete'] and (limit is None or len(values) <= limit)
+            complete = complete and fits
+            values = values[:limit] if fits or count['field_type'] != 'string' else None
+        await connection.execute(
+            """UPDATE dataset_field_stats SET unique_values = $3, values_complete = $4
+               WHERE dataset_id = $1 AND field_name = $2""",
+            dataset_id,
+            name,
+            values,
+            complete,
         )
 
 
@@ -1735,6 +1843,8 @@ async def apply_blocks(
         asked = present if not new_only else [sample_id for sample_id in present if sample_id in wanted_ids]
         await write_vectors(connection, dataset_id, [(sample_id, None) for sample_id in asked], vectors)
         await write_coordinates(connection, dataset_id, blocks, coordinates)
+        # Last: from here to the commit the kept lists' rows are locked, and vectors can take minutes to write.
+        await join_kept_lists(connection, dataset_id, data)
         if after_write is not None:
             await after_write(connection)
 

@@ -136,6 +136,12 @@ than 120 s to write here`), and the mirror is tried again on a later sync; the o
 that spent most of its time reading from the primary says that instead (`could not be written here in the 1 s left
 after 1,690 s preparing it`): a slow connection to the primary, not the follower's disk.
 
+The same transaction joins the values the samples bring into the mirror's lists of values (the sidebar's boxes), as an
+upload joins its own. A list that was complete has them from the sync on, and stays complete unless they take it past
+its limit: 100 values of a metadata field, 200 tags, labels or values of a list field. The mirror's statistics, which
+this instance runs itself, bring the rest up to date shortly after: the ranges of numbers and dates, the counts, and
+the values a sync took away, which stay listed until then.
+
 While a step writes a mirror, some changes to that dataset on the follower wait for it, for at most the step's limit
 (10 minutes, or 25 for a ranking): editing one of the samples being written (a `@local.` field, this server's tags),
 changing a field's definition, deleting samples or the dataset, and removing the primary. Creating a dataset on the

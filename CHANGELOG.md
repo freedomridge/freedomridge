@@ -18,6 +18,16 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   layout still reads the map once, as it did, to know that it has none.) The known limit of 3.5.0 about this, and
   its `ANALYZE`, are no longer needed.
 
+- **After a sync, a mirror's sidebar lists the values the sync brought.** On a server that follows another one, a sync
+  wrote the new samples and left the sidebar's lists of values as they were. A new tag, media type, text or label of a
+  box, or a new value of a list field, had no box to tick until the server's next statistics run, and a page opened
+  before that run went on without it until it was reloaded. The first list of boxes a mirror got was shown as a plain
+  list, without its labels, for as long. The sync now adds the values in the same step as the samples. The samples
+  themselves were there all along, and a filter found them. This ends the mirror's part of the known limit of 3.5.0
+  that begins "After new values arrive"; its part about uploads and edits is for a later change. Two things still wait
+  for the next statistics run: a value that a sync takes away keeps its box, which finds nothing, and a number's or a
+  date's range does not reach to a new lowest or highest value.
+
 ## 3.5.0 (2026-12-27)
 
 Patch maps can be seen in three dimensions: the SDK makes a patch scale's 3D layout, the embeddings panel shows it, and
