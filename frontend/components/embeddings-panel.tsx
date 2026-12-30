@@ -1019,6 +1019,14 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             const on3d = now3 && now3.blend === 1 && framed3 && points.places3 ? { camera: now3.camera, places: points.places3, framed: framed3 } : null;
             // No cut: the outline goes around nothing, which is a Shift+Click (also one that slipped by a pixel).
             const cut = on3d && regionCut(on3d.camera, w, h, sceneFrame(w, h), on3d.framed, selectionPolygon);
+            // The selection ends, and its lassos with it (cuts3: the page's selection is no longer the one they made).
+            const endSelection = () => {
+                onSelection([], null);
+                if (isPatchField) {
+                    setPicked(null);
+                    onPatchSelection?.(new Map());
+                }
+            };
             if (on3d && cut) {
                 // Every point the view draws inside the outline, whatever its depth, and of those only the ones the
                 // lassos before it took too. The same test the server applies to every point of the map
@@ -1034,21 +1042,26 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                 }
                 // On a patch map a sample is in once, however many of its tiles are.
                 const taken = isPatchField ? [...new Set(inside)] : inside;
-                setSelection3({ cuts, ids: taken, field: embeddingField, layout3: mapLayout3 });
-                onSelection(taken);
-                if (isPatchField) handTiles(patchKeys, taken);
-                // A sampled scatter shows some of the map's points: the region itself is the selection then, applied
-                // by the server to all of them, with the 3D layout it was drawn on.
-                if (isSampled) {
-                    onSelection(taken, { field: embeddingField, polygon: [], token: '', total: 0, cuts, layout3Id: mapLayout3 });
-                    if (isPatchField) setAsking({ area: { cuts }, ids: taken, of: readAs });
+                if (taken.length === 0 && !isSampled) {
+                    // Every point of the map is drawn and none is inside this lasso and the ones before it: the
+                    // selection ends as on a Shift+Click, and the next lasso begins anew. Kept, these lassos would
+                    // cut every later one down to nothing as well, and with nothing selected no chip would say that
+                    // they are in force. (On a sampled map the region stays: it may hold points the page was not
+                    // given, and the page's chip for the region says that it is there.)
+                    endSelection();
+                } else {
+                    setSelection3({ cuts, ids: taken, field: embeddingField, layout3: mapLayout3 });
+                    onSelection(taken);
+                    if (isPatchField) handTiles(patchKeys, taken);
+                    // A sampled scatter shows some of the map's points: the region itself is the selection then,
+                    // applied by the server to all of them, with the 3D layout it was drawn on.
+                    if (isSampled) {
+                        onSelection(taken, { field: embeddingField, polygon: [], token: '', total: 0, cuts, layout3Id: mapLayout3 });
+                        if (isPatchField) setAsking({ area: { cuts }, ids: taken, of: readAs });
+                    }
                 }
             } else if (on3d) {
-                onSelection([], null);  // Shift+Click clears the selection and its lassos, as on the 2D map
-                if (isPatchField) {
-                    setPicked(null);
-                    onPatchSelection?.(new Map());
-                }
+                endSelection();  // Shift+Click clears the selection and its lassos, as on the 2D map
             }
             setSelectionPolygon([]);
             setIsDragging(false);

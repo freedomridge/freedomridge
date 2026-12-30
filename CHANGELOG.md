@@ -17,6 +17,13 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   40,000 of the map's rows before and reads 200 now, with statistics or without. (A request for a map's first 3D
   layout still reads the map once, as it did, to know that it has none.) The known limit of 3.5.0 about this, and
   its `ANALYZE`, are no longer needed.
+- **A lasso on the 3D view that takes nothing no longer stays in force.** A lasso drawn beside the points selected
+  nothing, as it should, but it was kept as one of the selection's lassos: every lasso after it was narrowed by it
+  and selected nothing either, until a Shift+Click, and with nothing selected the panel showed no sign that a lasso
+  was still counted. Such a lasso now ends the selection and its lassos, as a Shift+Click does, on whole-image maps
+  and patch maps; the next lasso begins anew. On a map that shows a sample of its points the region stays, as
+  before: it may hold points that are not drawn, and its chip beside the filters says that it is there. In 3.4.0
+  and 3.5.0 a Shift+Click on the 3D view gets out of it.
 
 - **After a sync, a mirror's sidebar lists the values the sync brought.** On a server that follows another one, a sync
   wrote the new samples and left the sidebar's lists of values as they were. A new tag, media type, text or label of a

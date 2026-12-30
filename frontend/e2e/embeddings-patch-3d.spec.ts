@@ -513,6 +513,41 @@ test('lassos on the 3D view of a patch map select tiles, each one narrowing to t
     await expectMarks(page, canvas, () => view.screen(PLACED), PLACED, afterSecond);
 });
 
+// As on a whole-image map (embeddings-3d.spec.ts): a lasso that takes nothing is not a cut that stays.
+test('a lasso on the 3D view of a patch map that takes no tile ends the selection, its lassos and its tiles', async ({ page }) => {
+    const canvas = await openMap(page);
+    await page.getByTestId('embeddings-view-3d').click();
+    const view = await view3(page, canvas);
+    const chip = page.getByTestId('embeddings-selected-count');
+    // A lasso in a corner of the canvas, where no tile is drawn.
+    const lassoBesideTheCloud = async () => {
+        await view.settle();
+        expect(view.screen(PLACED).every(([x, y]) => x > 48 || y > 48), 'a tile is drawn in the corner').toBe(true);
+        await drawLasso(page, canvas, [4, 4, 36, 36]);
+    };
+
+    // As the first lasso: nothing is selected, and the next lasso is not cut by it.
+    await lassoBesideTheCloud();
+    await expect(chip).toHaveCount(0);
+    const first = await view.lasso(PLACED, 0, 8);
+    const afterFirst = insideAll([first], PLACED);
+    expect(afterFirst.length).toBe(8);
+    await expectTiles(page, afterFirst);
+    await expect(selectedText(page)).toHaveText(`${samplesOf(afterFirst)} selected`);
+    // After one that selected: no tile is inside both, so the selection ends: in the grid, and in the map's marks.
+    await lassoBesideTheCloud();
+    await expect(chip).toHaveCount(0);
+    await expectTiles(page, []);
+    await view.settle();
+    await expectPlain(page, canvas, () => view.screen(PLACED));
+    // And both lassos went with it: the next one takes the tiles of its own outline.
+    const next = await view.lasso(PLACED, 1, 8);
+    const afterNext = insideAll([next], PLACED);
+    expect(afterNext.length).toBe(8);
+    await expectTiles(page, afterNext);
+    await expect(selectedText(page)).toHaveText(`${samplesOf(afterNext)} selected`);
+});
+
 // The default layout with a Sparse Sample panel beside it, a way to replace the page's selection from outside the map.
 const WITH_SPARSE = {
     id: 'root', type: 'group', direction: 'horizontal', children: [
