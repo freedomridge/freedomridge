@@ -50,6 +50,11 @@ it needs more than the standard steps in [Upgrading](docs/UPGRADING.md).
   a map is fitted in 3D; under 2D and 3D a field with no map gets both layouts from one click. A 3D-only map opens
   in the 3D view (in 2D where the filter holds a lasso drawn on its 2D view, and without WebGL2), and its 2D view
   is labelled "2D view of the 3D layout".
+- **The embeddings panel's colour legend folds away.** The legend lies over the top right corner of the map. Its
+  heading, the name of the field the points are coloured by, is now a button: a click folds the legend down to that
+  one line and another opens it again. The points keep their colours either way. The choice is remembered in the
+  browser, for every dataset, field and view.
+
 
 ### Fixed
 

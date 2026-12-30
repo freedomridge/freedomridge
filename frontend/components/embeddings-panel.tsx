@@ -126,6 +126,18 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         }
     });
 
+    // The colour legend folded down to its heading: the person's choice, kept for every dataset, field and view.
+    // Without storage it starts open and is not kept; it still folds.
+    const legendKey = `fridge:embeddingsLegendFolded:${user?.id ?? 'anon'}`;
+    const [legendFolded, setLegendFolded] = useState<boolean>(() => {
+        if (typeof window === 'undefined') return false;
+        try { return localStorage.getItem(legendKey) === '1'; } catch { return false; }
+    });
+    const foldLegend = (folded: boolean) => {
+        setLegendFolded(folded);
+        try { localStorage.setItem(legendKey, folded ? '1' : '0'); } catch { /* ignore */ }
+    };
+
     const [samplePickerOpen, setSamplePickerOpen] = useState(false);
     const samplePickerRef = useRef<HTMLDivElement>(null);
 
@@ -1627,9 +1639,21 @@ ds.compute_visualization()   # UMAP → this scatter`}</pre>
 
                 {/* Legend */}
                 {shownColorField && colorStats && (
-                    <div className="absolute top-4 right-4 bg-zinc-900/90 backdrop-blur-sm border border-zinc-700 rounded-lg p-3 text-xs max-h-64 overflow-y-auto">
-                        <div className="font-semibold text-white mb-2">{colorField}</div>
-                        {colorStats.type === 'number' ? colorStats.hasRange ? (
+                    <div data-testid="embeddings-legend" className="absolute top-4 right-4 bg-zinc-900/90 backdrop-blur-sm border border-zinc-700 rounded-lg p-3 text-xs max-h-64 overflow-y-auto">
+                        {/* The heading folds the legend down to itself, off the corner of the map it lies over. The
+                            points keep their colours, and the heading still names the field they are coloured by. */}
+                        <button
+                            type="button"
+                            data-testid="embeddings-legend-toggle"
+                            aria-expanded={!legendFolded}
+                            onClick={() => foldLegend(!legendFolded)}
+                            title={legendFolded ? 'Show the legend' : 'Hide the legend (the points stay coloured)'}
+                            className={`flex items-center gap-1 font-semibold text-white hover:text-cyan-300 ${legendFolded ? '' : 'mb-2'}`}
+                        >
+                            <span aria-hidden="true" className="text-zinc-400">{legendFolded ? '▸' : '▾'}</span>
+                            {colorField}
+                        </button>
+                        {legendFolded ? null : colorStats.type === 'number' ? colorStats.hasRange ? (
                             <div className="space-y-1">
                                 <div className="flex items-center gap-2">
                                     <div className="w-4 h-4 rounded" style={{ backgroundColor: getColorForValue(colorStats.max) }} />
