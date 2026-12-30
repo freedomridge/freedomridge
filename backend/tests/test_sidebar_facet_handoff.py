@@ -4,12 +4,12 @@ and a stream line that cannot be written still answers its field.
 """
 
 import asyncio
-import time
+import collections
 
 from backend.routers import datasets
 from backend.tests.test_field_registry_postgres import registry_database  # noqa: F401
-from backend.tests.test_sidebar_facet_r3 import seed_nan, worker_pool
-from backend.tests.test_sidebar_facet_stream import allow_access, lines_of, stream_post
+from backend.tests.test_sidebar_facet_r3 import facet_database, seed_nan, worker_pool  # noqa: F401
+from backend.tests.test_sidebar_facet_stream import allow_access, lines_of, stream_post, until
 from backend.tests.test_sidebar_on_open import SELECTIVE, seed
 
 
@@ -32,6 +32,16 @@ def counting_takes(slots: datasets._DatabaseSlots) -> list:
     return won
 
 
+async def all_given_back(*slots: datasets._DatabaseSlots) -> None:
+    """Waits until `slots` hold and want nothing: the last field's slot is given back, and the dispatchers have stopped
+    saying that they wait (a statement of theirs, or the wait before it, may still be on its way as the fields end)."""
+    await until(
+        'every slot given back, nobody waiting, the connections back in their pools',
+        lambda: not any(each.held or each.wanting or each.connection or each.lock.locked() for each in slots),
+        lambda: [(each.held, each.wanting, each.connection) for each in slots],
+    )
+
+
 async def wanted_locks(connection) -> int:
     return await connection.fetchval(
         "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = $1::int::oid "
@@ -41,12 +51,14 @@ async def wanted_locks(connection) -> int:
     )
 
 
-def test_a_worker_alone_keeps_its_slots_for_its_next_fields(registry_database, monkeypatch):  # noqa: F811
+def test_a_worker_alone_keeps_its_slots_for_its_next_fields(facet_database, monkeypatch):  # noqa: F811
     """Regression check: every field gave its slot back and waited up to 0.1 s to ask again, even with no
     other worker waiting: 2-2.5x slower facets for one user. Two requests still take turns."""
 
     async def scenario(database):
         monkeypatch.setattr(datasets, '_database_slot_count', two)
+        # The wait before asking again, a minute on average here: a pause between fields would outlast the ceiling.
+        monkeypatch.setattr(datasets, '_FACET_SLOT_RETRY_S', 60)
         database_slots = datasets._DatabaseSlots(database.pool)
         won = counting_takes(database_slots)
         slots = datasets._FacetSlots(4, database_slots)
@@ -61,78 +73,66 @@ def test_a_worker_alone_keeps_its_slots_for_its_next_fields(registry_database, m
                 await asyncio.sleep(0.02)
                 state['running'] -= 1
 
-        started = time.monotonic()
-        try:
-            await asyncio.wait_for(asyncio.gather(*[field(owner) for owner in 'AB' * 15]), 30)
-            elapsed = time.monotonic() - started
-            assert len(won) == 2  # one key per slot, each kept from field to field
-            assert state['peak'] == 2
-            assert elapsed < 30 * 0.02 / 2 + 0.25  # 15 rounds of 0.02 s, without a pause per field
-            for n in range(1, len(starts) + 1):  # the requests still alternate
-                assert abs(starts[:n].count('A') - starts[:n].count('B')) <= 1
-            assert slots.busy == 0 and not slots.turns
-            await asyncio.sleep(0.05)  # the dispatcher stops saying it waits
-            assert not database_slots.held and not database_slots.wanting and database_slots.connection is None
-        finally:
-            await database_slots._drop()  # a failed check must not leave a connection out of its pool
+        await asyncio.wait_for(asyncio.gather(*[field(owner) for owner in 'AB' * 15]), 30)
+        assert len(won) == 2  # one key per slot, each kept from field to field
+        assert state['peak'] == 2
+        for n in range(1, len(starts) + 1):  # the requests still alternate
+            assert abs(starts[:n].count('A') - starts[:n].count('B')) <= 1
+        assert slots.busy == 0 and not slots.turns
+        await all_given_back(database_slots)
         assert database.pool.get_idle_size() == database.pool.get_size()
         async with database.pool.acquire() as connection:
             assert await wanted_locks(connection) == 0
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
-def test_a_waiting_worker_makes_the_others_give_their_slots_back(registry_database, monkeypatch):  # noqa: F811
+def test_a_waiting_worker_makes_the_others_give_their_slots_back(facet_database, monkeypatch):  # noqa: F811
     """Fairness across workers is kept: a worker whose fields wait says so, and the worker holding every
     slot gives one back after its next field instead of keeping it."""
 
     async def scenario(database):
         monkeypatch.setattr(datasets, '_database_slot_count', two)
-        other = await worker_pool()
+        other = await worker_pool(database)
         first_slots, second_slots = datasets._DatabaseSlots(database.pool), datasets._DatabaseSlots(other)
-        try:
-            spare, key = await first_slots.take(), await first_slots.take()
-            assert key is not None and spare is not None
-            assert await first_slots.keep(key)
-            await first_slots.want(True)
-            assert await first_slots.keep(key)  # this worker's own waiting fields do not count
-            await second_slots.want(True)
-            assert not await first_slots.keep(key)  # both slots, where its share is one
-            assert await first_slots.keep(spare)  # ... and kept the other
-            await second_slots.want(False)
-            assert await first_slots.keep(spare) and second_slots.connection is None
-            await first_slots.want(False)
-            await first_slots.give(spare)
-            assert first_slots.connection is None
+        spare, key = await first_slots.take(), await first_slots.take()
+        assert key is not None and spare is not None
+        assert await first_slots.keep(key)
+        await first_slots.want(True)
+        assert await first_slots.keep(key)  # this worker's own waiting fields do not count
+        await second_slots.want(True)
+        assert not await first_slots.keep(key)  # both slots, where its share is one
+        assert await first_slots.keep(spare)  # ... and kept the other
+        await second_slots.want(False)
+        assert await first_slots.keep(spare) and second_slots.connection is None
+        await first_slots.want(False)
+        await first_slots.give(spare)
+        assert first_slots.connection is None
 
-            big = datasets._FacetSlots(4, first_slots)
-            small = datasets._FacetSlots(4, second_slots)
-            done: dict = {}
+        big = datasets._FacetSlots(4, first_slots)
+        small = datasets._FacetSlots(4, second_slots)
+        done: collections.Counter = collections.Counter()
 
-            async def field(worker, owner, hold):
-                async with worker.slot(owner):
-                    await asyncio.sleep(hold)
-                done.setdefault(owner, []).append(time.monotonic())
+        async def field(worker, owner, hold):
+            async with worker.slot(owner):
+                await asyncio.sleep(hold)
+            done[owner] += 1
 
-            fields = [asyncio.ensure_future(field(big, 'big', 0.1)) for _ in range(30)]
-            await asyncio.sleep(0.05)  # the big request holds both slots
-            asked = time.monotonic()
-            await asyncio.wait_for(asyncio.gather(*[field(small, 'small', 0.1) for _ in range(2)]), 30)
-            # 30 fields of 0.1 s on 2 slots take 1.5 s; the small request is not left for the end.
-            assert done['small'][-1] - asked < 1.0
-            assert len(done.get('big', [])) < 25
-            await asyncio.wait_for(asyncio.gather(*fields), 30)
-            await asyncio.sleep(0.05)
-            assert not first_slots.held and not second_slots.held
-            assert not first_slots.wanting and not second_slots.wanting
-            async with database.pool.acquire() as connection:
-                assert await wanted_locks(connection) == 0
-        finally:
-            await first_slots._drop()  # a failed check must not leave a connection out of its pool
-            await second_slots._drop()
-            await other.close()
+        fields = [asyncio.ensure_future(field(big, 'big', 0.1)) for _ in range(30)]
+        await until(
+            'the big request holds both slots and waits for more',
+            lambda: len(first_slots.held) == 2 and first_slots.wanting,
+            lambda: (first_slots.held, first_slots.wanting),
+        )
+        await asyncio.wait_for(asyncio.gather(*[field(small, 'small', 0.1) for _ in range(2)]), 30)
+        # The small request is not left for the end. Counted, not timed: a slow moment holds both requests alike.
+        assert done['big'] < 30 / 2, done
+        await asyncio.wait_for(asyncio.gather(*fields), 30)
+        await all_given_back(first_slots, second_slots)
+        async with database.pool.acquire() as connection:
+            assert await wanted_locks(connection) == 0
 
-    registry_database(scenario)
+    facet_database(scenario)
 
 
 def test_a_line_that_cannot_be_written_still_answers_its_field(registry_database, monkeypatch):  # noqa: F811

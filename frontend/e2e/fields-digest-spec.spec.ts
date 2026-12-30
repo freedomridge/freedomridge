@@ -1,7 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import { test, expect, type APIResponse, type Page, type Request, type Route } from '@playwright/test';
 import { AUTH_STATE, asLargeDataset, expandField, expectTotal, fieldToggle } from './helpers';
-import { adminLogin, apiFetch, deleteDatasetAndWait, promoteField, readState } from './api';
+import { adminLogin, apiFetch, deleteDatasetAndWait, promoteField } from './api';
 import { openSettings } from './access-helpers';
+import { ROOT, backendPython, e2eDatabaseUrl } from './regions-fixture';
 
 // Piece g26: an open page follows when a field's kind changes. Written from the contract, not from the code.
 //
@@ -14,7 +16,8 @@ import { openSettings } from './access-helpers';
 // Two kinds of tests:
 // - The trials of the first round (A, B, C), rule 10's quiet ingest and rule 11, on real data: the server's own
 //   digests, the page watched through its requests and what it shows. The page has to follow within FOLLOW of the
-//   moment the server's own fields answer holds the new kind (one poll and the fields answer, with room).
+//   moment the server's own fields answer holds the new kind (one poll and the fields answer, with room). Trial B
+//   makes its overlay records short itself.
 // - Rules 6 and 9 with digests the test chooses (the "page" unit tests of the contract's section 4, held here because
 //   a unit test would have to name how the page keeps its reference digest, which is the builder's choice): the test
 //   answers the poll's `fields_digest` and the fields answers' X-Fields-Digest itself, over the real answers.
@@ -223,44 +226,86 @@ test('trial A: samples with new fields written from elsewhere are listed on an o
     }
 });
 
-test('trial B: a page opened while the overlay records lack its fields gets their Overlays rows when they are counted', async ({ page }) => {
-    test.setTimeout(420_000);
-    const cookie = await adminLogin();
-    // The dataset page's route made once (`next dev` builds it on its first visit), so a page opens in the window.
-    await page.goto(`/datasets/${readState().datasetId}`);
-    await expect(page.getByTestId('panel-filters')).toBeVisible({ timeout: 60_000 });
-    const missed: unknown[] = [];
-    for (let attempt = 1; attempt <= 3; attempt++) {
-        const stamp = Date.now();
-        const id = await newDataset(cookie, `g26-spec-b${attempt}-${stamp}`);
-        try {
-            // A statistics run asked for before the write publishes the overlay records without its fields; the
-            // next run counts them. The page opens between the two.
-            const first = await apiFetch(cookie, `/datasets/${id}/refresh-stats?wait=false`, { method: 'POST' });
-            await write(cookie, id, { samples: overlaySamples(`b${attempt}`, stamp) });
-            await expect.poll(async () => (await apiFetch(cookie, `/jobs/${first.job_id}`)).state, { timeout: 60_000, intervals: [100] })
-                .toMatch(/^(succeeded|failed|cancelled)$/);
-            const seen = watch(page, id);
-            const start = await opened(page, seen, `/datasets/${id}`);
-            const told = kindsOf(start.answer, OVERLAYS);
-            if (Object.keys(OVERLAYS).every(name => told[name] === OVERLAYS[name])) {
-                missed.push(told);  // the next run had counted them already: no window to test in
-                continue;
-            }
-            // Recorded, not waited on (a waiting check could meet the follow itself): the rows shown at the first answer.
-            const rows = Object.fromEntries(await Promise.all(
-                Object.keys(OVERLAYS).map(async name => [name, await overlayRow(page, name).count()] as const),
-            ));
-            console.log(`G26SPEC trial B attempt ${attempt} opened ${JSON.stringify({ told, rows })}`);
-            const from = await serverHolds(cookie, id, OVERLAYS);
-            await pageFollows(seen, start.at, from, OVERLAYS);
-            for (const name of Object.keys(OVERLAYS)) await expect(overlayRow(page, name)).toBeVisible();
-            return;
-        } finally {
-            await deleteDatasetAndWait(cookie, id, 60_000);
-        }
+// The record each of these fields is in once counted (backend/label_fields.py).
+const IN_RECORD = { __probability_fields__: 'weeds', __detection_fields__: 'boxes', __mask_overlay_fields__: 'segs' };
+
+// Takes the fields out of their overlay records, in one transaction: unless each was in its own, it writes nothing. No
+// write and no route leaves a record short, so, like stored-values.ts, it runs the backend's own Python with the e2e
+// database, and writes only after finding the spec's dataset by its name and id there, so never elsewhere.
+// stdin: {"dataset": id, "name": its name, "records": {record: field}}.
+const TAKE_OUT = `
+import asyncio, json, sys
+import asyncpg
+from backend.database import DATABASE_URL
+
+async def main():
+    request = json.load(sys.stdin)
+    connection = await asyncpg.connect(DATABASE_URL, timeout=5)
+    try:
+        async with connection.transaction():
+            if await connection.fetchval('SELECT id FROM datasets WHERE name = $1', request['name']) != request['dataset']:
+                sys.exit("The backend command's database is not the one the e2e API serves: set DATABASE_URL to it")
+            status = await connection.execute(
+                """UPDATE dataset_field_stats SET unique_values = array_remove(unique_values, held.field)
+                   FROM jsonb_each_text($2::jsonb) AS held(record, field)
+                   WHERE dataset_id = $1 AND field_name = held.record AND held.field = ANY(unique_values)""",
+                request['dataset'],
+                json.dumps(request['records']),
+            )
+            if int(status.split()[-1]) != len(request['records']):
+                sys.exit(f"{status.split()[-1]} of {len(request['records'])} overlay records held their field")
+    finally:
+        await connection.close()
+
+asyncio.run(main())
+`;
+
+function takeOutOfRecords(id: number, name: string) {
+    const python = backendPython();
+    if (!python) throw new Error('No Python environment with the backend found (VIRTUAL_ENV, .venv-e2e or .venv at the repository root)');
+    const databaseUrl = e2eDatabaseUrl();
+    try {
+        execFileSync(python, ['-c', TAKE_OUT], {
+            cwd: ROOT,
+            env: databaseUrl ? { ...process.env, DATABASE_URL: databaseUrl } : process.env,
+            input: JSON.stringify({ dataset: id, name, records: IN_RECORD }),
+            encoding: 'utf8',
+            stdio: 'pipe',
+            timeout: 30_000,
+        });
+    } catch (error) {
+        throw new Error(`Could not make the overlay records short: ${(error as { stderr?: string }).stderr || error}`);
     }
-    throw new Error(`precondition: in 3 attempts the page never opened before the overlay fields were counted: ${JSON.stringify(missed)}`);
+}
+
+test('trial B: a page opened while the overlay records lack its fields gets their Overlays rows when they are counted', async ({ page }) => {
+    test.setTimeout(300_000);
+    const cookie = await adminLogin();
+    const stamp = Date.now();
+    const name = `g26-spec-b-${stamp}`;
+    const id = await newDataset(cookie, name);
+    try {
+        await write(cookie, id, { samples: overlaySamples('b', stamp) });
+        await apiFetch(cookie, `/datasets/${id}/refresh-stats`, { method: 'POST' });
+        await quiet(cookie, id);  // everything is counted: the next run is the one asked for below
+        takeOutOfRecords(id, name);
+
+        const seen = watch(page, id);
+        const start = await opened(page, seen, `/datasets/${id}`);
+        const told = kindsOf(start.answer, OVERLAYS);
+        expect(told, 'the page is told of no overlay').toEqual({ weeds: 'object', boxes: 'list', segs: 'list' });
+        await expect(page.getByTestId('field-section-note')).toBeVisible();
+        for (const field of Object.keys(OVERLAYS)) await expect(overlayRow(page, field)).toHaveCount(0);
+        console.log(`G26SPEC trial B opened ${JSON.stringify({ told })}`);
+
+        const since = Date.now();
+        await apiFetch(cookie, `/datasets/${id}/refresh-stats`, { method: 'POST' });
+        const from = await serverHolds(cookie, id, OVERLAYS);
+        await pageFollows(seen, since, from, OVERLAYS);
+        for (const field of Object.keys(OVERLAYS)) await expect(overlayRow(page, field)).toBeVisible();
+    } finally {
+        await deleteDatasetAndWait(cookie, id, 60_000);
+    }
 });
 
 test('trial C: a kind the statistics take away reaches an open page without a reload', async ({ page }) => {

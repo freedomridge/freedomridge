@@ -2,6 +2,8 @@
 
 Writes only append to existing discovery caches. Statistics owns removals; a
 missing cache is discovered only by the sidebar, never by filter compilation or writes.
+Whatever list a cache holds is believed, so one is first kept only with the dataset's
+lifecycle gate held alone, whole at that moment; every later write finds it there.
 A dataset too large for the sidebar's scan gets its caches from a full statistics refresh.
 """
 
@@ -26,6 +28,13 @@ DISCOVERY_TYPES = {
 # `list` (a masks list beside single masks, a classification list beside single classifications).
 LIST_ONLY_CACHES = ('__classification_fields__', '__mask_overlay_fields__')
 LABEL_CACHES = (*VECTOR_CACHES, *LIST_ONLY_CACHES)
+
+
+def record_type(cache):
+    """The type an overlay record's row has: `detection_index` for `__detection_fields__`."""
+    return cache.removeprefix('__').removesuffix('_fields__') + '_index'
+
+
 # The cache each kind overlay_type answers is kept in: a masks list joins the single masks' cache.
 KIND_CACHES = {**{kind: cache for cache, kind in DISCOVERY_TYPES.items()}, 'masks': '__mask_overlay_fields__'}
 # No other sidebar scan has a server-side limit. Match statistics measurements' 10 s budget.
@@ -150,12 +159,93 @@ DISCOVERY_SQL.update(
 )
 
 
+# The fields of a dataset's samples with this overlay's shape. A stored key named as a sample's own field
+# (RESERVED_METADATA_KEYS, $2) is no field, whatever its value looks like. `source`: which samples `s`.
+def _shape_scan(cache, source='samples s'):
+    return (
+        f'SELECT DISTINCT key AS field FROM {source}, jsonb_each(s.metadata) AS je(key,value) '
+        f'WHERE s.dataset_id=$1 AND ({DISCOVERY_SQL[cache]}) AND NOT (key = ANY($2::text[])) ORDER BY key'
+    )
+
+
+async def names_uncounted(connection, dataset_id, cache, since=None):
+    """The fields of this overlay in the blocks of samples with changes no statistics run has counted; `since`: only the
+    changes committed after that snapshot. For whoever keeps a record behind the lifecycle gate held alone: no writer is
+    open, so these and what was measured before are the whole record. None where it can't be told: too much changed to
+    read in QUEUE_LOOK_SECONDS, or, for a measurement (no `since`), a field the dataset has was defined anew, or a
+    full measurement asked for: a measurement reads the fields defined when it is made."""
+    from .field_registry import QUEUE_LOOK_SECONDS, RESERVED_METADATA_KEYS  # (field_registry imports this module)
+
+    # Block -1: a change of a field's definition (its name), or a full measurement asked for (no name).
+    rows = await connection.fetch(
+        """SELECT DISTINCT block_id, block_id<0 AND (field_names IS NULL OR EXISTS(
+                      SELECT 1 FROM dataset_fields WHERE dataset_id=$1 AND field_name=ANY(field_names)
+                        AND origin='metadata')) AS defined_anew
+           FROM dataset_stats_pending WHERE dataset_id=$1
+             AND ($2::text IS NULL OR NOT txid_visible_in_snapshot(transaction_id,$2::text::txid_snapshot))""",
+        dataset_id,
+        since,
+    )
+    if since is None and any(row['defined_anew'] for row in rows):
+        return None
+    blocks = [row['block_id'] for row in rows if row['block_id'] >= 0]
+    if not blocks:
+        return []
+    try:
+        async with connection.transaction():  # a savepoint: running out of time leaves the transaction usable
+            previous = await connection.fetchval("SELECT current_setting('statement_timeout')")
+            # New writers stand behind the gate meanwhile: no longer than one queues there before it looks again.
+            await connection.execute(f"SET LOCAL statement_timeout='{QUEUE_LOOK_SECONDS}s'")
+            found = await connection.fetch(
+                _shape_scan(
+                    cache,
+                    'unnest($3::bigint[]) block JOIN samples s ON s.id >= block*4096 AND s.id < block*4096+4096',
+                ),
+                dataset_id,
+                sorted(RESERVED_METADATA_KEYS),
+                blocks,
+            )
+            await connection.execute("SELECT set_config('statement_timeout',$1,TRUE)", previous)
+    except asyncpg.QueryCanceledError:
+        return None
+    return [row['field'] for row in found]
+
+
+async def _keep_record(connection, dataset_id, cache, found, since):
+    """Keep what an opened page's scan found as the dataset's record of this overlay, and answer with the record. Only
+    behind the lifecycle gate held alone (tried, never waited for), with what was written since the scan's snapshot
+    `since` added: from the blocks a run has counted meanwhile, and from the changes none has. Otherwise (a writer is
+    open, or too much changed) nothing is kept, and the answer is what the scan found: a record that lacks an overlay
+    would be believed."""
+    from .field_registry import _briefly_try_lifecycle  # (field_registry imports this module)
+
+    if not await _briefly_try_lifecycle(connection, dataset_id, 'pg_try_advisory_xact_lock'):
+        return found
+    uncounted = await names_uncounted(connection, dataset_id, cache, since)
+    if uncounted is None:
+        return found
+    return await connection.fetchval(
+        """INSERT INTO dataset_field_stats (dataset_id,field_name,field_type,unique_values)
+           SELECT $1,$2,$3,ARRAY(SELECT unnest($4::text[]) UNION SELECT unnest(unique_values)
+               FROM dataset_block_field_stats WHERE dataset_id=$1 AND field_name=$2 ORDER BY 1)
+           ON CONFLICT (dataset_id,field_name) DO UPDATE SET
+           unique_values=ARRAY(SELECT DISTINCT unnest(
+               EXCLUDED.unique_values || COALESCE(dataset_field_stats.unique_values,'{}')) ORDER BY 1),
+           field_type=EXCLUDED.field_type RETURNING unique_values""",
+        dataset_id,
+        cache,
+        record_type(cache),
+        [*found, *uncounted],
+    )
+
+
 async def discover_fields(pool, dataset_id, cache, cached=None):
     """Sidebar-only, cross-worker single flight per dataset/cache; empty lists are hits.
 
     The transaction-scoped advisory lock covers the second cache check, scan and
     publication on one connection. Cancellation/errors release it and SET LOCAL.
-    Writers do not take this lock: append-only publication preserves their entries.
+    Writers do not take this lock: a record is kept only while none is open (_keep_record),
+    and append-only publication preserves the entries of those that come after.
     A scan that runs out of time is handed to statistics (fill_by_statistics), and while
     that full refresh is queued or running on a measured dataset, loads skip the scan.
     """
@@ -186,34 +276,17 @@ async def discover_fields(pool, dataset_id, cache, cached=None):
                 dataset_id,
             ):
                 return []
-            scanning = True
             from .field_registry import RESERVED_METADATA_KEYS  # (field_registry imports this module)
 
-            # A stored key named as a sample's own field is no field, whatever its value looks like.
-            rows = await connection.fetch(
-                "SELECT DISTINCT key AS field FROM samples s, jsonb_each(s.metadata) AS je(key,value) "
-                f"WHERE s.dataset_id=$1 AND ({DISCOVERY_SQL[cache]}) AND NOT (key = ANY($2::text[])) ORDER BY key",
-                dataset_id,
-                sorted(RESERVED_METADATA_KEYS),
-            )
+            since = await connection.fetchval('SELECT txid_current_snapshot()::text')  # before the scan's own
+            scanning = True
+            rows = await connection.fetch(_shape_scan(cache), dataset_id, sorted(RESERVED_METADATA_KEYS))
             scanning = False
             fields = [row['field'] for row in rows]
             # A sealing dataset remains readable. Roll back just publication if sealing races us.
             try:
                 async with connection.transaction():
-                    await connection.execute(
-                        """INSERT INTO dataset_field_stats (dataset_id,field_name,field_type,unique_values)
-                           SELECT $1,$2,$3,$4::text[] WHERE EXISTS (
-                               SELECT 1 FROM datasets WHERE id=$1 AND NOT deleting)
-                           ON CONFLICT (dataset_id,field_name) DO UPDATE SET
-                           unique_values=ARRAY(SELECT DISTINCT unnest(
-                               EXCLUDED.unique_values || COALESCE(dataset_field_stats.unique_values,'{}')) ORDER BY 1),
-                           field_type=EXCLUDED.field_type""",
-                        dataset_id,
-                        cache,
-                        cache.removeprefix('__').removesuffix('_fields__') + '_index',
-                        fields,
-                    )
+                    return await _keep_record(connection, dataset_id, cache, fields, since)
             except asyncpg.ObjectNotInPrerequisiteStateError:
                 pass
             return fields
@@ -278,6 +351,7 @@ class DatasetArrayColumns(set):
         promoted_numeric=(),
         datetime_fields=(),
         promoted_datetime=(),
+        unrecorded=(),
     ):
         super().__init__(columns)
         self.label_fields = set(label_fields)
@@ -293,6 +367,13 @@ class DatasetArrayColumns(set):
         # (backend/datetimes.py). Promoted ones have their index on the instant and are compared through it.
         self.datetime_fields = set(datetime_fields)
         self.promoted_datetime = set(promoted_datetime)
+        # The list fields while an overlay record is not made yet (_keep_record), which could name any of them.
+        self.unrecorded = set(unrecorded)
+
+    @property
+    def may_have_labels(self):
+        """The fields whose `.label` list a write has to tell, where there is one."""
+        return self.label_fields | self.unrecorded
 
 
 def label_path(field, columns=None):
@@ -326,6 +407,7 @@ async def label_context(connection, dataset_id, columns=()):
         list(LABEL_CACHES),
     )
     labels = set(LEGACY_LABEL_FIELDS)
+    recorded = sum(row['unique_values'] is not None for row in rows) == len(LABEL_CACHES)
     for row in rows:
         members = set(row['unique_values'] or [])
         if row['field_name'] in LIST_ONLY_CACHES:
@@ -339,4 +421,5 @@ async def label_context(connection, dataset_id, columns=()):
         promoted_numeric=promoted_numeric,
         datetime_fields=datetimes,
         promoted_datetime=promoted_datetime,
+        unrecorded=() if recorded else lists,
     )

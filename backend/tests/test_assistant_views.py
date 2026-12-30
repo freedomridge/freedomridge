@@ -2,6 +2,7 @@
 make_view, refine_view, field_values, field_summary and get_samples, the people's endpoints, links and housekeeping.
 """
 
+import asyncio
 import csv
 import io
 import os
@@ -454,7 +455,7 @@ def test_a_tools_count_has_a_time_limit_for_every_user(world, monkeypatch):
             max_size=4,
             init=database_module.init_connection,
             connection_class=request_limits.RequestConnection,
-            server_settings={'search_path': path, 'statement_timeout': '10000'},
+            server_settings={'search_path': path, 'statement_timeout': '600000'},
         )
         # The routers' database (the test's, here) and the app's both read through it.
         original = w.database.pool
@@ -465,14 +466,16 @@ def test_a_tools_count_has_a_time_limit_for_every_user(world, monkeypatch):
                 async with holder.transaction():
                     await holder.execute('LOCK TABLE samples IN ACCESS EXCLUSIVE MODE')
                     started = time.monotonic()
-                    answer = await w.tool(POWER, 'make_view', dataset=TRIALS, filter='crop = "wheat"')
+                    counting = w.tool(POWER, 'make_view', dataset=TRIALS, filter='crop = "wheat"')
+                    answer = await asyncio.wait_for(counting, 30)
                     took = time.monotonic() - started
         finally:
             w.database.pool = original
             await served.close()
         assert refused(answer, 'too_slow') and answer['error']['retryable'] is False
         assert 'result' not in answer  # never a partial count
-        assert 0.9 < took < 5, took  # the tool's limit (1 s here), not the pool's 10 s
+        # The tool's limit (1 s here), not the pool's: ten minutes, and the lock is held until the answer is in.
+        assert took > 0.9, took
         # A person's own request keeps the limits it has (none for a power user).
         assert (
             request_limits.statement_seconds(request_limits.RequestContext(user={'id': POWER, 'role': 'power_user'}))

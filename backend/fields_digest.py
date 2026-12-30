@@ -16,8 +16,8 @@ from .label_fields import DISCOVERY_TYPES
 
 # Every field's name, registered type, display type and whether it is indexed (a mirror's own `@local.` fields are
 # rows of dataset_fields too), then the names in each overlay record, as one JSON value. Nothing that moves with values:
-# no counts, ranges, value lists or times, and not whether a field has statistics yet (an update-mode write deletes a
-# list field's statistics row; the next run writes it again). A record that is missing, NULL or empty has no names, so
+# no counts, ranges, value lists or times, and not whether a field has statistics yet (an update-mode write empties a
+# list field's statistics row; the next run fills it again). A record that is missing, NULL or empty has no names, so
 # the sidebar's first scan publishing an empty one changes nothing. Both are index reads of the dataset's own rows
 # (UNIQUE (dataset_id, field_name)), the fields in that index's order.
 _DIGEST = f"""SELECT md5(jsonb_build_array(

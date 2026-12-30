@@ -13,6 +13,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import AwareDatetime, BaseModel
 
+from .. import map_refit
 from ..access import require_dataset_access, require_level
 from ..api_errors import CodedHTTPException
 from ..database import db
@@ -137,6 +138,7 @@ def _dataset_snapshot_sql(dataset_param: str) -> str:
             'name', d.name, 'description', d.description,
             'media_fields', d.media_fields, 'grid_media_field', d.grid_media_field,
             'modal_media_field', d.modal_media_field, 'segmentation_config', d.segmentation_config,
+            'map_dims', d.map_dims,
             'fields', COALESCE((
                 SELECT jsonb_agg(jsonb_build_object(
                     'field_name', f.field_name, 'field_type', f.field_type,
@@ -340,18 +342,32 @@ _RESTORED_SETTINGS = {
     'grid_media_field': '',
     'modal_media_field': '',
     'segmentation_config': '',
+    'map_dims': '',
 }
 
 
-async def _restore_dataset_settings(conn, dataset_id: int, snapshot: dict) -> None:
+async def _restore_dataset_settings(conn, dataset_id: int, snapshot: dict) -> dict:
     """Put the dataset's own settings back as the version recorded them: its description, its media fields and
-    which one the grid and a sample's view show, and the segmentation classes and colours.
+    which one the grid and a sample's view show, the segmentation classes and colours, and the layouts setting.
+
+    A recorded '3d' is not put back while a map is re-fitted (map_refit.kept_from_3d): the present setting stays,
+    and the return value is what the revert's answer says of it ({} otherwise).
 
     Not its name: another dataset may have it now, and links and scripts use the name it has. The fields' types
     and display settings aren't these: every revert restores them (_restore_field_registry). A setting the
     snapshot never recorded stays as it is.
     """
     recorded = [setting for setting in _RESTORED_SETTINGS if setting in snapshot]
+    said: dict = {}
+    if snapshot.get('map_dims') == '3d':
+        present = await conn.fetchval('SELECT map_dims FROM datasets WHERE id = $1', dataset_id)
+        kept = None if present == '3d' else await map_refit.kept_from_3d(conn, dataset_id)
+        if kept:
+            recorded.remove('map_dims')
+            said = {
+                'map_dims_kept': present,
+                'warnings': [f"The layouts setting (map_dims) stays '{present}', not the version's '3d': {kept}"],
+            }
     if recorded:
         assignments = ', '.join(
             f'{setting} = ${position}{_RESTORED_SETTINGS[setting]}' for position, setting in enumerate(recorded, 2)
@@ -361,6 +377,7 @@ async def _restore_dataset_settings(conn, dataset_id: int, snapshot: dict) -> No
             dataset_id,
             *(snapshot[setting] for setting in recorded),
         )
+    return said
 
 
 async def _restore_default_view(conn, dataset_id: int, version_id: int) -> None:
@@ -609,29 +626,29 @@ async def _invalidate_restored_statistics(conn, dataset_id: int, affected=None):
     """Keep stale measurements usable without presenting old categories as complete.
 
     ``affected`` names the fields whose values or definitions the restore changed (None: all of
-    them, as when samples were removed or re-created). Only those lose their value preview and
-    completeness; a field the restore did not touch keeps its list. Datetime bounds live in
+    them, as when samples were removed or re-created). Only those, and media_type, lose their value
+    preview and completeness, their rows kept (field_registry.empty_value_rows); a field the restore
+    did not touch keeps its list. Datetime bounds live in
     unique_values rather than the numeric range columns. Discovery caches stay available until
     statistics republishes them; measurements without a surviving owner are removed.
     """
     await conn.execute(
         """DELETE FROM dataset_field_stats statistics WHERE dataset_id = $1
            AND field_name <> ALL($2::text[])
-           AND (field_name = 'media_type'
-                OR (field_name <> 'tags'
-                    AND NOT EXISTS (
-                        SELECT 1 FROM dataset_fields definition
-                        WHERE definition.dataset_id = statistics.dataset_id
-                          AND definition.field_name = statistics.field_name
-                          AND definition.origin <> 'system')
-                    AND NOT (
-                        (field_name LIKE '%.label' OR field_name = 'segmentation.labels')
-                        AND EXISTS (
-                            SELECT 1 FROM dataset_fields parent
-                            WHERE parent.dataset_id = statistics.dataset_id
-                              AND parent.field_name = CASE WHEN statistics.field_name='segmentation.labels'
-                                                       THEN 'segmentation' ELSE left(statistics.field_name,-6) END
-                              AND parent.origin = 'metadata'))))""",
+           AND field_name NOT IN ('media_type', 'tags')
+           AND NOT EXISTS (
+               SELECT 1 FROM dataset_fields definition
+               WHERE definition.dataset_id = statistics.dataset_id
+                 AND definition.field_name = statistics.field_name
+                 AND definition.origin <> 'system')
+           AND NOT (
+               (field_name LIKE '%.label' OR field_name = 'segmentation.labels')
+               AND EXISTS (
+                   SELECT 1 FROM dataset_fields parent
+                   WHERE parent.dataset_id = statistics.dataset_id
+                     AND parent.field_name = CASE WHEN statistics.field_name='segmentation.labels'
+                                              THEN 'segmentation' ELSE left(statistics.field_name,-6) END
+                     AND parent.origin = 'metadata'))""",
         dataset_id,
         list(DISCOVERY_TYPES),
     )
@@ -647,9 +664,9 @@ async def _invalidate_restored_statistics(conn, dataset_id: int, affected=None):
                               AND definition.field_type = 'datetime')
                    THEN statistics.unique_values END
            WHERE dataset_id = $1 AND field_name <> ALL($3::text[])
-             AND ($2::text[] IS NULL OR field_name = ANY($2::text[]))""",
+             AND ($2::text[] IS NULL OR field_name = ANY($2::text[]) OR field_name = 'media_type')""",
         dataset_id,
-        None if affected is None else sorted(_value_names(affected, context.label_fields, context.registered)),
+        None if affected is None else sorted(_value_names(affected, context.may_have_labels, context.registered)),
         list(DISCOVERY_TYPES),
     )
 
@@ -1848,8 +1865,19 @@ async def _restoring(id: int, version_id: int, restore_settings: bool):
         async with conn.transaction():
             await lock_field_lifecycle(conn, id, exclusive=True)
             await conn.execute('SELECT pg_advisory_lock(20261016, $1)', id)
+        # A revert that may restore '3d' holds re-fits off from before its transaction looks for them
+        # (map_refit.lock_map_dims, here for the session).
+        restores_3d = restore_settings and version['dataset_snapshot'].get('map_dims') == '3d'
         try:
-            yield conn, version
+            if restores_3d:
+                await conn.execute(f'SELECT pg_advisory_lock({map_refit.MAP_DIMS_LOCK}, $1)', id)
+            try:
+                yield conn, version
+            finally:
+                # Its own way out, inside the gate's: neither unlock depends on the other, and a request that dies
+                # before either loses both to the pool's reset.
+                if restores_3d:
+                    await conn.execute(f'SELECT pg_advisory_unlock({map_refit.MAP_DIMS_LOCK}, $1)', id)
         finally:
             await conn.execute('SELECT pg_advisory_unlock(20261016, $1)', id)
 
@@ -2061,8 +2089,9 @@ async def _restore_version(
             )
             definitions_before = {tuple(row) for row in await conn.fetch(definitions_query, id)}
             await _restore_field_registry(conn, id, version)
+            settings_said: dict = {}
             if restore_settings:
-                await _restore_dataset_settings(conn, id, version['dataset_snapshot'])
+                settings_said = await _restore_dataset_settings(conn, id, version['dataset_snapshot'])
                 await _restore_default_view(conn, id, version_id)
             repair = await _repair_restored(conn, id)
             definitions_after = {tuple(row) for row in await conn.fetch(definitions_query, id)}
@@ -2089,6 +2118,7 @@ async def _restore_version(
         "views_restored": views_restored,
         "views_removed": views_removed,
         "settings_restored": restore_settings,
+        **settings_said,
         # Rule 2.2: the dataset ends as the upgrade's repair leaves one. Each field it repaired (the values it
         # converted, or the type its values call for), and each it left, holding what no one type takes.
         "repaired": [

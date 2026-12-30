@@ -91,7 +91,8 @@ def test_the_swap_deadline_ends_a_statement_still_running_on_the_server(registry
         await original_take(connection, dataset_id, exclusive=exclusive)
         if exclusive:  # the swap
             await asyncio.sleep(7)  # inside the gate, then a statement that runs past the deadline (10.5 s)
-            await connection.execute('SELECT pg_sleep(9)')  # within its own statement_timeout (10 s)
+            await connection.execute('SET LOCAL statement_timeout = 0')  # only the deadline ends it before its end
+            await connection.execute('SELECT pg_sleep(60)')
 
     monkeypatch.setattr(map_refit, '_take_gate', slow_swap)
 
@@ -113,15 +114,18 @@ def test_the_swap_deadline_ends_a_statement_still_running_on_the_server(registry
                     if seconds is not None and deadline is None:
                         deadline = now + seconds
                     if deadline is not None and not held:
-                        late['seconds'] = now - deadline
                         return
+                    if deadline is not None and now >= deadline:
+                        late['looks'] = late.get('looks', 0) + 1
                     await asyncio.sleep(0.1)
 
         watcher = asyncio.create_task(watch())
         job = await run_job(database, await submit(database), store, max_units=4)
         await asyncio.wait_for(watcher, 30)
         assert job['state'] == 'queued' and job['error']['type'] == 'TimeoutError'
-        assert late['seconds'] <= 2.5  # was ~6 s: until the statement ended on its own
+        # Looks (one each 0.1 s and its own two queries), not seconds: what slows the swap's end slows them too.
+        # Without the deadline the gate was held to the statement's end, here some 500 looks later.
+        assert late.get('looks', 0) <= 25
         assert await map_points(database) == before
 
     registry_database(scenario)

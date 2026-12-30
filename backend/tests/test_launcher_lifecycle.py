@@ -55,18 +55,21 @@ def group_members(group):
 
 @pytest.mark.parametrize('mode', ['grace_expired', 'second_interrupt', 'parent_killed', 'child_stopped_parent_killed'])
 def test_stubborn_children_cannot_outlive_launcher(tmp_path, mode):
-    ready = tmp_path / 'ready'
+    written, ready, asked = tmp_path / 'written', tmp_path / 'ready', tmp_path / 'asked'
+    # The children sleep for ten minutes, and the grace a second interrupt cuts short is as long: past every ceiling.
     program = (
         'import os,signal,subprocess,sys,time; '
         'signal.signal(signal.SIGTERM,signal.SIG_IGN); '
         'child=subprocess.Popen([sys.executable,"-c",'
-        '"import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(90)"]); '
-        f'open({str(ready)!r},"w").write(str(os.getpid())+" "+str(child.pid)); time.sleep(90)'
+        '"import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(600)"]); '
+        f'signal.signal(signal.SIGTERM,lambda *_: open({str(asked)!r},"w").close()); '
+        f'file=open({str(written)!r},"w"); file.write(str(os.getpid())+" "+str(child.pid)); file.close(); '
+        f'os.replace({str(written)!r},{str(ready)!r}); time.sleep(600)'  # there with what it says, or not there
     )
     environment = {
         **os.environ,
         'FRIDGE_RUNNER_ENABLED': 'false',
-        'FRIDGE_SHUTDOWN_SECONDS': '0.3' if mode == 'grace_expired' else '10',
+        'FRIDGE_SHUTDOWN_SECONDS': '0.3' if mode == 'grace_expired' else '600',
     }
     with (tmp_path / 'launcher.log').open('wb') as log:
         process = subprocess.Popen(
@@ -81,7 +84,6 @@ def test_stubborn_children_cannot_outlive_launcher(tmp_path, mode):
             wait_ready(ready, process)
             child_pid, grandchild_pid = map(int, ready.read_text().split())
             members = set(group_members(child_pid)) | {child_pid, grandchild_pid}
-            started = time.monotonic()
             if mode in ('parent_killed', 'child_stopped_parent_killed'):
                 if mode == 'child_stopped_parent_killed':
                     os.kill(child_pid, signal.SIGSTOP)
@@ -89,12 +91,11 @@ def test_stubborn_children_cannot_outlive_launcher(tmp_path, mode):
             else:
                 process.send_signal(signal.SIGINT)
                 if mode == 'second_interrupt':
-                    time.sleep(0.2)
+                    wait_ready(asked, process)  # the first one is being handled: its children were asked to stop
                     process.send_signal(signal.SIGINT)
-            process.wait(timeout=3)
+            process.wait(timeout=30)
             assert process.returncode != 0
-            assert time.monotonic() - started < 2
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 30
             for identifier in members:
                 while process_state(identifier) not in (None, 'Z'):
                     assert time.monotonic() < deadline, f'Orphaned managed process {identifier}'

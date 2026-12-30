@@ -57,8 +57,11 @@ $$;
 CREATE OR REPLACE FUNCTION dataset_snapshots_equal(left_snapshot JSONB, right_snapshot JSONB) RETURNS BOOLEAN
 LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
     WITH normalized AS (
-        SELECT normalize_dataset_snapshot(left_snapshot) AS lhs,
-               normalize_dataset_snapshot(right_snapshot) AS rhs
+        -- The layouts setting (0051), where one snapshot never recorded it, is no difference.
+        SELECT normalize_dataset_snapshot(left_snapshot)
+                   - CASE WHEN right_snapshot ? 'map_dims' THEN '{}'::text[] ELSE '{map_dims}' END AS lhs,
+               normalize_dataset_snapshot(right_snapshot)
+                   - CASE WHEN left_snapshot ? 'map_dims' THEN '{}'::text[] ELSE '{map_dims}' END AS rhs
     ), definitions AS (
         SELECT lhs_field, rhs_field FROM normalized,
             LATERAL jsonb_array_elements(lhs->'fields') lhs_field
@@ -1499,6 +1502,17 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+CREATE OR REPLACE FUNCTION flat_place(x3 DOUBLE PRECISION, y3 DOUBLE PRECISION, z3 DOUBLE PRECISION,
+                                      projection DOUBLE PRECISION[]) RETURNS DOUBLE PRECISION[]
+LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
+    SELECT ARRAY[
+        (x3 - projection[1]) * projection[4] + (y3 - projection[2]) * projection[5]
+            + (z3 - projection[3]) * projection[6],
+        (x3 - projection[1]) * projection[7] + (y3 - projection[2]) * projection[8]
+            + (z3 - projection[3]) * projection[9]
+    ]
+$$;
+
 CREATE OR REPLACE FUNCTION sample_block_changed(target_dataset INTEGER, target_block BIGINT) RETURNS VOID AS $$
 BEGIN
     IF current_setting('fridge.deletion_dataset', TRUE) = target_dataset::text THEN
@@ -1570,9 +1584,9 @@ BEGIN
         RETURN NULL;
     END IF;
     IF (OLD.name, OLD.description, OLD.media_fields, OLD.grid_media_field, OLD.modal_media_field,
-        OLD.segmentation_config, OLD.default_view_id)
+        OLD.segmentation_config, OLD.default_view_id, OLD.map_dims)
         IS DISTINCT FROM (NEW.name, NEW.description, NEW.media_fields, NEW.grid_media_field, NEW.modal_media_field,
-                          NEW.segmentation_config, NEW.default_view_id) THEN
+                          NEW.segmentation_config, NEW.default_view_id, NEW.map_dims) THEN
         PERFORM require_mirror_sync(NEW.id);
         IF NEW.followed THEN
             INSERT INTO dataset_changes (dataset_id, kind) VALUES (NEW.id, 'settings');

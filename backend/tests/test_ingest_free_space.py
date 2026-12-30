@@ -51,6 +51,8 @@ class WriteConn:
     async def fetchrow(self, query, *args):
         if 'FROM embedding_map_state' in query:
             return None
+        if query.startswith('SELECT map_dims'):  # read before a fit, and no write
+            return {'map_dims': '2d', 'mirror': False}
         raise Reached('fetchrow')
 
     def __getattr__(self, name):

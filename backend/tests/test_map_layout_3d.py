@@ -353,6 +353,7 @@ def test_the_server_fits_a_small_maps_3d_layout(registry_database, monkeypatch):
     monkeypatch.setitem(sys.modules, 'umap', SimpleNamespace(UMAP=umap))
 
     async def scenario(db):
+        await db.execute("UPDATE datasets SET map_dims = 'both' WHERE id = 1")  # a 3D layout beside the 2D one
         await seed(db)  # eight samples with a vector
         # No map yet: a 3D layout is a second layout of a map's points, so there is nothing to lay out.
         with pytest.raises(HTTPException) as no_map:
@@ -404,7 +405,7 @@ def test_the_server_fits_a_small_maps_3d_layout(registry_database, monkeypatch):
         assert (await layout_ids(db)) == (layout, (await layout_ids(db))[1]) and (await layout_ids(db))[1] != first
 
         # 2 is still the map itself; nothing else is a layout.
-        assert embeddings.ReduceRequest().dims == 2
+        assert embeddings.ReduceRequest().dims is None  # left out: what the dataset's layouts setting says
         with pytest.raises(ValidationError):
             embeddings.ReduceRequest(dims=4)
         # The server does not fit a patch scale's 3D layout.
@@ -445,6 +446,7 @@ def test_a_server_fit_keeps_its_hold_and_leaves_no_point_in_the_layout_it_replac
     monkeypatch.setattr(map_placement, 'HOLD_RENEW_SECONDS', 0.05)
 
     async def scenario(db):
+        await db.execute("UPDATE datasets SET map_dims = 'both' WHERE id = 1")  # a 3D layout beside the 2D one
         await seed(db)  # eight samples with a vector
         await upload(range(1, 7))
         await db.execute("SELECT recompute_viz_rank(1,'clip',TRUE)")
@@ -499,6 +501,7 @@ def test_the_end_of_one_fit_does_not_end_the_hold_of_another(registry_database, 
     fit_stand_in(monkeypatch)
 
     async def scenario(db):
+        await db.execute("UPDATE datasets SET map_dims = 'both' WHERE id = 1")  # a 3D layout beside the 2D one
         await seed(db)
         await upload(range(1, 7))
         await db.execute("SELECT recompute_viz_rank(1,'clip',TRUE)")
@@ -529,6 +532,7 @@ def test_a_3d_fit_that_fails_lets_placement_go_and_a_map_too_small_never_holds_i
     monkeypatch.setattr(embeddings, 'require_free_space', AsyncMock())
 
     async def scenario(db):
+        await db.execute("UPDATE datasets SET map_dims = 'both' WHERE id = 1")  # a 3D layout beside the 2D one
         await seed(db)
         await upload(range(1, 5))  # four points: too few to fit
         await db.execute("SELECT recompute_viz_rank(1,'clip',TRUE)")

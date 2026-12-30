@@ -68,6 +68,11 @@ RANK_MESSAGE = 'The new map is in; ranking it for the scatter (it cannot be stop
 POLICY = JobPolicy(max_unit_seconds=6 * 3600, max_failures=3, retry_seconds=60, max_retry_seconds=3600)
 # One fit at a time: the queue starts at most one unfinished job holding this resource.
 RESOURCES = {'exclusive': 'map_fit'}
+# The advisory lock class of a dataset's layouts setting (lock_map_dims).
+MAP_DIMS_LOCK = 20261228
+# How long a change of the setting, or a request that only reads it, waits for it before answering that the dataset
+# is busy (a PostgreSQL lock_timeout).
+MAP_DIMS_WAIT = '5s'
 # Host RAM the fit's memory cap always leaves free for the database and the app.
 KEEP_FREE_FRACTION = 0.20
 # Host CPU cores the fit leaves free for the database and the app (fit_cpus): at least this share, rounded up to
@@ -149,6 +154,61 @@ async def current_points(connection, dataset_id: int, field: str) -> int:
     )
 
 
+async def lock_map_dims(connection, dataset_id: int, *, shared: bool = False) -> None:
+    """For the transaction: a change of the dataset's layouts setting (datasets.map_dims) takes this, and a re-fit's
+    schedule or start takes it shared, so that neither misses the other."""
+    function = 'pg_advisory_xact_lock_shared' if shared else 'pg_advisory_xact_lock'
+    await connection.execute(f'SELECT {function}({MAP_DIMS_LOCK}, $1)', dataset_id)
+
+
+async def kept_from_3d(connection, dataset_id: int) -> Optional[str]:
+    """What keeps the layouts setting '3d' off the dataset, as words naming the map, or None: a map that is managed,
+    or has a re-fit scheduled (switched off too) or queued. Re-fits make 2D layouts only."""
+    row = await connection.fetchrow(
+        f"""SELECT field, what FROM (
+                SELECT 1 AS first, field_name AS field,
+                       'is managed by re-fits (nothing ends that until re-fits can make 3D layouts)' AS what
+                  FROM embedding_map_state WHERE dataset_id = $1 AND model_id IS NOT NULL
+                UNION ALL SELECT 2, target, 'has a re-fit scheduled (one that is switched off too: delete the schedule)'
+                  FROM dataset_job_schedules WHERE dataset_id = $1 AND job_type = $2
+                UNION ALL SELECT 3, args->>'field', 'has a re-fit queued (let it finish, or cancel it)'
+                  FROM {job_queue.JOB_TABLE}
+                 WHERE dataset_id = $1 AND kind = $2 AND state IN ('queued','running') AND NOT args ? 'rank_only'
+            ) kept ORDER BY first, field LIMIT 1""",
+        dataset_id,
+        KIND,
+    )
+    return f"the map of '{row['field']}' {row['what']}" if row else None
+
+
+async def refuse_refit_where_flat(connection, dataset_id: int, field: str) -> None:
+    """No re-fit is scheduled or started where its 2D places would be a flat map's (409): on a '3d' dataset, and for a
+    map that is still flat after the setting left '3d'. Re-fits make 2D layouts only. A mirror does not obey its copy
+    of the setting, and none of its maps is flat."""
+    await lock_map_dims(connection, dataset_id, shared=True)
+    row = await connection.fetchrow(
+        """SELECT d.map_dims = '3d' AND NOT EXISTS (SELECT 1 FROM mirrors WHERE dataset_id = $1) AS setting_is_3d,
+                  EXISTS (SELECT 1 FROM embedding_layouts
+                          WHERE dataset_id = $1 AND field_name = $2 AND flat_projection IS NOT NULL) AS map_is_flat
+           FROM datasets d WHERE d.id = $1""",
+        dataset_id,
+        field,
+    )
+    if row and row['setting_is_3d']:
+        raise HTTPException(
+            status_code=409,
+            detail=f"The map of '{field}' cannot be re-fitted: this dataset's layouts setting (map_dims) is '3d', and "
+            're-fits make 2D layouts',
+        )
+    if row and row['map_is_flat']:
+        raise HTTPException(
+            status_code=409,
+            detail=f"The map of '{field}' cannot be re-fitted yet: it is flat, its 2D places a view of its 3D layout "
+            "from when this dataset's map_dims was '3d'. Fit it once under the present setting, with the SDK's "
+            f"Dataset.compute_visualization('{field}'); re-fits can be scheduled after that",
+        )
+
+
 async def unfinished_job(
     connection,
     dataset_id: int,
@@ -204,6 +264,7 @@ async def submit(
     administrator's "Run on this server"): queued for the server's runner, with `args.on_server`, which no other
     re-fit's arguments have."""
     await _admission(connection, dataset_id, field, wait)
+    await refuse_refit_where_flat(connection, dataset_id, field)
     existing = await unfinished_job(connection, dataset_id, field, refits_only=True)
     if existing is not None:
         return existing, False

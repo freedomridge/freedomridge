@@ -324,6 +324,10 @@ test.describe('sidebar text combinations', () => {
     });
 
     test('the contains action stays inside a short viewport when its input is near the bottom', async ({ page }) => {
+        // The list is placed as it opens, and again on a scroll or a resize: the jobs bar, going from above the panels while
+        // the list is open (a statistics run of this new dataset ending), would move the input under it. The page is told of
+        // no job.
+        await page.route('**/api/datasets/*/jobs/active?*', route => route.fulfill({ json: { running: [], resuming: [], waiting: [], next_cursor: null } }));
         await page.setViewportSize({ width: 1280, height: 600 });
         await page.goto(`/datasets/${datasetId}`);
         await expectTotal(page, 10);

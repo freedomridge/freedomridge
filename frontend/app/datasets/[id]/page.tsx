@@ -1463,6 +1463,7 @@ function DatasetPageContent() {
                     <div className="h-full w-full overflow-hidden bg-zinc-900">
                         <EmbeddingsPanel
                             datasetId={datasetId!}
+                            dataset={dataset}
                             level={level}
                             schema={schema || []}
                             selectedIds={brushedIds}

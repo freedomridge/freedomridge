@@ -458,7 +458,8 @@ object rows and the rows with a location. Counts per value belong to the tools a
   has none, whatever its name: a field called `brightness` may hold 0 to 1 or 0 to 255
   ([field descriptions](SDK.md#field-descriptions)), so the instructions tell the model that a number field's scale
   is the dataset's own and to read its `range` (or its `field_summary`) before choosing a cut;
-- `samples_with_value`: rows with the field, as the statistics count them, object rows included;
+- `samples_with_value`: rows with the field, as the statistics count them, object rows included; null until they
+  have counted the field;
 - `range`: smallest and largest, for number and datetime fields;
 - `values`, for text and list fields: `distinct`, how many different values, and `examples`, up to five of them in the
   server's own order, without counts;

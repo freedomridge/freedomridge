@@ -31,17 +31,15 @@ it had before it was promoted; "every answer" of the fields route is every 200 a
 import asyncio
 import os
 import sys
-import time
 from typing import Any, Awaitable, Callable, Optional
 
 import pytest
 
-from backend import index_actions, index_jobs, job_queue, label_fields, statistics
+from backend import index_actions, index_jobs, job_queue, label_fields
 from backend.routers import datasets
 from backend.tests import job_helpers, test_access_rule_spec, test_field_registry_postgres
 from backend.tests.statistics_helpers import run_refresh
 from backend.tests.test_access_rule_spec import ADMIN, GUEST, POWER, World
-from backend.tests.test_job_runner import make_worker
 
 registry_database = test_field_registry_postgres.registry_database
 world = test_access_rule_spec.world
@@ -185,25 +183,6 @@ async def statistics_run(w: World) -> None:
     await run_refresh(w.database, D)
 
 
-async def run_asked_before(w: World, during: Callable[[], Awaitable[None]]) -> None:
-    """Trial B's order: a statistics run asked for (its barrier taken) before `during`, then run to its end."""
-    job = await statistics.request_refresh(w.database.pool, D)
-    await during()
-    worker = await make_worker(
-        w.database,
-        {statistics.KIND: statistics.handler(w.database.pool)},
-        policies={statistics.KIND: statistics.POLICY},
-    )
-    deadline = time.monotonic() + 30
-    while True:
-        row = await w.database.fetchrow('SELECT state, error FROM jobs WHERE id = $1', job['id'])
-        if row['state'] in ('succeeded', 'failed', 'cancelled'):
-            assert row['state'] == 'succeeded', dict(row)
-            return
-        assert time.monotonic() < deadline, 'the statistics run asked for before the write did not end in 30 s'
-        await worker.run_once()
-
-
 async def settle(w: World) -> None:
     """A statistics run, the sidebar's first read of the fields, and a run after it: what a test changes from."""
     await statistics_run(w)
@@ -267,14 +246,20 @@ async def tag_edit(w: World, mark: Mark) -> None:
 
 async def update_mode_write(w: World, mark: Mark) -> None:
     """Update mode: the same samples, the same fields and kinds, new values in every list (the column-kept one, the
-    metadata ones) and the tags replaced. Rule 2's premise: the write deletes the statistics row of the list fields it
-    writes, and the next run writes them again."""
+    metadata ones) and the tags replaced. Rule 2's premise: the write empties the kept lists of the list fields it
+    writes, and the next run fills them again."""
     await plant(w)
     facts, kept = await field_facts(w), await records(w)
     assert await statistics_rows(w, ['keywords', 'tags']) == {'keywords', 'tags'}
     await mark('before')
     await write(w, [rewritten(index) for index in range(2)], on_duplicate='update', replace_tags=True)
-    assert await statistics_rows(w, ['keywords', 'tags']) == set(), "premise: the lists' rows were not deleted"
+    emptied = await w.database.fetch(
+        'SELECT field_name FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = ANY($2) '
+        'AND unique_values IS NULL AND NOT values_complete',
+        D,
+        ['keywords', 'tags'],
+    )
+    assert {row['field_name'] for row in emptied} == {'keywords', 'tags'}, 'premise: the lists were not emptied'
     assert await field_facts(w) == facts
     assert await records(w) == kept
     await mark('written')
@@ -365,15 +350,20 @@ async def record_gained_by_write(w: World, mark: Mark) -> None:
 
 
 async def record_gained_by_run(w: World, mark: Mark) -> None:
-    """Trial B: a statistics run asked for before a write publishes the overlay records without the write's fields
-    (the server calls them a plain object or list); the next run adds them. No field changes between the two. As in
-    the first round's trials, the run is asked for on the new dataset before anything is written to it."""
+    """Trial B: the overlay records lack fields of their kinds (the server calls them a plain object or list); the next
+    run adds them. No field changes between the two. The records are written so here: a run beside a write, which left
+    them so once, leaves none any more."""
     await w.dataset(D)
-
-    async def overlays_written() -> None:
-        await write(w, [overlay_sample(index) for index in range(2)])
-
-    await run_asked_before(w, overlays_written)
+    await write(w, [overlay_sample(index) for index in range(2)])
+    await statistics_run(w)
+    for record, name in OVERLAY_RECORDS:
+        await w.database.execute(
+            'UPDATE dataset_field_stats SET unique_values = array_remove(unique_values, $3::text) '
+            'WHERE dataset_id = $1 AND field_name = $2',
+            D,
+            record,
+            name,
+        )
     published = await records(w)
     for record, name in OVERLAY_RECORDS:
         assert name not in (published.get(record) or []), ('premise: published with it', record, published)

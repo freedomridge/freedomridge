@@ -3,8 +3,8 @@
 import { segmentationLabelChoices } from '@/lib/labels';
 
 import * as Dialog from '@radix-ui/react-dialog';
-import { useId, useState, useMemo, type ReactNode } from 'react';
-import { Dataset, updateDataset, getDatasetSchema, promoteField, demoteField, setFieldDescription, setFieldDisplayType, setFieldType, SegmentationConfig, saveOverlayConfig, notifySamplesMutated, noticeLevelRefusal, getDatasetAccess, getAccessCandidates, grantDatasetAccess, revokeDatasetAccess, readAgain, type DatasetMirror, type SchemaField, type DeclaredFieldType } from '@/lib/api';
+import { useEffect, useId, useRef, useState, useMemo, type ReactNode } from 'react';
+import { Dataset, getDataset, updateDataset, getDatasetSchema, promoteField, demoteField, setFieldDescription, setFieldDisplayType, setFieldType, SegmentationConfig, saveOverlayConfig, notifySamplesMutated, noticeLevelRefusal, getDatasetAccess, getAccessCandidates, grantDatasetAccess, revokeDatasetAccess, readAgain, type DatasetMirror, type SchemaField, type DeclaredFieldType } from '@/lib/api';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { SAMPLE_COUNT_KEY } from '@/hooks/useSampleCount';
 import { SegmentationSettingsPanel } from './SegmentationSettingsPanel';
@@ -16,6 +16,8 @@ import { ImageMetricsPanel } from './image-metrics-panel';
 import { primaryHost } from './mirror-badge';
 import { revertQuestion, versionMaker, type ViewChanges } from '@/lib/version-revert';
 import { waitingFor } from '@/lib/job-status';
+import { MAP_DIMS_CHANGING, MAP_DIMS_GROUP, MAP_DIMS_MIRROR, MAP_DIMS_NAMES, MAP_DIMS_SAVED_AT_ONCE, MAP_DIMS_UNREAD, choiceSentence, willRemoveWords, type MapDims } from '@/lib/map-layouts';
+import { useChangeMapDims } from '@/hooks/useChangeMapDims';
 import { EVERYONE_LEVELS, LEVELS, can, levelLabel, needsLevel, refusal, type AccessLevel } from '@/lib/access-level';
 
 const API_BASE = '/api';
@@ -211,6 +213,8 @@ function VersionsPanel({ datasetId, mirror, level, onViewSamples }: { datasetId:
     const [restoreSettings, setRestoreSettings] = useState(false);
     // The version whose revert is being counted, before its question is asked.
     const [countingRevert, setCountingRevert] = useState<number | null>(null);
+    // What the last revert says it did not put back.
+    const [revertNote, setRevertNote] = useState<string | null>(null);
     const [diffPair, setDiffPair] = useState<[number, number] | null>(null);
     const [diffVsCurrent, setDiffVsCurrent] = useState<number | null>(null);
 
@@ -299,6 +303,7 @@ function VersionsPanel({ datasetId, mirror, level, onViewSamples }: { datasetId:
             setCountingRevert(null);
         }
         if (!confirm(question)) return;
+        setRevertNote(null);
         const res = await fetch(`${API_BASE}/datasets/${datasetId}/versions/${v.id}/revert?exact_membership=${exactMembership}&restore_settings=${restoreSettings}`, {
             method: 'POST', credentials: 'include',
         });
@@ -308,6 +313,9 @@ function VersionsPanel({ datasetId, mirror, level, onViewSamples }: { datasetId:
             // invalidateQueries can't reach the grid's manual
             // page cache — signal it so reverted rows show.
             notifySamplesMutated(datasetId);
+            // A recorded layouts setting that could not be put back: a note, not a failure.
+            const answer: { map_dims_kept?: string; warnings?: string[] } = await res.json();
+            if (answer.map_dims_kept) setRevertNote((answer.warnings ?? []).join(' '));
         } else {
             const err = await res.json().catch(() => ({}));
             noticeLevelRefusal(res.status, err.detail);
@@ -375,6 +383,12 @@ function VersionsPanel({ datasetId, mirror, level, onViewSamples }: { datasetId:
                         </p>
                     )}
                 </div>
+            )}
+
+            {revertNote && (
+                <p role="status" data-testid="version-revert-note" className="text-xs text-amber-300 bg-amber-900/20 rounded border border-amber-800/50 p-2">
+                    {revertNote}
+                </p>
             )}
 
             {/* Create new version */}
@@ -589,6 +603,62 @@ function VersionsPanel({ datasetId, mirror, level, onViewSamples }: { datasetId:
                 Versions capture a snapshot of all sample metadata. Compare versions to see what changed.
             </div>
         </div>
+    );
+}
+
+// Dataset Settings → Embeddings map layouts (lib/map-layouts.ts): the setting, sent at once and alone at manage level,
+// and the maps whose next fit removes a layout under it. Those are read from the dataset asked anew each time the
+// dialog opens: a fit made since the page last asked has removed what its cached answer still names.
+function MapLayoutsSetting({ dataset, manageRefusal }: { dataset: Dataset; manageRefusal?: string }) {
+    const queryClient = useQueryClient();
+    const change = useChangeMapDims(dataset.id);
+    const [openedAt] = useState(() => Date.now());
+    const asked = useQuery({ queryKey: ['dataset', dataset.id], queryFn: () => getDataset(dataset.id), refetchOnWindowFocus: false });
+    useEffect(() => {
+        void queryClient.invalidateQueries({ queryKey: ['dataset', dataset.id] });
+    }, [queryClient, dataset.id]);
+    const removes = asked.dataUpdatedAt >= openedAt ? willRemoveWords(dataset.will_remove) : null;
+    const reason = dataset.mirror ? MAP_DIMS_MIRROR : manageRefusal;
+    const id = useId();
+    // A choice that is being sent is disabled, and a disabled control loses the focus: with the keyboard (an arrow
+    // key chooses at once) the focus would be gone from the group. It goes back to the stored choice once answered.
+    const group = useRef<HTMLElement>(null);
+    const focusAfter = useRef(false);
+    const choose = (dims: MapDims) => {
+        focusAfter.current = !!group.current?.contains(document.activeElement);
+        change.mutate(dims);
+    };
+    useEffect(() => {
+        if (change.isPending || !focusAfter.current) return;
+        focusAfter.current = false;
+        group.current?.querySelector<HTMLInputElement>('input[type="radio"]:checked')?.focus();
+    }, [change.isPending, dataset.map_dims]);
+    return (
+        <section ref={group} data-testid="dataset-map-dims" aria-labelledby={`${id}-heading`} className="space-y-2 border-t border-zinc-800 pt-4">
+            <h3 id={`${id}-heading`} className="text-sm font-semibold text-zinc-200">{MAP_DIMS_GROUP}</h3>
+            {!reason && <p className="text-xs text-zinc-400">{MAP_DIMS_SAVED_AT_ONCE}</p>}
+            {(Object.keys(MAP_DIMS_NAMES) as MapDims[]).map(dims => (
+                <div key={dims}>
+                    <label className="inline-flex items-center gap-2 text-sm text-zinc-200">
+                        <input type="radio" name={id} checked={dataset.map_dims === dims} aria-describedby={`${id}-${dims}`}
+                            disabled={!!reason || change.isPending} title={reason} onChange={() => choose(dims)}
+                            className="accent-cyan-500 disabled:opacity-50" />
+                        {MAP_DIMS_NAMES[dims]}
+                    </label>
+                    <p id={`${id}-${dims}`} data-testid={`map-dims-does-${dims}`} className="text-xs text-zinc-500 ml-6">{choiceSentence(dims)}</p>
+                </div>
+            ))}
+            {reason && <p className="text-xs text-zinc-400">{reason}</p>}
+            {change.isPending && <p role="status" data-testid="map-dims-changing" className="text-xs text-cyan-300">{MAP_DIMS_CHANGING}</p>}
+            {change.error && <p role="alert" data-testid="map-dims-error" className="text-xs text-red-400">{change.error.message}</p>}
+            {asked.error && <p role="alert" className="text-xs text-red-400">{MAP_DIMS_UNREAD} {asked.error.message}</p>}
+            {removes && (
+                <div data-testid="map-dims-will-remove" className="text-xs text-amber-300">
+                    {removes.maps.map(words => <p key={words}>{words}</p>)}
+                    <p>{removes.note}</p>
+                </div>
+            )}
+        </section>
     );
 }
 
@@ -1264,6 +1334,8 @@ export function DatasetSettingsModal({ dataset, onClose, onViewSamples }: Props)
                                         The media field everyone sees first. Choosing another in a grid or a sample&apos;s view changes only your own view.
                                     </p>
                                 </div>
+
+                                <MapLayoutsSetting dataset={dataset} manageRefusal={manageRefusal} />
 
                                 {/* Who has access, and at what level (backend/access.py). Visibility and the everyone level
                                     are saved with Save Changes; shares change at once. */}

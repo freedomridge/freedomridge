@@ -71,10 +71,14 @@ test('a masks list is one Overlays row with its label eye, drawn in the sample v
         const modal = page.getByRole('dialog');
         const canvas = modal.getByTestId('masks-canvas-instances');
         const alpha = Math.round(0.6 * 255);
-        await expect.poll(async () => (await at(canvas, 10, 10)).slice(3)).toEqual([alpha]);
-        const coffee = await at(canvas, 10, 10);
         const wanted = [1, 3, 5].map(i => parseInt(generateColor('coffee').slice(i, i + 2), 16));
-        expect(coffee.slice(0, 3).every((v, i) => Math.abs(v - wanted[i]) <= 2)).toBe(true);
+        // The page paints file by file, as each arrives: first the cup is waited for, where it lies alone, then the
+        // coffee's colour on it. Both files are in then, nothing more is to come, and the list of requests is read once.
+        await expect.poll(async () => (await at(canvas, 20, 20)).slice(3)).toEqual([alpha]);
+        await expect.poll(async () => {
+            const coffee = await at(canvas, 10, 10);
+            return coffee[3] === alpha && coffee.slice(0, 3).every((v, i) => Math.abs(v - wanted[i]) <= 2);
+        }).toBe(true);
         expect(asked(masksAsked)).toEqual(['?field=instances.maskPath&element=2', '?field=instances.maskPath&element=a']);
         await page.keyboard.press('Escape');
         await expect(modal).toHaveCount(0);

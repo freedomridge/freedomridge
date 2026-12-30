@@ -11,7 +11,6 @@ a tick), shows a row, and a complete answer misses no value that would.
 import asyncio
 import json
 import os
-import time
 from typing import Any
 
 import pytest
@@ -406,20 +405,24 @@ def test_a_suggestions_request_the_client_gave_up_is_stopped(registry_database, 
 
         async def fetch(sql: str, *args: Any) -> Any:
             if 'AS cnt' in sql:  # the counted reading, made slow
-                return await original("SELECT 'car' AS val, 1::bigint AS cnt FROM pg_sleep(5) gone")
+                async with database.pool.acquire() as connection:
+                    await connection.execute('SET statement_timeout = 0')  # the pool's reset puts it back
+                    return await connection.fetch("SELECT 'car' AS val, 1::bigint AS cnt FROM pg_sleep(60) gone")
             return await original(sql, *args)
 
         monkeypatch.setattr(database, 'fetch', fetch)
         body = {'q': '', 'limit': 100, 'filters': images()}
-        started = time.monotonic()
-        status, _ = await post_raw('/api/datasets/1/fields/label/autocomplete', body, 0.3)
-        elapsed = time.monotonic() - started
+        # The counted reading and its limit (2 s) outlast the ceiling here: only the client's leaving ends the request.
+        monkeypatch.setattr(datasets, '_AUTOCOMPLETE_BUDGET_S', 60)
+        status, _ = await asyncio.wait_for(
+            post_raw('/api/datasets/1/fields/label/autocomplete', body, 0.3),
+            30,
+        )
         assert status == 499
-        assert elapsed < 1.5, elapsed  # not the counted reading's 2 s
         assert database.pool.get_idle_size() == database.pool.get_size()
         running = await database.fetchval(
             "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state <> 'idle' "
-            "AND query LIKE '%pg_sleep(5) gone%'",
+            "AND query LIKE '%pg_sleep(60) gone%'",
         )
         assert running == 0
         # A client that stays gets its answer.

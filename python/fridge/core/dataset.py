@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+from ..flat_view import flat_projection
 from .client import FieldTypeError, _check_everyone_level, get_client
 from .copy_objects import (
     OBJECT,
@@ -358,6 +359,36 @@ def fit_reducer(vectors, fit_sample_size, method="umap", timings=None, n_compone
         timings["fit_seconds"] = round(fitted - started, 1)
         timings["transform_seconds"] = round(time.monotonic() - fitted, 1)
     return reducer, coords
+
+
+def _refusal_code(error: BaseException) -> Optional[str]:
+    """The `code` of the server's answer that an HTTP error carries, None where there is none."""
+    response = getattr(error, "response", None)
+    try:
+        body = response.json() if response is not None else None
+    except ValueError:
+        return None
+    return body.get("code") if isinstance(body, dict) else None
+
+
+def _layout_fits(map_dims: Optional[str], dims: Optional[int] = None) -> List[int]:
+    """The fits compute_visualization makes, in order: 2 for a 2D layout, 3 for a 3D one. ``map_dims`` is the
+    dataset's layouts setting, None where none applies (a patch scale, a server older than the setting)."""
+    if map_dims is None:
+        return [dims or 2]
+    by_setting = {"2d": [2], "3d": [3], "both": [2, 3]}
+    if map_dims not in by_setting:
+        raise ValueError(f"This SDK does not know the dataset's map_dims {map_dims!r}: it is older than the server")
+    fits = by_setting[map_dims]
+    if dims is None:
+        return fits
+    if dims not in fits:
+        raise ValueError(
+            f"dims={dims} asks for a layout this dataset does not have: its map_dims is '{map_dims}'. A manager of "
+            "the dataset can change that, with client.update_dataset(id, map_dims='both') "
+            "(PATCH /datasets/{id} with map_dims)",
+        )
+    return [dims]
 
 
 _PATCH_SCALE_RE = re.compile(r"^(?P<base>.+)_patch_(?P<rows>\d+)x(?P<cols>\d+)$")
@@ -779,6 +810,11 @@ class Dataset:
     def created_at(self):
         """When the dataset was created."""
         return (self._info or {}).get("created_at")
+
+    @property
+    def map_dims(self) -> Optional[str]:
+        """Which layouts a fit of a map stores: "2d", "3d" or "both" (None from a server without the setting)."""
+        return (self._info or {}).get("map_dims")
 
     def __enter__(self):
         """Context manager for automatic stats refresh on exit.
@@ -3042,8 +3078,12 @@ class Dataset:
                 raise
             return {}
 
-    def compute_visualization(self, field_name="clip", fit_sample_size="auto", method="umap", dims=2):
-        """Compute a layout of a field's embeddings for the Embeddings panel: the 2D map, or its 3D layout.
+    def compute_visualization(self, field_name="clip", fit_sample_size="auto", method="umap", dims=None):
+        """Compute the layouts of a field's embeddings for the Embeddings panel: the 2D map, its 3D layout, or both.
+
+        Which ones is the dataset's ``map_dims`` setting: ``'2d'``, ``'3d'`` or ``'both'`` (two fits, the 2D first).
+        Under ``'3d'`` the map is flat: its 2D places are the 3D layout seen from its widest side. The setting does
+        not apply to a patch scale, nor to a server without it: there ``dims`` alone decides, 2 when not given.
 
         Fetches vectors via API, reduces them locally, uploads coordinates back.
         Works over the network — no direct database connection needed.
@@ -3051,13 +3091,15 @@ class Dataset:
         change their layout. New samples are placed on any map by the server, from their nearest mapped
         neighbours, so no model is kept.
 
+        ``dims`` makes that one layout only; one the setting lacks raises ``ValueError``.
+
         ``dims=3`` fits a second layout of the same points, in three dimensions, for the panel's 3D view. It is
         a fit of its own with the same settings: it does not move the 2D map, and laying the 2D map out again
-        does not move it. A point is on a map by its 2D place, so the field needs its 2D map first (this raises
-        ``ValueError`` otherwise), and a sample that is not on it is left out and counted in ``not_on_map``.
-        A sample whose vector changes while the 3D layout is being fitted gets its place from the vector the fit
-        read: fit the 3D layout again to place it from the new one. A patch scale's tiles are fitted together and
-        stored tile by tile, so its counts are of points (one a sample and tile).
+        does not move it. A point is on a map by its 2D place, so except under ``'3d'`` the field needs its 2D map
+        first (this raises ``ValueError`` otherwise), and a sample that is not on it is left out and counted in
+        ``not_on_map``. A sample whose vector changes while the 3D layout is being fitted gets its place from the
+        vector the fit read: fit the 3D layout again to place it from the new one. A patch scale's tiles are fitted
+        together and stored tile by tile, so its counts are of points (one a sample and tile).
 
         Args:
             field_name: Embedding field name (default: "clip")
@@ -3067,14 +3109,15 @@ class Dataset:
                 — a big-memory host fits on more (better fidelity), up to all.
                 Pass an int to fix it, or -1 to fit on all. Ignored by t-SNE.
             method: "umap" (default), "pca" (cheap/deterministic), or "tsne".
-            dims: 2 (default) for the map, 3 for its 3D layout.
+            dims: 2 for the map, 3 for its 3D layout; None (default) follows the dataset's ``map_dims``.
 
         Returns:
             Counts in total_embeddings, reduced (points placed), and fit_sample_size
             (resolved fit size), plus ranked (False when the coordinates were saved but
             the map's ranking failed), or skipped=True with reason='map_managed'.
             With dims=3: dims, total_embeddings, reduced, not_on_map and fit_sample_size (a 3D layout
-            is not ranked: the map's ranks are its 2D layout's).
+            is not ranked: the map's ranks are its 2D layout's; on a flat map it is, and ranked is there).
+            Where the setting applies, layouts lists what was stored, of "2d" and "3d".
 
         Example:
             dataset.compute_visualization(field_name="embeddings_clip_vit_base32_torch")
@@ -3082,7 +3125,7 @@ class Dataset:
         """
 
         method = method.lower()
-        if dims not in (2, 3):
+        if dims not in (None, 2, 3):
             raise ValueError(f"dims must be 2 (the map) or 3 (its 3D layout), not {dims!r}")
 
         tqdm: Any
@@ -3119,19 +3162,33 @@ class Dataset:
                     'reduced': 0,
                 }
 
-        if dims == 3 and not self.client.query_embeddings(self._id, field=field_name, sample_pct=1).get('total'):
+        # Read once, here: the whole fit follows this answer, and the server refuses it if the setting changes. A
+        # mirror's copy of the setting is its primary's: its own maps are fitted as before the setting, as the server
+        # stores them.
+        map_dims = None
+        if not is_patch:
+            info = self.client.get_dataset_by_id(self._id)
+            map_dims = None if info.get("mirror") else info.get("map_dims")
+        fits = _layout_fits(map_dims, dims)
+        sent = {} if map_dims is None else {"map_dims": map_dims}
+
+        if (
+            fits == [3]
+            and map_dims != "3d"
+            and not self.client.query_embeddings(self._id, field=field_name, sample_pct=1).get('total')
+        ):
             # Asked before the vectors are read and fitted, which is the long part.
             raise ValueError(
                 f"'{field_name}' has no map yet. A 3D layout is a second layout of a map's points: "
                 f"run compute_visualization('{field_name}') first, then again with dims=3",
             )
 
-        if dims == 3:
+        if 3 in fits:
             # The fit of a large map takes hours: a caller without the edit level, or a server older than 3D layouts,
             # is refused now, by an upload of no places (403, 404), not after it. A scale's places go under its tiles'
             # names, so a tile is asked; a server with 3D layouts of whole images only answers that 400.
             try:
-                self.client.upload_coordinates3(self._id, fetch_fields[0], [])
+                self.client.upload_coordinates3(self._id, fetch_fields[0], [], **sent)
             except requests.HTTPError as error:
                 older = error.response is not None and error.response.status_code == 400
                 if not (is_patch and older and "not a patch scale" in str(error)):
@@ -3146,10 +3203,22 @@ class Dataset:
         # sample is placed in both layouts at once, and one placed meanwhile would get its 3D place from the layout
         # being replaced, and keep it in the new one. Patch maps aren't placed.
         with _PlacementHold(self.client, self._id, field_name, enabled=not is_patch) as hold:
-            return self._lay_out(field_name, fit_sample_size, method, fetch_fields, is_patch, tqdm, hold, dims)
+            result = self._lay_out(
+                field_name,
+                fit_sample_size,
+                method,
+                fetch_fields,
+                is_patch,
+                tqdm,
+                hold,
+                fits,
+                map_dims,
+            )
+        return {"dims": 3, **result} if dims == 3 else result
 
-    def _lay_out(self, field_name, fit_sample_size, method, fetch_fields, is_patch, tqdm, hold, dims=2):
-        """compute_visualization's fetch, fit, upload and ranking of every vector of the field (or patch tiles)."""
+    def _lay_out(self, field_name, fit_sample_size, method, fetch_fields, is_patch, tqdm, hold, fits, map_dims):
+        """compute_visualization's fetch, fits, uploads and last call for every vector of the field (or patch
+        tiles): ``fits`` as _layout_fits gives them, ``map_dims`` the setting, None where none applies."""
         import numpy as np
 
         suffix = f" ({len(fetch_fields)} tiles)" if is_patch else ""
@@ -3207,7 +3276,7 @@ class Dataset:
         if fit_sample_size in (None, "auto"):
             fit_sample_size = _auto_fit_sample_size(total, all_vectors_np.shape[1])
 
-        # --- Step 2: Reduce to 2D (method-specific) ---
+        # --- Step 2: Reduce (method-specific), once for each layout ---
 
         if method == "tsne":
             # t-SNE has no transform() for new points, so it must embed everything
@@ -3219,16 +3288,21 @@ class Dataset:
                     f"  Note: t-SNE embeds all {total:,} points at once (it can't "
                     f"project new points); this is slow/memory-heavy for large datasets.",
                 )
-            print(f"Running t-SNE on {total:,} vectors...")
-            perplexity = min(30, max(1, total - 1))  # must be < n_samples
-            all_coords_2d = TSNE(n_components=dims, metric='cosine', init='pca', perplexity=perplexity).fit_transform(
-                all_vectors_np,
-            )
-        else:
-            reducer, all_coords_2d = fit_reducer(all_vectors_np, fit_sample_size, method, n_components=dims)
+        places: dict = {}  # dims -> one row of coordinates per point
+        for dims in fits:
+            if method == "tsne":
+                print(f"Running t-SNE on {total:,} vectors...")
+                perplexity = min(30, max(1, total - 1))  # must be < n_samples
+                tsne = TSNE(n_components=dims, metric='cosine', init='pca', perplexity=perplexity)
+                places[dims] = tsne.fit_transform(all_vectors_np)
+            else:
+                _, places[dims] = fit_reducer(all_vectors_np, fit_sample_size, method, n_components=dims)
 
         # Free the full vectors array
         del all_vectors_np
+
+        # A flat map's 2D places are a view of its 3D ones: one view for the whole fit, sent with every upload.
+        flat = {"flat_projection": flat_projection(places[3])} if map_dims == "3d" else {}
 
         # --- Step 3: Upload coordinates via API ---
         # Nothing is written yet, so the old layout is still whole: if the hold on placement lapsed during the fit,
@@ -3237,9 +3311,7 @@ class Dataset:
             hold.ensure_held()
         except RuntimeError as error:
             raise RuntimeError(f"{error}; nothing was uploaded, and the map is unchanged: run it again") from None
-        print(f"Uploading {total:,} {dims}D coordinates...")
         upload_batch = 5000
-        pbar = tqdm(total=total, desc="Uploading") if tqdm else None
 
         # (field, its points) for each upload. Coordinates are keyed by (field, sample_id), so a patch scale's jointly
         # reduced points are grouped by their tile field and uploaded under that tile's own field name.
@@ -3252,106 +3324,157 @@ class Dataset:
                 idx_by_field[all_field_idx[j]].append(j)
             groups = [(fetch_fields[fidx], idxs) for fidx, idxs in idx_by_field.items()]
 
-        if dims == 3:
-            # The map's 3D layout: places for the points that are on the map. Its 2D places and its ranks stay.
-            not_on_map = 0
-            tiles_stored, any_stored = 0, False
+        sent = {} if map_dims is None else {"map_dims": map_dims}
+        layout_ids: dict = {}  # of what this fit stored, for its last call
+        not_on_map = 0
+        any_stored = False
+        for dims in fits:
+            print(f"Uploading {total:,} {dims}D coordinates...")
+            pbar = tqdm(total=total, desc="Uploading") if tqdm else None
+            coords = places[dims]
+            tiles_stored = 0
             try:
                 for fld, idxs in groups:
                     for i in range(0, len(idxs), upload_batch):
-                        batch = [
-                            {
-                                "sample_id": int(all_ids[j]),
-                                "x3": float(all_coords_2d[j][0]),
-                                "y3": float(all_coords_2d[j][1]),
-                                "z3": float(all_coords_2d[j][2]),
-                            }
-                            for j in idxs[i : i + upload_batch]
-                        ]
-                        not_on_map += self.client.upload_coordinates3(self._id, fld, batch, batch_size=len(batch))[
-                            "not_on_map"
-                        ]
+                        if dims == 2:
+                            batch = [
+                                {"sample_id": int(all_ids[j]), "x": float(coords[j][0]), "y": float(coords[j][1])}
+                                for j in idxs[i : i + upload_batch]
+                            ]
+                            answer = self.client.upload_coordinates(
+                                self._id,
+                                fld,
+                                batch,
+                                batch_size=len(batch),
+                                **sent,
+                            )
+                        else:
+                            batch = [
+                                {
+                                    "sample_id": int(all_ids[j]),
+                                    "x3": float(coords[j][0]),
+                                    "y3": float(coords[j][1]),
+                                    "z3": float(coords[j][2]),
+                                }
+                                for j in idxs[i : i + upload_batch]
+                            ]
+                            answer = self.client.upload_coordinates3(
+                                self._id,
+                                fld,
+                                batch,
+                                batch_size=len(batch),
+                                **sent,
+                                **flat,
+                            )
+                            not_on_map += answer["not_on_map"]
                         any_stored = True
                         if pbar:
                             pbar.update(len(batch))
                     tiles_stored += 1
             except Exception as error:
-                if not (is_patch and any_stored):
+                if not any_stored or (map_dims is None and not (is_patch and dims == 3)):
                     raise
+                if is_patch:
+                    raise RuntimeError(
+                        f"The 3D layout of '{field_name}' is incomplete: {tiles_stored} of {len(fetch_fields)} tiles "
+                        f"were stored before an upload failed ({error}). "
+                        f"Run compute_visualization('{field_name}', dims=3) again",
+                    ) from error
                 raise RuntimeError(
-                    f"The 3D layout of '{field_name}' is incomplete: {tiles_stored} of {len(fetch_fields)} tiles "
-                    f"were stored before an upload failed ({error}). "
-                    f"Run compute_visualization('{field_name}', dims=3) again",
+                    f"The layout of '{field_name}' is incomplete: an upload failed after an earlier one went through "
+                    f"({error}). Run compute_visualization('{field_name}') again",
                 ) from error
             if pbar:
                 pbar.close()
-            try:
-                hold.ensure_held()
-            except RuntimeError as error:
+            if map_dims is None:
+                continue
+            if dims == 2:
+                layout_ids["layout_id"] = answer["layout_id"]
+            else:
+                layout_ids["layout3_id"] = answer["layout3_id"]
+                if answer["flat"]:  # the upload wrote 2D places too
+                    layout_ids["layout_id"] = answer["layout_id"]
+
+        try:
+            hold.ensure_held()
+        except RuntimeError as error:
+            if 2 in fits:
+                message = (
+                    f"{error} while the coordinates were uploaded: samples placed then may sit where the old layout "
+                    f"had their neighbours. Run compute_visualization('{field_name}') again to lay them out"
+                )
+            else:
                 message = (
                     f"{error} while the 3D places were uploaded: samples placed then may sit where the old 3D "
                     f"layout had their neighbours. Run compute_visualization('{field_name}', dims=3) again"
                 )
-                print(f"  Warning: {message}")
-                warnings.warn(message, stacklevel=3)
-            if not_on_map:
-                counted = "points" if is_patch else "samples"
-                print(f"  {not_on_map:,} {counted} are not on the map and have no 3D place: lay the map out first.")
-            print(f"Done! A 3D layout of {total - not_on_map:,} points.")
-            return {
-                "dims": 3,
-                "total_embeddings": total,
-                "reduced": total - not_on_map,
-                "not_on_map": not_on_map,
-                "fit_sample_size": total if method == "tsne" or fit_sample_size == -1 else min(total, fit_sample_size),
-            }
-
-        for fld, idxs in groups:
-            for i in range(0, len(idxs), upload_batch):
-                batch = [
-                    {"sample_id": int(all_ids[j]), "x": float(all_coords_2d[j][0]), "y": float(all_coords_2d[j][1])}
-                    for j in idxs[i : i + upload_batch]
-                ]
-                self.client.upload_coordinates(self._id, fld, batch, batch_size=len(batch))
-                if pbar:
-                    pbar.update(len(batch))
-
-        if pbar:
-            pbar.close()
-
-        # Precompute the even-coverage scatter sample-priority (viz_cell_rank) so the visualization
-        # query is an index range scan instead of a per-request grid window-sort. full=True re-ranks
-        # all points for this fresh projection. A patch-scale reduce spans many tile fields with no
-        # single field to rank (the patch scatter uses the grid sampler), so skip it for patches.
-        try:
-            hold.ensure_held()
-        except RuntimeError as error:
-            message = (
-                f"{error} while the coordinates were uploaded: samples placed then may sit where the old layout "
-                f"had their neighbours. Run compute_visualization('{field_name}') again to lay them out"
-            )
             print(f"  Warning: {message}")
             warnings.warn(message, stacklevel=3)
-        ranked = True
-        if not is_patch:
-            try:
-                print("Computing scatter sample-priority (viz_cell_rank)...")
-                self.client.recompute_viz_rank(self._id, field_name, full=True)
-            except Exception as e:
-                ranked = False
-                print(
-                    f"  Warning: ranking the map failed ({e}); the coordinates are saved, but the Embeddings "
-                    f"panel does not list '{field_name}' until ranking succeeds. Retry without re-fitting: "
-                    f"client.recompute_viz_rank({self._id}, {field_name!r}, full=True)",
-                )
 
-        print(f"Done! {total:,} embeddings reduced.")
-        return {
+        # --- Step 4: Finish ---
+        # The ranking precomputes the even-coverage scatter sample-priority (viz_cell_rank) so the visualization
+        # query is an index range scan instead of a per-request grid window-sort.
+        ranked = None  # None: nothing to rank
+        retry = f"client.recompute_viz_rank({self._id}, {field_name!r}, full=True)"
+        if map_dims is not None:
+            # The fit's last call: the server drops what the setting does not keep, and ranks the map.
+            try:
+                last = self.client.layout_complete(self._id, field_name, map_dims, **layout_ids)
+            except Exception as error:
+                if _refusal_code(error) == "map_dims_changed":
+                    # That call would be refused for good: the places are stored under the setting that was.
+                    raise RuntimeError(
+                        f"The layout of '{field_name}' is incomplete: its places were uploaded, but the dataset's "
+                        f"layouts setting was changed before the fit ended ({error}). "
+                        f"Run compute_visualization('{field_name}') again: it follows the setting as it is now",
+                    ) from error
+                again = ", ".join(f"{name}={value!r}" for name, value in layout_ids.items())
+                raise RuntimeError(
+                    f"The layout of '{field_name}' is incomplete: its places were uploaded, but the fit's last call "
+                    f"failed ({error}). Make that call again, without fitting: "
+                    f"client.layout_complete({self._id}, {field_name!r}, {map_dims!r}, {again})",
+                ) from error
+            ranked = last["ranked"]
+            if last["reason"]:
+                # The server gives a reason only where there is something to read: the drop held back because
+                # another fit stored a layout meanwhile, or the rank failed.
+                message = f"The fit of '{field_name}' is stored, but: {last['reason']}"
+                if ranked is False:
+                    message += f". From the SDK: {retry}"
+                print(f"  Warning: {message}")
+                warnings.warn(message, stacklevel=3)
+        elif 2 in fits:
+            # full=True re-ranks all points for this fresh projection. A patch-scale reduce spans many tile fields
+            # with no single field to rank (the patch scatter uses the grid sampler), so skip it for patches.
+            ranked = True
+            if not is_patch:
+                try:
+                    print("Computing scatter sample-priority (viz_cell_rank)...")
+                    self.client.recompute_viz_rank(self._id, field_name, full=True)
+                except Exception as e:
+                    ranked = False
+                    print(
+                        f"  Warning: ranking the map failed ({e}); the coordinates are saved, but the Embeddings "
+                        f"panel does not list '{field_name}' until ranking succeeds. Retry without re-fitting: {retry}",
+                    )
+
+        if not_on_map:
+            counted = "points" if is_patch else "samples"
+            print(f"  {not_on_map:,} {counted} are not on the map and have no 3D place: lay the map out first.")
+        reduced = total - not_on_map if fits == [3] else total
+        print(f"Done! A 3D layout of {reduced:,} points." if fits == [3] else f"Done! {total:,} embeddings reduced.")
+        result = {
             "total_embeddings": total,
-            "reduced": total,
+            "reduced": reduced,
             "fit_sample_size": total if method == "tsne" or fit_sample_size == -1 else min(total, fit_sample_size),
-            "ranked": ranked,
         }
+        if fits == [3] and map_dims != "3d":  # under '3d' a place puts its sample on the map: none is left off
+            result["not_on_map"] = not_on_map
+        if ranked is not None:
+            result["ranked"] = ranked
+        if map_dims is not None:
+            result["layouts"] = [f"{dims}d" for dims in fits]
+        return result
 
     def embedding_fields(self, include_patch=False):
         """List this dataset's embedding field names.

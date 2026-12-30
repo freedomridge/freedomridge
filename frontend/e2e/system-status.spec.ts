@@ -259,7 +259,13 @@ test.describe('as an admin', () => {
     });
 
     test('Settings → System status shows the disk, database, cache disk and server', async ({ page }) => {
+        // What the page shows is compared with the answer it was given, not with one asked for later: a slot's heartbeat
+        // may come or lapse in between. The low-disk banner asks the same address, so its answer is waited for first.
+        const answered = () => page.waitForResponse(response => new URL(response.url()).pathname === '/api/admin/status');
+        const banner = answered();
         await page.goto('/settings');
+        await banner;
+        const given = answered();
         await page.getByTestId('settings-system-status').click();
         await expect(page).toHaveURL(/\/settings\/status$/);
 
@@ -274,7 +280,7 @@ test.describe('as an admin', () => {
         await expect(page.getByTestId('status-backups-badge')).toHaveText(/^(OK|OVERDUE|FAILED|NO BACKUP|CAN'T READ|NOT SET UP)$/);
         await expect(page.getByTestId('status-cache-disk').first()).toContainText('S3 image cache');
         await expect(page.getByTestId('status-server')).toContainText(/Version \d+\.\d+\.\d+/);
-        const actual = await (await page.request.get('/api/admin/status')).json();
+        const actual = await (await given).json();
         await expect(page.getByTestId('status-workers')).toContainText(`${actual.workers.server.online} server execution slots online`);
     });
 

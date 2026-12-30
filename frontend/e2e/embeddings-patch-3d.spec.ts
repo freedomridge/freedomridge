@@ -437,6 +437,49 @@ test('a patch map in the compact form is coloured by tile position and by a fiel
     expect(values.every(one => new URL(one.url).searchParams.get('tile_column') === 'true')).toBe(true);
 });
 
+// The legend lies over a corner of the map. It folds down to its heading, which names the field, and the points
+// keep their colours; the choice is kept, so nobody folds it again for each field, each view or each visit.
+test('the legend folds down to its heading and opens again: the points stay coloured, and the choice is kept', async ({ page }) => {
+    const canvas = await openMap(page);
+    await colourSelect(page).selectOption('batch');
+    const legend = page.getByTestId('embeddings-legend');
+    const toggle = page.getByTestId('embeddings-legend-toggle');
+    const entries = legend.locator('div.rounded-full + span[title]');
+    await expect(entries).toHaveText(['first', 'new']);
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(toggle).toContainText('batch');
+
+    // Folded, with the keyboard: the heading stays, the entries go.
+    await toggle.focus();
+    await page.keyboard.press('Enter');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(toggle).toContainText('batch');
+    await expect(entries).toHaveCount(0);
+    // The points are coloured as before (the folded box is hidden for the look: it still lies over a corner).
+    await legend.evaluate(box => { (box as HTMLElement).style.visibility = 'hidden'; });
+    await expectColoured(page, canvas, () => screen2(page, canvas, POINTS), POINTS, batchColour);
+
+    // It stays folded for another field and in the 3D view,
+    await colourSelect(page).selectOption('patch_position');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(toggle).toContainText('patch_position');
+    await page.getByTestId('embeddings-view-3d').click();
+    const view = await view3(page, canvas);
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expectColoured(page, canvas, () => view.screen(PLACED), PLACED, positionColour);
+    // and when the page is loaded again (a load starts on the dataset's first field: the scale is chosen anew).
+    await openMap(page);
+    await colourSelect(page).selectOption('batch');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(toggle).toContainText('batch');
+    await expect(entries).toHaveCount(0);
+
+    // Opened again with a click: the entries are back.
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(entries).toHaveText(['first', 'new']);
+});
+
 // Rules 2 and 3 (and 7, 8 on a JSON answer).
 test('a patch map answered in JSON has the same points, tiles, places and legend', async ({ page }) => {
     await page.route(QUERY, async route => {
@@ -511,6 +554,41 @@ test('lassos on the 3D view of a patch map select tiles, each one narrowing to t
     await expect(selectedText(page)).toHaveText(`${samplesOf(afterSecond)} selected · 2 lassos`);
     await view.settle();
     await expectMarks(page, canvas, () => view.screen(PLACED), PLACED, afterSecond);
+});
+
+// As on a whole-image map (embeddings-3d.spec.ts): a lasso that takes nothing is not a cut that stays.
+test('a lasso on the 3D view of a patch map that takes no tile ends the selection, its lassos and its tiles', async ({ page }) => {
+    const canvas = await openMap(page);
+    await page.getByTestId('embeddings-view-3d').click();
+    const view = await view3(page, canvas);
+    const chip = page.getByTestId('embeddings-selected-count');
+    // A lasso in a corner of the canvas, where no tile is drawn.
+    const lassoBesideTheCloud = async () => {
+        await view.settle();
+        expect(view.screen(PLACED).every(([x, y]) => x > 48 || y > 48), 'a tile is drawn in the corner').toBe(true);
+        await drawLasso(page, canvas, [4, 4, 36, 36]);
+    };
+
+    // As the first lasso: nothing is selected, and the next lasso is not cut by it.
+    await lassoBesideTheCloud();
+    await expect(chip).toHaveCount(0);
+    const first = await view.lasso(PLACED, 0, 8);
+    const afterFirst = insideAll([first], PLACED);
+    expect(afterFirst.length).toBe(8);
+    await expectTiles(page, afterFirst);
+    await expect(selectedText(page)).toHaveText(`${samplesOf(afterFirst)} selected`);
+    // After one that selected: no tile is inside both, so the selection ends: in the grid, and in the map's marks.
+    await lassoBesideTheCloud();
+    await expect(chip).toHaveCount(0);
+    await expectTiles(page, []);
+    await view.settle();
+    await expectPlain(page, canvas, () => view.screen(PLACED));
+    // And both lassos went with it: the next one takes the tiles of its own outline.
+    const next = await view.lasso(PLACED, 1, 8);
+    const afterNext = insideAll([next], PLACED);
+    expect(afterNext.length).toBe(8);
+    await expectTiles(page, afterNext);
+    await expect(selectedText(page)).toHaveText(`${samplesOf(afterNext)} selected`);
 });
 
 // The default layout with a Sparse Sample panel beside it, a way to replace the page's selection from outside the map.

@@ -1286,7 +1286,9 @@ def test_pin_a_drop_held_past_the_lock_timeout_goes_to_the_queue_as_today(spec_d
             report('pin: lock timeout', attempt=attempt, seconds=round(seconds, 2), state=job['state'], delay=delay)
             assert job['error']['type'] == 'LockNotAvailableError', job['error']
             assert 'lock timeout' in job['error']['message'], job['error']
-            assert 4.9 <= seconds < 9.9, f'rule 8: one 5 s lock timeout per attempt, and no read again; {seconds:.1f} s'
+            assert seconds >= 4.9, f'rule 8: one 5 s lock timeout per attempt; {seconds:.1f} s'
+            listings = running.observed.listings  # counted, not timed: a second read would wait a second timeout
+            assert listings == 1, f'rule 8: no read again inside the job; {listings} listings were sent'
             assert job['failures'] == attempt and job['attempt'] == attempt, (job['failures'], job['attempt'])
             state = await panel(spec, None)
             if attempt < 3:

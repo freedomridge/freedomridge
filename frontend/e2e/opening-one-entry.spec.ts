@@ -24,10 +24,10 @@ const INTERNALS = {
     saveDelayMs: 300,
     // FilterContext.tsx: the history timer (write()), armed by the same renders.
     historyDelayMs: 400,
-    // Which timers are the mount's: every 300 or 400 ms timer armed from this long before the page's first entry write
-    // (the save effect arms its timer just before the mount's write, the history effect just after; under Strict Mode
-    // both are cleared and armed again after it) until the opening is decided.
-    mountWindowMs: 50,
+    // Which timers are the mount's: every 300 or 400 ms timer armed since the visit began and still armed at the page's
+    // first entry write (the save effect arms its timer just before the mount's write, the history effect just after;
+    // under Strict Mode both are cleared and armed again after it), and every one armed from there until the opening is
+    // decided. However long the page takes between the two effects, the save timer is among them.
     // What tells the save timer from any other: its run saves the dataset's filters under this key and the dataset's id.
     savedFiltersPrefix: 'fridge-filters-',
     // The key only the decision reads, for each kind of opening. Its first read is in the task that decides the opening.
@@ -59,7 +59,6 @@ interface Setup {
     foreign: Record<string, unknown> | null;
     saveDelayMs: number;
     historyDelayMs: number;
-    mountWindowMs: number;
     savedFiltersPrefix: string;
 }
 
@@ -298,7 +297,7 @@ function recorder(setup: Setup) {
             // The mount's entry: the page's timers armed just before it are the mount's too.
             v.mountAt = write.t;
             v.mountEntry = write.entry;
-            for (const t of all) if (!t.adopted && t.state === 'armed' && write.t - t.armedAt <= setup.mountWindowMs) adopt(t);
+            for (const t of all) if (!t.adopted && t.state === 'armed' && t.armedAt >= v.at) adopt(t);
             if (setup.foreign !== null) {
                 const keys = setup.foreign;
                 nativeMicrotask(() => {
@@ -436,12 +435,11 @@ interface Spec {
 }
 const spec = (page: Page) => page.evaluate(() => (window as unknown as { __g27spec: Spec }).__g27spec.record());
 
-async function install(page: Page, setup: Omit<Setup, 'saveDelayMs' | 'historyDelayMs' | 'mountWindowMs' | 'savedFiltersPrefix'>) {
+async function install(page: Page, setup: Omit<Setup, 'saveDelayMs' | 'historyDelayMs' | 'savedFiltersPrefix'>) {
     await page.addInitScript(recorder, {
         ...setup,
         saveDelayMs: INTERNALS.saveDelayMs,
         historyDelayMs: INTERNALS.historyDelayMs,
-        mountWindowMs: INTERNALS.mountWindowMs,
         savedFiltersPrefix: INTERNALS.savedFiltersPrefix,
     });
 }
@@ -479,9 +477,8 @@ function precondition(rec: OpeningRecord, kind: Kind): { met: boolean; why: stri
     if (!rec.timers.length) {
         return {
             met: false,
-            why: `no ${INTERNALS.saveDelayMs} or ${INTERNALS.historyDelayMs} ms timer was armed within ${INTERNALS.mountWindowMs} ms of the `
-                + 'mount\'s entry write: the two delays (INTERNALS.saveDelayMs, historyDelayMs) or which timers are the mount\'s '
-                + '(INTERNALS.mountWindowMs) moved',
+            why: `no ${INTERNALS.saveDelayMs} or ${INTERNALS.historyDelayMs} ms timer was armed at the mount's entry write or after `
+                + 'it: the two delays (INTERNALS.saveDelayMs, historyDelayMs) or which timers are the mount\'s moved',
         };
     }
     if (rec.decisionAt === null) {
@@ -687,7 +684,7 @@ test.describe('one opening of a dataset makes one history entry', () => {
         } catch {
             const rec = await spec(page).catch(() => null);
             throw new Error(`precondition: the page's save timer, armed with its mount, never came due while the link waited: the delays `
-                + `(INTERNALS.saveDelayMs) or which timers are the mount's (INTERNALS.mountWindowMs) moved\n${rec ? told(rec) : ''}`);
+                + `(INTERNALS.saveDelayMs) or which timers are the mount's moved\n${rec ? told(rec) : ''}`);
         } finally {
             held.release();
         }

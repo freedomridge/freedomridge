@@ -110,7 +110,8 @@ so unknown-type widening uses the same lock order across ingest and PATCH.
 Writers pre-lock all affected existing cache rows, including derived labels, in field-name
 order before changing any cache row. Missing parent-field caches receive an explicitly
 unmeasured placeholder, so a concurrent refresh cannot miss an invalidation just because no
-cache row existed. Bulk metadata writers first lock their target samples in ID order; heap
+cache row existed; it is marked as counted by nobody ("A list is never said complete while it is
+not", below). Bulk metadata writers first lock their target samples in ID order; heap
 tuple movement by PATCH cannot change that order. Bulk uniform updates bind one patch for the ID set, not a
 copy per sample; annotation ingest merges only effective written labels and never recounts
 the source dataset.
@@ -155,9 +156,12 @@ presented as an authoritative "no matches" result.
 
 Incremental statistics merge bounded new values without discarding existing completeness
 proofs. Writers invalidate changed keys atomically; a missing cache is not proof of an empty
-field. Scalar previews use a 100-value cap, tags/labels/native arrays 200, with cap-plus-one
-queries detecting overflow. Numeric enums preserve PostgreSQL's JSONB text representation,
-so displayed choices use the same equality representation as filtering.
+field. Uploads and a mirror's sync merge the values they bring instead, in their own transaction: the
+sync reads them with the statistics' own statement (`statistics_measure.MEASURE_SQL`, in
+`follower_sync.join_kept_lists`), rewrites every row it brings a value for unless its list is complete
+and has them all, and leaves a row without a list without one. Scalar previews use a 100-value cap,
+tags/labels/native arrays 200, with cap-plus-one queries detecting overflow. Numeric enums preserve
+PostgreSQL's JSONB text representation, so displayed choices use the same equality representation as filtering.
 Promoted numeric choices retain index-based numeric equality across grid, scatter, lasso,
 similarity search and filtered facets, and the same matching (a numeric string compares as a
 number) in hash duplicates, sampling, bulk jobs, mirror tag forwarding and version queries, which
@@ -165,13 +169,56 @@ read the promoted fields from the dataset's array context. The existing 300 ms a
 superseded requests are aborted, and filter changes restart rather than strand the search.
 
 Cold label/array caches use optimistic publication. A missing row is first committed under
-a try-only exclusive lifecycle gate; when busy, the read returns an explicitly incomplete
+a try-only exclusive lifecycle gate, and a row marked as counted by nobody is read under it; when
+busy, the read returns an explicitly incomplete
 preview without writing a placeholder. The subsequent scan holds no row or lifecycle lock.
 Publication uses a try-only shared gate and checks that the cache row's PostgreSQL MVCC identity (`xmin`) is unchanged.
 A concurrent write or delete makes publication fail safely and the response incomplete;
 there is no full-scan retry, monotonic checkpoint, audit log, or history table. A measured type
 mismatch is not pending: incompatible bounds are hidden until an explicit type correction
 or compatible measurements exist. Native arrays are never pending merely for lacking cache.
+
+### A list is never said complete while it is not
+
+A field's row in `dataset_field_stats` is where a write that brings values meets whoever counts the
+field: a statistics run, or a page opened on a list that is not counted. The write joins its values to
+the list in its own transaction, holding the row; the run waits for the row for a moment (the 100 ms its
+transaction waits for any lock), and comes back later when it is still held. Where there is no row they
+would not meet, and a run could publish as complete a list that lacks what an open upload is about to
+commit. So:
+
+- **A dataset's first rows are made with it.** The transaction that creates a dataset through the API
+  makes the rows of the lists every dataset has, its tags, its media types and the overlay records: empty
+  and complete, which they are, and no write can be open. The first upload joins its values, so these are
+  right and complete at its commit. A mirror's dataset is made without them, and one from before this
+  rule may lack some: those get their first rows by the rules below.
+- **A list to be counted anew is emptied, and its row stays.** An update-mode upload, an edit of a
+  sample's tags, a bulk removal of tags, a revert, a type change, and a rename or clone (for the label
+  list of the field written to) leave the row without a list, not complete. A row is deleted only where
+  its field goes (a clear, the field a rename takes away), or where the field's next row is again a
+  first one.
+- **A write that meets an emptied row leaves it without a list**, since its own values are not the
+  field's, **and writes the row all the same.** A page's count goes by the row's `xmin`: one that
+  measured before that write finds the row changed, and publishes nothing.
+- **A first count says "complete" only with the lifecycle gate held alone.** Every write holds the gate
+  shared from its first statement to its commit, so with the gate held alone no write is open. The same
+  goes for a row that a write made for a field that was there before (a sample's edit, a bulk job, an
+  upload): another write, open since before that row, may have looked for it and found none. Such a row is
+  marked by `sample_count` NULL, which every reader of that column bears. A run and an opened page only
+  *try* the gate. Busy, the page answers its own reading as not complete and keeps nothing; the run counts
+  the field all the same, so that its range shows, in a marked row whose list is not complete; and one
+  more run follows by itself ([Jobs](JOBS.md#incremental-statistics)). Until then the assistant calls that
+  field not up to date, and no other for it.
+- **A run writes over a row only after it has read and locked it**; one it found missing it only adds.
+- **An overlay record** (`__detection_fields__` and the others) has no "not complete": whatever list it
+  holds is believed. It is first kept only with the gate held alone, and whole at that moment: what was
+  written since the samples were read is read as well, or no record is kept
+  ([Overlay discovery caches](JOBS.md#overlay-discovery-caches)).
+
+What this does not do: a delete leaves the values of `media_type` and of the list fields that no sample
+has any more in their lists until the next run; an emptied list is not complete again while uploads go
+on without a pause, since something always waits to be counted; and a page that was opened on a list
+that is not complete keeps its search box until it asks again.
 
 The statistics job measures bounded blocks and combines cached summaries in bounded pages,
 without holding publication locks during sample scans. A saved MVCC transaction snapshot

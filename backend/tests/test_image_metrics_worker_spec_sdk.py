@@ -15,6 +15,7 @@ map re-fit.
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -26,6 +27,7 @@ from pydantic import BaseModel, Field
 
 from backend import image_metrics
 from backend.tests import image_metrics_seams as seams
+from backend.tests import image_metrics_worker_spec_helpers as helpers
 from backend.tests import test_image_metrics_spec as spec
 from backend.tests.image_metrics_corpus import corpus
 from backend.tests.image_metrics_worker_spec_faults import (
@@ -280,19 +282,50 @@ def test_t22_a_link_answered_404_is_missing_any_403_refused_and_a_token_expired_
     regions_world(scenario)
 
 
+class MovedOn:
+    """The clock of the worker and of the test's helpers: the machine's own, moved on by `by` seconds."""
+
+    def __init__(self) -> None:
+        self.by = 0.0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.by
+
+
+class FirstReadIsLong(LinkStore):
+    """Its first answer comes 36 seconds late on `clock` (`delay` on the machine's: the others get their links in it).
+    Until a host's first answer the worker reads nothing else there, so the clock moves while no link lies between the
+    worker's look at its age and its use."""
+
+    clock: MovedOn
+
+    def answer(self, url: str) -> tuple[int, bytes, Optional[str]]:
+        answered = super().answer(url)
+        self.delay, self.clock.by = 0.0, 36.0
+        return answered
+
+
 def test_t22_a_link_past_half_its_life_is_never_used_the_worker_asks_again(regions_world):
-    """T22 (rule 8.4): links live 2 seconds (LINK_SECONDS); every read by link takes 1.2 seconds; the unit has more
-    samples than a machine reads at once, so later reads come after their first links are past half their life. The
-    worker never sends a link more than half its seconds after it got it (so never one past its expiry) and asks
-    again for the ones it has not used in time; every sample is computed."""
+    """T22 (rule 8.4): links live 60 seconds (LINK_SECONDS); the first read by link takes 36 seconds of the worker's
+    clock, while the others wait for it; the unit has more samples than a machine reads at once, so later reads come
+    after their first links are past half their life. The worker never sends a link more than half its seconds after it
+    got it (so never one past its expiry) and asks again for the ones it has not used in time; every sample is
+    computed."""
 
     async def scenario(r: Regions) -> None:
         models_dir(r)
-        r.monkeypatch.setattr(image_metrics, 'LINK_SECONDS', 2)
+        r.monkeypatch.setattr(image_metrics, 'LINK_SECONDS', 60)
+        clock = MovedOn()
+        r.monkeypatch.setattr(helpers, 'time', clock)
+        r.monkeypatch.setattr(worker_module(), 'time', clock)
         keys = [f'half{index}.png' for index in range(4 * (os.cpu_count() or 1) + 8)]
         objects = objects_of(keys)
         await signing_store(r, BUCKET, objects)
-        links = LinkStore(BUCKET, objects, SECRET, delay=1.2)
+        links = FirstReadIsLong(BUCKET, objects, SECRET, delay=1.2)
+        links.clock = clock
         f = await object_farm(r, BUCKET, keys)
         state, run = await worker_run(r, f.dataset_id, stores={OBJECTS_HOST: links})
         assert state == 'succeeded'
@@ -308,7 +341,7 @@ def test_t22_a_link_past_half_its_life_is_never_used_the_worker_asks_again(regio
             before = [(received, seconds) for received, seconds in given.get(url, []) if received <= used]
             assert before, ('a link read before it was given', url)
             received, seconds = max(before)
-            assert used - received <= seconds / 2 + 0.3, (used - received, seconds, url)
+            assert used - received <= seconds / 2, (used - received, seconds, url)
         asked = [json.loads(call.sent)['ids'] for call in run.transport.of('/links')]
         assert sum(len(ids) for ids in asked) > len(keys), 'no link was asked for again'
         all_answered_by_the_worker(run.transport, list(f.ids.values()))

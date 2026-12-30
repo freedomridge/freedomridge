@@ -19,6 +19,11 @@ import {
     type RegionCut, type ScatterCamera,
 } from '@/lib/scatter-camera';
 import { goesAround, insideOutline } from '@/lib/lasso-outline';
+import {
+    ALLOW_3D_BUTTON, ALLOW_3D_BY_MANAGER, ALLOW_3D_SENTENCE, FITTING_3D, MAP_DIMS_CHANGING, NOT_MADE_3D, WITH_THE_SDK,
+    fitCell, flatViewLabel, has2dLassoOn, missing3Title, openingView, secondFitFailed, type State,
+} from '@/lib/map-layouts';
+import { useChangeMapDims } from '@/hooks/useChangeMapDims';
 
 interface Props {
     datasetId: number;
@@ -41,6 +46,7 @@ interface Props {
     onPatchSelection?: (patches: Map<number, Array<{ row: number; col: number; scale: string }>>, followsUp?: boolean) => void;
     onPatchSelectionEnd?: () => void;  // the selection the patches above belong to has ended
     level?: AccessLevel | null;  // the user's level in the dataset: running the reduction takes edit
+    dataset?: Dataset;  // its layouts setting and whether it is a mirror: nothing about fitting is offered before it
 }
 
 const NO_PATCH_KEYS: ReadonlySet<string> = new Set();
@@ -68,7 +74,7 @@ function tilesBySample(keys: Iterable<string>) {
     return tiles;
 }
 
-export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, filters, hasObjects = false, highlightedIds = [], patchHighlightKeys, onPatchSelection, onPatchSelectionEnd, level = null }: Props) {
+export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, filters, hasObjects = false, highlightedIds = [], patchHighlightKeys, onPatchSelection, onPatchSelectionEnd, level = null, dataset }: Props) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
     // The lasso outline lives on its own canvas above the points, so drawing it never repaints them.
     const overlayRef = useRef<HTMLCanvasElement>(null);
@@ -120,6 +126,18 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         }
     });
 
+    // The colour legend folded down to its heading: the person's choice, kept for every dataset, field and view.
+    // Without storage it starts open and is not kept; it still folds.
+    const legendKey = `fridge:embeddingsLegendFolded:${user?.id ?? 'anon'}`;
+    const [legendFolded, setLegendFolded] = useState<boolean>(() => {
+        if (typeof window === 'undefined') return false;
+        try { return localStorage.getItem(legendKey) === '1'; } catch { return false; }
+    });
+    const foldLegend = (folded: boolean) => {
+        setLegendFolded(folded);
+        try { localStorage.setItem(legendKey, folded ? '1' : '0'); } catch { /* ignore */ }
+    };
+
     const [samplePickerOpen, setSamplePickerOpen] = useState(false);
     const samplePickerRef = useRef<HTMLDivElement>(null);
 
@@ -133,7 +151,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     // their 3D places (a map nobody looks at in 3D is not asked for them). `space` is set while the camera draws: on
     // the points' way between the two views (blend between 0 and 1) and in 3D (blend 1). spaceRef is the same value
     // for what must read it without being run again by it (the flight, the wheel).
-    const [view, setView] = useState<'2d' | '3d'>('2d');
+    const [view, setView] = useState<'2d' | '3d' | null>(null);  // null: nobody has chosen a view yet
     const [with3d, setWith3d] = useState(false);
     const [space, setSpace] = useState<{ camera: ScatterCamera; blend: number } | null>(null);
     const spaceRef = useRef<{ camera: ScatterCamera; blend: number } | null>(null);
@@ -174,6 +192,11 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const [picked, setPicked] = useState<{ keys: ReadonlySet<string>; ids: number[]; field: string } | null>(null);
     const selectedPatchKeys = picked && picked.ids === selectedIds && picked.field === embeddingField ? picked.keys : NO_PATCH_KEYS;
     const isPatchField = isPatchScale(embeddingField);
+    // The view while nobody has chosen one: a flat map opens in 3D, unless the filter holds a 2D lasso on it. Known
+    // from the dataset's answer, before the map is asked for, so its points are asked with their 3D places at once.
+    // A choice then holds for as long as the panel is open, also when another field is chosen.
+    const flatHere = !!dataset && !dataset.mirror && !isPatchField && !!dataset.flat_maps?.includes(embeddingField);
+    const wantedView = view ?? openingView(flatHere, has2dLassoOn(filters, embeddingField));
     const handTiles = useCallback((keys: ReadonlySet<string>, ids: number[], followsUp = false) => {
         setPicked({ keys, ids, field: embeddingField });
         onPatchSelection?.(tilesBySample(keys), followsUp);
@@ -203,38 +226,65 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const queryClient = useQueryClient();
     const [reducing, setReducing] = useState(false);
     const [reduceError, setReduceError] = useState<string | null>(null);
-    const runReduction = useCallback(async () => {
+    // "Make 3D layout": the server's fit of a map's 3D layout. The server refuses a map too large for it and names the
+    // SDK call that does it: shown as it says it.
+    // Both are kept with the field they are about: another field chosen meanwhile shows neither as its own.
+    const [making3d, setMaking3d] = useState<string | null>(null);
+    const [make3dError, setMake3dError] = useState<{ field: string; message: string } | null>(null);
+    // The field whose 3D layout is being fitted after its 2D map, both from the one click under 'both'.
+    const [secondFit, setSecondFit] = useState<string | null>(null);
+    // The field whose second fit failed: said in the first row while its 2D map is shown, where the 3D view's button
+    // and the failure under it are not on screen; until the field's next fit, or until the 3D view was opened.
+    const [notMade3d, setNotMade3d] = useState<string | null>(null);
+    // What a stored fit says it left undone, until the next fit.
+    const [fitWarning, setFitWarning] = useState<{ field: string; message: string } | null>(null);
+    // One request of the server's fit. After it the map and the dataset (what a next fit removes) are asked anew:
+    // `drawn` settles when the map has come.
+    const fit = useCallback(async (field: string, dims: 2 | 3 | null) => {
+        setFitWarning(null);
+        setNotMade3d(was => (was === field ? null : was));
+        const { warning } = await reduceEmbeddings(datasetId, field, dims ?? undefined);
+        if (warning) setFitWarning({ field, message: warning });
+        void queryClient.invalidateQueries({ queryKey: ['dataset', datasetId] });
+        return { drawn: queryClient.invalidateQueries({ queryKey: ['embeddings', datasetId] }) };
+    }, [datasetId, queryClient]);
+    // A fit asked for from the 3D view, or the second one of a field with no map.
+    const make3dLayout = useCallback(async (field: string, dims: 2 | 3 | null, failed = (message: string) => message) => {
+        setMaking3d(field);
+        setMake3dError(null);
+        try {
+            await (await fit(field, dims)).drawn;
+            return true;
+        } catch (e) {
+            setMake3dError({ field, message: failed(e instanceof Error ? e.message : String(e)) });
+            return false;
+        } finally {
+            setMaking3d(null);
+        }
+    }, [fit]);
+    // The fit of a field with no map: one request, or under 'both' the 2D layout's and then the 3D layout's.
+    const runReduction = useCallback(async ([first, second]: Array<2 | 3 | null>) => {
+        const field = embeddingField;
         setReducing(true);
         setReduceError(null);
         try {
-            await reduceEmbeddings(datasetId, embeddingField);
-            await queryClient.invalidateQueries({ queryKey: ['embeddings', datasetId] });
+            const { drawn } = await fit(field, first);
+            if (second) {
+                setSecondFit(field);
+                const made = await make3dLayout(field, second, secondFitFailed);
+                setSecondFit(null);
+                if (!made) setNotMade3d(field);
+            }
+            await drawn;
         } catch (e) {
             // The 413 detail names the SDK fallback (compute_visualization) — show it verbatim.
             setReduceError(e instanceof Error ? e.message : String(e));
         } finally {
             setReducing(false);
         }
-    }, [datasetId, embeddingField, queryClient]);
-
-    // "Make 3D layout": the same server fit in three dimensions, for a map that has none. The server refuses a map too
-    // large for it and names the SDK call that does it: shown as it says it.
-    // Both are kept with the field they are about: another field chosen meanwhile shows neither as its own.
-    const [making3d, setMaking3d] = useState<string | null>(null);
-    const [make3dError, setMake3dError] = useState<{ field: string; message: string } | null>(null);
-    const make3dLayout = useCallback(async () => {
-        const field = embeddingField;
-        setMaking3d(field);
-        setMake3dError(null);
-        try {
-            await reduceEmbeddings(datasetId, field, 3);
-            await queryClient.invalidateQueries({ queryKey: ['embeddings', datasetId] });
-        } catch (e) {
-            setMake3dError({ field, message: e instanceof Error ? e.message : String(e) });
-        } finally {
-            setMaking3d(null);
-        }
-    }, [datasetId, embeddingField, queryClient]);
+    }, [embeddingField, fit, make3dLayout]);
+    // "Allow 3D layouts": the settings group's change of the setting.
+    const allow3d = useChangeMapDims(datasetId);
 
     // Auto-select first field if current selection is invalid
     useEffect(() => {
@@ -256,8 +306,9 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     // an invalid field wastes a request + flashes the empty state before the
     // auto-select effect switches to a real field.
     const mapEnabled = !!datasetId && !!availableFields && availableFields.includes(embeddingField);
-    // The points with their places in the map's 3D layout: once the 3D view was chosen.
-    const ask3d = with3d;
+    // The points with their places in the map's 3D layout: once the 3D view was chosen, or where the map opens in it
+    // (not where the browser gives no WebGL2: the map is then shown in 2D).
+    const ask3d = with3d || (wantedView === '3d' && drawing === 'webgl');
     const askMap = (includeFields: string[] | undefined, asNumbers: boolean) => {
         // Mark this load in-progress; cleared on successful render / normal unmount. A
         // leftover marker on the next mount means the tab crashed mid-load (see init).
@@ -571,7 +622,7 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
     const no3dReason = drawing !== 'webgl'
         ? 'The 3D view needs WebGL2, which this browser does not give this page'
         : undefined;
-    const shownView = view === '3d' && !no3dReason ? '3d' : '2d';
+    const shownView = wantedView === '3d' && !no3dReason ? '3d' : '2d';
     // The loaded points came with their 3D places, and none of them has one: the map has no 3D layout to show, though
     // it may still carry the id of one (every place was lost when the field's vectors were replaced).
     const noPlaces3 = !!basePoints.places3 && !!framed3 && framed3.missing >= points.count;
@@ -1019,6 +1070,14 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
             const on3d = now3 && now3.blend === 1 && framed3 && points.places3 ? { camera: now3.camera, places: points.places3, framed: framed3 } : null;
             // No cut: the outline goes around nothing, which is a Shift+Click (also one that slipped by a pixel).
             const cut = on3d && regionCut(on3d.camera, w, h, sceneFrame(w, h), on3d.framed, selectionPolygon);
+            // The selection ends, and its lassos with it (cuts3: the page's selection is no longer the one they made).
+            const endSelection = () => {
+                onSelection([], null);
+                if (isPatchField) {
+                    setPicked(null);
+                    onPatchSelection?.(new Map());
+                }
+            };
             if (on3d && cut) {
                 // Every point the view draws inside the outline, whatever its depth, and of those only the ones the
                 // lassos before it took too. The same test the server applies to every point of the map
@@ -1034,21 +1093,26 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                 }
                 // On a patch map a sample is in once, however many of its tiles are.
                 const taken = isPatchField ? [...new Set(inside)] : inside;
-                setSelection3({ cuts, ids: taken, field: embeddingField, layout3: mapLayout3 });
-                onSelection(taken);
-                if (isPatchField) handTiles(patchKeys, taken);
-                // A sampled scatter shows some of the map's points: the region itself is the selection then, applied
-                // by the server to all of them, with the 3D layout it was drawn on.
-                if (isSampled) {
-                    onSelection(taken, { field: embeddingField, polygon: [], token: '', total: 0, cuts, layout3Id: mapLayout3 });
-                    if (isPatchField) setAsking({ area: { cuts }, ids: taken, of: readAs });
+                if (taken.length === 0 && !isSampled) {
+                    // Every point of the map is drawn and none is inside this lasso and the ones before it: the
+                    // selection ends as on a Shift+Click, and the next lasso begins anew. Kept, these lassos would
+                    // cut every later one down to nothing as well, and with nothing selected no chip would say that
+                    // they are in force. (On a sampled map the region stays: it may hold points the page was not
+                    // given, and the page's chip for the region says that it is there.)
+                    endSelection();
+                } else {
+                    setSelection3({ cuts, ids: taken, field: embeddingField, layout3: mapLayout3 });
+                    onSelection(taken);
+                    if (isPatchField) handTiles(patchKeys, taken);
+                    // A sampled scatter shows some of the map's points: the region itself is the selection then,
+                    // applied by the server to all of them, with the 3D layout it was drawn on.
+                    if (isSampled) {
+                        onSelection(taken, { field: embeddingField, polygon: [], token: '', total: 0, cuts, layout3Id: mapLayout3 });
+                        if (isPatchField) setAsking({ area: { cuts }, ids: taken, of: readAs });
+                    }
                 }
             } else if (on3d) {
-                onSelection([], null);  // Shift+Click clears the selection and its lassos, as on the 2D map
-                if (isPatchField) {
-                    setPicked(null);
-                    onPatchSelection?.(new Map());
-                }
+                endSelection();  // Shift+Click clears the selection and its lassos, as on the 2D map
             }
             setSelectionPolygon([]);
             setIsDragging(false);
@@ -1168,11 +1232,30 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
         setTransform({ k: 1, x: 0, y: 0 });
     };
     const chooseView = (chosen: '2d' | '3d') => {
-        if (chosen === '3d') setWith3d(true);
+        if (chosen === '3d') {
+            setWith3d(true);
+            setNotMade3d(null);  // the 3D view says it in full, under its button
+        }
         setView(chosen);
     };
     // How many of the points on screen the 3D view leaves out: those with no place in the 3D layout.
     const missing3 = in3d ? framed3.missing : 0;
+    // What the layouts setting, and whether the map is flat, make of fitting it (lib/map-layouts.ts).
+    const state: State | null = dataset
+        ? { mapDims: dataset.map_dims, flat: embeddingsData?.flat === true, outside: isPatchField || !!dataset.mirror }
+        : null;
+    const flatLabel = state && !state.outside && shownView === '2d' && !isPlaceholderData && points.count > 0
+        ? flatViewLabel(state.mapDims, state.flat)
+        : null;
+    const noMapCell = state && fitCell('no-map', state, datasetId, embeddingField);
+    const cell3 = state && fitCell(mapLayout3 ? 'none-placed' : 'no-layout', state, datasetId, embeddingField);
+    // The empty state of a field with vectors and no map, where the reduction is offered.
+    const unreduced = !isLoading && !isFetching && status === 'success' && !!embeddingField && !!availableFields
+        && availableFields.length > 0 && points.count === 0 && !(scatterFilters?.filters && scatterFilters.filters.length > 0);
+    // Under the reduction's button while that is on screen, and over the controls once the map has replaced it.
+    const warningLine = fitWarning?.field === embeddingField && (
+        <div data-testid="embeddings-fit-warning" className="text-xs text-amber-300 whitespace-pre-wrap">{fitWarning.message}</div>
+    );
 
     return (
         <div className="h-full flex flex-col bg-zinc-900">
@@ -1262,6 +1345,12 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                                 </span>
                             )}
                         </div>
+                        {secondFit === embeddingField && (
+                            <span data-testid="embeddings-fitting-3d" className="text-[10px] text-cyan-300">{FITTING_3D}</span>
+                        )}
+                        {notMade3d === embeddingField && shownView === '2d' && make3dError?.field === embeddingField && (
+                            <span data-testid="embeddings-3d-not-made" title={make3dError.message} className="text-[10px] text-amber-300">{NOT_MADE_3D}</span>
+                        )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                         <button
@@ -1295,6 +1384,11 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                             </button>
                         ))}
                     </div>
+                    {flatLabel && (
+                        <span data-testid="embeddings-flat-label" title={flatLabel.title} className="text-[10px] text-cyan-300 whitespace-nowrap">
+                            {flatLabel.text}
+                        </span>
+                    )}
                     {selectedIds.length > 0 && (
                         <button
                             onClick={() => onSelection([], null)}
@@ -1317,11 +1411,11 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                         </span>
                     )}
                     {/* Points with no place in the 3D layout are not drawn in 3D: said, with how many */}
-                    {missing3 > 0 && (
+                    {missing3 > 0 && state && (
                         <span
                             data-testid="embeddings-3d-missing"
                             className="text-[10px] text-amber-400 whitespace-nowrap"
-                            title={`These points reached the map after its 3D layout was made and have no place in it, so they are not drawn in 3D. They are on the 2D map. Fitting the 3D layout again places them: Dataset.from_id(${datasetId}).compute_visualization(field_name="${embeddingField}", dims=3)`}
+                            title={missing3Title(state, datasetId, embeddingField)}
                         >
                             {missing3.toLocaleString()} not in the 3D layout
                         </span>
@@ -1337,12 +1431,13 @@ export function EmbeddingsPanel({ datasetId, schema, onSelection, selectedIds, f
                         </span>
                     )}
                     <span className="flex-1" />
-                    <span data-testid="embeddings-hint" className="text-[10px] text-zinc-600 whitespace-nowrap">
+                    <span data-testid="embeddings-hint" className="text-[10px] text-zinc-600">
                         {in3d
                             ? 'Shift+Drag to lasso, again to narrow • Shift+Click to clear • Scroll to zoom • Drag to turn • Right-drag to move'
                             : 'Shift+Drag to lasso • Scroll to zoom • Drag to pan'}
                     </span>
                 </div>
+                {!unreduced && warningLine}
             </div>
             <div
                 ref={containerRef}
@@ -1461,22 +1556,25 @@ ds.compute_visualization()   # UMAP → this scatter`}</pre>
                                         <span className="font-mono">{embeddingField}</span> has vectors but no 2-D coordinates yet
                                     </div>
                                     {/* The reduce endpoint needs edit in the dataset: below it the button is disabled and says why */}
-                                    <button
-                                        onClick={runReduction}
-                                        disabled={reducing || !!refusal(level, 'edit')}
-                                        title={refusal(level, 'edit')}
-                                        data-testid="embeddings-run-reduction"
-                                        className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
-                                    >
-                                        {reducing ? 'Reducing… (can take minutes)' : 'Run UMAP reduction'}
-                                    </button>
-                                    {reduceError && (
-                                        <div className="text-xs text-red-300 mt-3 whitespace-pre-wrap">{reduceError}</div>
-                                    )}
-                                    <div className="text-xs mt-3">
-                                        Large field? Run it client-side instead:{' '}
-                                        <code className="text-zinc-400">Dataset.from_id({datasetId}).compute_visualization(field_name=&quot;{embeddingField}&quot;)</code>
-                                    </div>
+                                    {noMapCell && (<>
+                                        <button
+                                            onClick={() => runReduction(noMapCell.requests)}
+                                            disabled={reducing || !!refusal(level, 'edit')}
+                                            title={refusal(level, 'edit')}
+                                            data-testid="embeddings-run-reduction"
+                                            className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
+                                        >
+                                            {reducing ? 'Reducing… (can take minutes)' : noMapCell.button}
+                                        </button>
+                                        {reduceError && (
+                                            <div className="text-xs text-red-300 mt-3 whitespace-pre-wrap" data-testid="embeddings-run-reduction-error">{reduceError}</div>
+                                        )}
+                                        {unreduced && warningLine}
+                                        <div className="text-xs mt-3">
+                                            Large field? Run it client-side instead:{' '}
+                                            {noMapCell.sdk.map(call => <code key={call} className="text-zinc-400 break-all">{call}</code>)}
+                                        </div>
+                                    </>)}
                                 </>
                             )}
                         </div>
@@ -1490,55 +1588,72 @@ ds.compute_visualization()   # UMAP → this scatter`}</pre>
                             {/* What is known. No layout named: the map has none. One named and no point shown has a place
                                 in it: only that, as the points shown may be some of the map's (a filter), and the map's
                                 other points may have theirs. Fitting it again then replaces it for every point. */}
-                            {!mapLayout3 ? (
-                                <>
-                                    <div className="text-sm mb-2 text-zinc-400">
-                                        <span className="font-mono">{embeddingField}</span> has no 3D layout yet
-                                    </div>
-                                    <div className="text-xs mb-3">
-                                        A 3D layout is a second layout of the map&apos;s points, fitted in three dimensions. Making it leaves the 2D map as it is.
-                                    </div>
-                                </>
-                            ) : (
-                                <>
-                                    <div className="text-sm mb-2 text-zinc-400">
-                                        None of the points shown has a place in the 3D layout of <span className="font-mono">{embeddingField}</span>
-                                    </div>
-                                    <div className="text-xs mb-3">
-                                        They reached the map after its 3D layout was made, or the layout&apos;s places were lost. Fitting the 3D layout
-                                        again places every point of the map, and replaces the places the others have. The 2D map stays as it is.
-                                    </div>
-                                </>
-                            )}
-                            {/* The server does not fit a patch scale's 3D layout: the SDK does */}
-                            {!isPatchField && (<>
-                                {/* The reduce endpoint needs edit in the dataset: below it the button is disabled and says why */}
-                                <button
-                                    onClick={make3dLayout}
-                                    disabled={making3d !== null || !!refusal(level, 'edit')}
-                                    title={refusal(level, 'edit')}
-                                    data-testid="embeddings-make-3d"
-                                    className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
-                                >
-                                    {making3d === embeddingField ? 'Fitting the 3D layout… (can take minutes)' : mapLayout3 ? 'Make the 3D layout again' : 'Make 3D layout'}
-                                </button>
+                            <div className="text-sm mb-2 text-zinc-400">
+                                {mapLayout3
+                                    ? <>None of the points shown has a place in the 3D layout of <span className="font-mono">{embeddingField}</span></>
+                                    : <><span className="font-mono">{embeddingField}</span> has no 3D layout yet</>}
+                            </div>
+                            {cell3 && (<>
+                                <div className="text-xs mb-3">{cell3.sentence}</div>
+                                {cell3.allow3d && (refusal(level, 'manage')
+                                    ? <div className="text-xs mb-3">{ALLOW_3D_BY_MANAGER}</div>
+                                    : <>
+                                        <div className="text-xs mb-3">{ALLOW_3D_SENTENCE}</div>
+                                        <button
+                                            onClick={() => allow3d.mutate('both')}
+                                            disabled={allow3d.isPending}
+                                            data-testid="embeddings-allow-3d"
+                                            className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
+                                        >
+                                            {ALLOW_3D_BUTTON}
+                                        </button>
+                                    </>)}
+                                {allow3d.isPending && <div className="text-xs mt-3">{MAP_DIMS_CHANGING}</div>}
+                                {allow3d.error && <div role="alert" className="text-xs text-red-300 mt-3">{allow3d.error.message}</div>}
+                                {/* The server does not fit a patch scale's 3D layout: the SDK does */}
+                                {cell3.button && !isPatchField && (
+                                    /* The reduce endpoint needs edit in the dataset: below it the button is disabled and says why */
+                                    <button
+                                        onClick={() => make3dLayout(embeddingField, cell3.requests[0])}
+                                        disabled={making3d !== null || !!refusal(level, 'edit')}
+                                        title={refusal(level, 'edit')}
+                                        data-testid="embeddings-make-3d"
+                                        className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
+                                    >
+                                        {making3d === embeddingField ? FITTING_3D : cell3.button}
+                                    </button>
+                                )}
+                                {/* The second fit of a field with no map, where this view offers no button to carry its words */}
+                                {!cell3.button && making3d === embeddingField && <div className="text-xs mt-3">{FITTING_3D}</div>}
                                 {make3dError?.field === embeddingField && (
                                     <div className="text-xs text-red-300 mt-3 whitespace-pre-wrap" data-testid="embeddings-make-3d-error">{make3dError.message}</div>
                                 )}
+                                <div className="text-xs mt-3">
+                                    {isPatchField ? 'Fit it with the SDK:' : cell3.allow3d ? WITH_THE_SDK : 'Large map? Fit it with the SDK instead:'}{' '}
+                                    {cell3.sdk.map(call => <code key={call} className="block text-zinc-400 break-all">{call}</code>)}
+                                </div>
                             </>)}
-                            <div className="text-xs mt-3">
-                                {isPatchField ? 'Fit it with the SDK:' : 'Large map? Fit it with the SDK instead:'}{' '}
-                                <code className="text-zinc-400">Dataset.from_id({datasetId}).compute_visualization(field_name=&quot;{embeddingField}&quot;, dims=3)</code>
-                            </div>
                         </div>
                     </div>
                 )}
 
                 {/* Legend */}
                 {shownColorField && colorStats && (
-                    <div className="absolute top-4 right-4 bg-zinc-900/90 backdrop-blur-sm border border-zinc-700 rounded-lg p-3 text-xs max-h-64 overflow-y-auto">
-                        <div className="font-semibold text-white mb-2">{colorField}</div>
-                        {colorStats.type === 'number' ? colorStats.hasRange ? (
+                    <div data-testid="embeddings-legend" className="absolute top-4 right-4 bg-zinc-900/90 backdrop-blur-sm border border-zinc-700 rounded-lg p-3 text-xs max-h-64 overflow-y-auto">
+                        {/* The heading folds the legend down to itself, off the corner of the map it lies over. The
+                            points keep their colours, and the heading still names the field they are coloured by. */}
+                        <button
+                            type="button"
+                            data-testid="embeddings-legend-toggle"
+                            aria-expanded={!legendFolded}
+                            onClick={() => foldLegend(!legendFolded)}
+                            title={legendFolded ? 'Show the legend' : 'Hide the legend (the points stay coloured)'}
+                            className={`flex items-center gap-1 font-semibold text-white hover:text-cyan-300 ${legendFolded ? '' : 'mb-2'}`}
+                        >
+                            <span aria-hidden="true" className="text-zinc-400">{legendFolded ? '▸' : '▾'}</span>
+                            {colorField}
+                        </button>
+                        {legendFolded ? null : colorStats.type === 'number' ? colorStats.hasRange ? (
                             <div className="space-y-1">
                                 <div className="flex items-center gap-2">
                                     <div className="w-4 h-4 rounded" style={{ backgroundColor: getColorForValue(colorStats.max) }} />

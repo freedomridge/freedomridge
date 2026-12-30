@@ -7,7 +7,7 @@ import struct
 import threading
 import traceback
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Literal, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set, Union
 
 import asyncpg
 import numpy as np
@@ -15,19 +15,23 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field, FiniteFloat, model_validator
 
-from .. import map_placement, patch_import, patch_search
+from .. import map_placement, map_refit, patch_import, patch_search
 from ..access import require_dataset_access, require_level
 from ..api_errors import CodedHTTPException
 from ..coordinates import (
     CLEAR_OTHER_PLACES_3D,
+    DELETE_OFF_FLAT_VIEW,
+    DELETE_OTHER_ROWS,
     SAVE_COORDINATES,
     SAVE_COORDINATES_3D,
+    SAVE_FLAT_PLACES,
     SAVE_PROJECTED_COORDINATES,
     MapManaged,
     MapModelChanged,
     MapRefitActive,
     check_map_fence,
     check_map_identity,
+    lock_map_places,
     scale_tiles,
     tile_scale,
 )
@@ -187,9 +191,20 @@ class ReduceRequest(BaseModel):
     # (float32 streaming + RAM-scaled fit) is the preferred path for very large
     # datasets; this server-side reduce fits on all selected rows in RAM.
     max_embeddings: int = -1
-    # 2: the map. 3: its 3D layout, a second layout of the points that are on the map (fitted here for a whole-image
-    # map only).
-    dims: Literal[2, 3] = 2
+    # 2: the map. 3: its 3D layout (fitted here for a whole-image map only). Left out: what the dataset's layouts
+    # setting says.
+    dims: Optional[Literal[2, 3]] = None
+    # A fit's request: the setting it started with, a 409 where the dataset has another now.
+    map_dims: Optional[str] = None
+
+
+class LayoutCompleteRequest(BaseModel):
+    """A fit's last call: the setting it started with and the ids its uploads were answered with."""
+
+    field_name: str
+    map_dims: str
+    layout_id: Optional[str] = None
+    layout3_id: Optional[str] = None
 
 
 class RegionSelectRequest(BaseModel):
@@ -215,6 +230,13 @@ class Coordinate3Update(BaseModel):
     x3: FiniteFloat
     y3: FiniteFloat
     z3: FiniteFloat
+
+
+class FlatPlaces(BaseModel):
+    """3D places with the flat view of them that a flat map's 2D places are (fridge.flat_view)."""
+
+    places: List[Coordinate3Update]
+    flat_projection: List[float]
 
 
 # --- Helper ---
@@ -563,6 +585,64 @@ def _fit_umap(vectors: np.ndarray, n_neighbors: int, min_dist: float, n_componen
     return reducer.fit_transform(vectors)
 
 
+class LayoutsRefusal(CodedHTTPException):
+    """A write refused for the dataset's layouts setting or a flat map: a 409 that no retry lifts."""
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(status_code=409, detail=detail, code=code)
+
+
+FLAT_MAP_REFUSAL = "a flat map's 2D places come from its 3D places"
+
+
+async def _read_map_dims(conn, dataset_id: int, named: Optional[str], *, refused: str = 'Nothing was stored'):
+    """The dataset's `map_dims` and whether it is a `mirror`, the setting held as it is until the commit. 409 where the
+    request names another (a fit that started before a change of it): `refused` is what that kept from being done."""
+    await map_refit.lock_map_dims(conn, dataset_id, shared=True)
+    row = await conn.fetchrow(
+        'SELECT map_dims, EXISTS (SELECT 1 FROM mirrors WHERE dataset_id = $1) AS mirror FROM datasets WHERE id = $1',
+        dataset_id,
+    )
+    if named is not None and named != row['map_dims']:
+        raise LayoutsRefusal(
+            'map_dims_changed',
+            f"{refused}: the setting changed. The request names map_dims '{named}', and the dataset has "
+            f"'{row['map_dims']}' now",
+        )
+    return row
+
+
+async def _obey_map_dims(conn, dataset_id: int, named: Optional[str], *, refused: str = 'Nothing was stored') -> str:
+    """The layouts setting that a write of a map's places obeys (_read_map_dims). A mirror does not obey its copy:
+    'both'."""
+    row = await _read_map_dims(conn, dataset_id, named, refused=refused)
+    return 'both' if row['mirror'] else row['map_dims']
+
+
+async def _map_dims_outside_a_write(dataset_id: int, named: Optional[str]):
+    """_read_map_dims in a transaction of its own, for a request that writes nothing yet (an upload of no places, a
+    fit before it starts). It waits a few seconds for a change of the setting, or a revert that may restore '3d', and
+    then answers that the dataset is busy: such a revert holds the setting for as long as it runs."""
+    async with db.pool.acquire() as conn:
+        try:
+            async with conn.transaction():
+                await conn.execute(f"SET LOCAL lock_timeout = '{map_refit.MAP_DIMS_WAIT}'")
+                return await _read_map_dims(conn, dataset_id, named)
+        except asyncpg.LockNotAvailableError:
+            raise await lock_refusal(dataset_id, conn)
+
+
+async def _layouts_after(runner, dataset_id: int, field: str) -> Dict[str, Any]:
+    """What an upload's answer says of its map: the layout ids and whether it is flat. A tile's map is its scale's."""
+    row = await runner.fetchrow(
+        'SELECT layout_id::text AS layout_id, layout3_id::text AS layout3_id, flat_projection IS NOT NULL AS flat '
+        'FROM embedding_layouts WHERE dataset_id = $1 AND field_name = $2',
+        dataset_id,
+        tile_scale(field) or field,
+    )
+    return dict(row) if row else {'layout_id': None, 'layout3_id': None, 'flat': False}
+
+
 @asynccontextmanager
 async def coordinate_write(id, fields, model_id=None, *, projected=False, wait_for_rank=False):
     """Check permanent identity refusals before waiting, then recheck under publication's fences."""
@@ -590,7 +670,7 @@ async def coordinate_write(id, fields, model_id=None, *, projected=False, wait_f
         except asyncpg.LockNotAvailableError:
             raise await lock_refusal(id, conn)
         except HTTPException as error:
-            if error.status_code == 409:
+            if error.status_code == 409 and not isinstance(error, LayoutsRefusal):
                 raise await lock_refusal(id, conn)
             raise
 
@@ -632,9 +712,147 @@ async def reduce_embeddings(id: int, req: ReduceRequest, user: dict = Depends(re
     API worker OOMs/drops the connection, so this refuses oversized fits with a 413 pointing to the
     SDK's Dataset.compute_visualization (client-side, RAM-scaled) — the scalable path.
 
-    `dims: 3` fits the map's 3D layout instead (_reduce_3d): the 2D map is not touched."""
-    if req.dims == 3:
-        return await _reduce_3d(id, req)
+    It follows the dataset's layouts setting (`map_dims`): `2d` fits the map and then drops its 3D layout, `3d` fits
+    a flat map (_reduce_3d), `both` the 2D layout and then the 3D one. `dims` names one layout; 422 where the setting
+    lacks it. A patch scale's fit and a mirror's own do not obey the setting: without `dims` they fit 2D."""
+    row = await _map_dims_outside_a_write(id, req.map_dims)
+    # The setting as the fit starts, which its stores name; None where it does not apply.
+    applies = not (row['mirror'] or _is_patch_scale_field(req.field_name) or tile_scale(req.field_name))
+    setting = row['map_dims'] if applies else None
+    if req.dims and setting not in (None, 'both', f'{req.dims}d'):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This dataset's layouts setting (map_dims) is '{setting}', which has no {req.dims}D layout. A "
+                f"manager of the dataset can change that: PATCH /datasets/{id} with map_dims, or the SDK's "
+                f"update_dataset({id}, map_dims=...)"
+            ),
+        )
+    fits = [req.dims] if req.dims else {'3d': [3], 'both': [2, 3]}.get(setting or '2d', [2])
+    if fits == [3]:
+        return await _reduce_3d(id, req, setting)
+    if fits == [2]:
+        return await _reduce_2d(id, req, setting)
+    if req.max_embeddings > 0:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This dataset's map_dims is 'both', and a 3D layout is fitted for every point on the map: leave "
+                "max_embeddings out, or send dims 2 to fit the 2D layout alone"
+            ),
+        )
+    answer = await _reduce_2d(id, req, setting)
+    await _reduce_3d(id, req, setting)
+    return answer
+
+
+async def _rank_map(dataset_id: int, field: str) -> Optional[str]:
+    """Rank a map after a fit's places are committed, as /recompute-viz-rank does. None, or why it failed (logged)."""
+    try:
+        async with db.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout='0'; SET LOCAL statement_timeout='1800s'")
+            await require_free_space(
+                conn,
+                await estimate_viz_rank_bytes(conn, dataset_id, field),
+                f"a full viz-rank rebuild of {field} on dataset {dataset_id}",
+            )
+            await conn.fetchval('SELECT recompute_viz_rank($1, $2, TRUE)', dataset_id, field, timeout=1800)
+    except Exception as error:
+        logger.exception('Coordinates saved but ranking failed for dataset %s, field %s', dataset_id, field)
+        return f'{type(error).__name__}: {error}'
+    return None
+
+
+def _rank_failed(dataset_id: int, field: str) -> CodedHTTPException:
+    return CodedHTTPException(
+        status_code=503,
+        code='map_rank_failed',
+        detail=(
+            'Coordinates saved; ranking failed. The map remains usable with slower queries. '
+            f'Retry ranking with POST /api/datasets/{dataset_id}/embeddings/recompute-viz-rank'
+            f'?field_name={field}&full=true; there is no need to repeat the reduction.'
+        ),
+    )
+
+
+async def _drop_unfitted_places(
+    dataset_id: int,
+    field: str,
+    map_dims: str,
+    layout_id: Optional[str],
+    layout3_id: Optional[str],
+) -> tuple[bool, int, Optional[str]]:
+    """What a fit leaves behind, removed once all its places are stored, in a transaction of its own: under `2d` the
+    map's 3D layout, under `3d` the rows of its flat map that are not this fit's, under `both` nothing. Only if the ids
+    the fit's writes were answered with are still the map's. Returns whether something was removed, how many places
+    (`2d`) or rows (`3d`), and why it was held back."""
+    async with coordinate_write(dataset_id, [field], wait_for_rank=True) as conn:
+        setting = await _obey_map_dims(conn, dataset_id, map_dims, refused='Nothing was removed')
+        if setting == 'both' or _is_patch_scale_field(field) or tile_scale(field):
+            return False, 0, None
+        await lock_map_places(conn, dataset_id, field)
+        stored = await conn.fetchrow(
+            'SELECT layout_id::text AS layout_id, layout3_id::text AS layout3_id, flat_projection '
+            'FROM embedding_layouts WHERE dataset_id = $1 AND field_name = $2',
+            dataset_id,
+            field,
+        )
+        named = {'layout_id': layout_id, 'layout3_id': layout3_id}
+        made = ('layout_id',) if setting == '2d' else ('layout_id', 'layout3_id')
+        if stored is None or any(named[key] is None or named[key] != stored[key] for key in made):
+            return (
+                False,
+                0,
+                f"Nothing was removed: the layout of '{field}' is not the one this fit stored (another was stored "
+                "since)",
+            )
+        if setting == '3d':
+            if stored['flat_projection'] is None:
+                return False, 0, None
+            status = await conn.execute(DELETE_OFF_FLAT_VIEW, dataset_id, field, timeout=1800)
+            removed = int(status.split()[-1])
+            return removed > 0, removed, None
+        places = await conn.fetchval(
+            'SELECT count(x3) FROM embedding_coordinates WHERE dataset_id = $1 AND field_name = $2',
+            dataset_id,
+            field,
+        )
+        if not places and stored['layout3_id'] is None:
+            return False, 0, None
+        await require_free_space(conn, places * COORDINATE_ROW_BYTES, f"dropping the 3D layout of {places} points")
+        # The ranks go first: the coordinates' trigger would copy each cleared place into them. The mark has readers
+        # draw the map from its coordinates until it is ranked again. The rank fence first, as the triggers take it.
+        await conn.execute('SELECT pg_advisory_xact_lock_shared(20261020, $1)', dataset_id)
+        total = await conn.fetchval(
+            'SELECT total_points FROM embedding_viz_meta WHERE dataset_id = $1 AND field_name = $2',
+            dataset_id,
+            field,
+        )
+        await conn.execute(
+            'DELETE FROM embedding_viz_rank WHERE dataset_id = $1 AND field_name = $2',
+            dataset_id,
+            field,
+            timeout=1800,
+        )
+        await conn.execute(
+            'UPDATE embedding_viz_meta SET occupied_cells = 0, rank_stale = TRUE, total_points = $3 '
+            'WHERE dataset_id = $1 AND field_name = $2',
+            dataset_id,
+            field,
+            total,
+        )
+        await conn.execute(CLEAR_OTHER_PLACES_3D, dataset_id, field, [], timeout=1800)
+        await conn.execute(
+            'UPDATE embedding_layouts SET layout3_id = NULL, flat_projection = NULL '
+            'WHERE dataset_id = $1 AND field_name = $2',
+            dataset_id,
+            field,
+        )
+        return True, places, None
+
+
+async def _reduce_2d(id: int, req: ReduceRequest, setting: Optional[str]):
+    """reduce_embeddings for the 2D layout."""
     # Patch scale virtual fields use LIKE matching
     is_patch_scale = _is_patch_scale_field(req.field_name)
     if is_patch_scale:
@@ -718,6 +936,9 @@ async def reduce_embeddings(id: int, req: ReduceRequest, user: dict = Depends(re
         if not is_patch_scale:
             needed += await estimate_viz_rank_bytes(conn, id, req.field_name)
         await require_free_space(conn, needed, f"saving {len(update_values)} reduced coordinates")
+        if not is_patch_scale:
+            await _obey_map_dims(conn, id, setting)
+            await lock_map_places(conn, id, req.field_name, shared=True)
         await conn.execute(
             "INSERT INTO embedding_coordinates AS c (sample_id, field_name, x, y, dataset_id) "
             "SELECT e.sample_id, e.field_name, v.x, v.y, $4 FROM "
@@ -738,47 +959,64 @@ async def reduce_embeddings(id: int, req: ReduceRequest, user: dict = Depends(re
                 id,
                 req.field_name,
             )
+            # A 2D layout of its own: a map that was flat is flat no longer.
+            await conn.execute(
+                'UPDATE embedding_layouts SET flat_projection = NULL '
+                'WHERE dataset_id=$1 AND field_name=$2 AND flat_projection IS NOT NULL',
+                id,
+                req.field_name,
+            )
         # A new layout of the map (a patch scale's: all its tiles), whatever it moved. Last, so its row is the last
         # lock this takes, as in an upload.
-        await conn.execute('SELECT bump_map_layout($1, $2)', id, req.field_name)
+        layout_id = await conn.fetchval('SELECT bump_map_layout($1, $2)::text', id, req.field_name)
+
+    not_removed = None
+    if setting == '2d':
+        try:
+            _, _, not_removed = await _drop_unfitted_places(id, req.field_name, setting, layout_id, None)
+        except HTTPException as refusal:
+            # The 2D layout is stored and committed: it is ranked all the same, and the answer says what stayed.
+            logger.warning(
+                '3D layout of dataset %s, %s not removed after a 2D fit: %s',
+                id,
+                req.field_name,
+                refusal.detail,
+            )
+            not_removed = str(refusal.detail)
 
     # The coordinate triggers hold the rank fence shared. Commit before taking it exclusive,
     # otherwise concurrent reductions can deadlock while both upgrade that fence. A failed rank
     # leaves the committed layout explicitly stale. The automatic heal only covers managed maps,
     # so tell this caller to retry ranking without fitting and replacing the saved coordinates again.
     if not is_patch_scale:
-        try:
-            async with db.pool.acquire() as conn, conn.transaction():
-                await conn.execute("SET LOCAL lock_timeout='0'; SET LOCAL statement_timeout='1800s'")
-                await conn.fetchval('SELECT recompute_viz_rank($1, $2, TRUE)', id, req.field_name, timeout=1800)
-        except Exception:
-            logger.exception('Coordinates saved but ranking failed for dataset %s, field %s', id, req.field_name)
-            raise CodedHTTPException(
-                status_code=503,
-                code='map_rank_failed',
-                detail=(
-                    'Coordinates saved; ranking failed. The map remains usable with slower queries. '
-                    f'Retry ranking with POST /api/datasets/{id}/embeddings/recompute-viz-rank'
-                    f'?field_name={req.field_name}&full=true; there is no need to repeat the reduction.'
-                ),
-            )
+        if await _rank_map(id, req.field_name) is not None:
+            raise _rank_failed(id, req.field_name)
 
         renewing.cancel()  # no renewal after the release
         await map_placement.release(db, id, req.field_name)
 
     # total_embeddings counts every vector of the field, so a max_embeddings cap that left some
     # without coordinates shows as reduced < total_embeddings instead of looking complete.
-    return {"total_embeddings": matched, "reduced": len(emb_ids)}
+    answer = {"total_embeddings": matched, "reduced": len(emb_ids)}
+    if not_removed:
+        # The map's old 3D layout is still there: the next fit of the map removes it.
+        answer["warning"] = f"The 2D layout is stored. The map's 3D layout was left: {not_removed}"
+    return answer
 
 
-async def _reduce_3d(id: int, req: ReduceRequest):
+async def _reduce_3d(id: int, req: ReduceRequest, setting: Optional[str]):
     """reduce_embeddings for a map's 3D layout: fit the vectors of the points that are on the map in three dimensions,
     a fit of its own with the same settings, and store their places as an upload does (_save_places_3d). The 2D map,
-    its ranks and its layout id are as they were. The server's placement of new samples on the map is held from the
+    its ranks and its layout id are as they were.
+
+    Under `3d` every vector of the field is fitted and the map stored flat. A map stored flat (also one that still is,
+    on a `both` dataset) has its x, y from this fit: a row the fit did not cover is deleted, and the map is ranked.
+
+    The server's placement of new samples on the map is held from the
     vectors' reading until the layout is stored, as for a 2D fit: a sample is placed in both layouts at once, and one
     placed meanwhile would keep a 3D place from the layout being replaced.
 
-    Every point on the map is fitted or none: with some of them fitted, the others would keep their places of the
+    Every point is fitted or none: with some of them fitted, the others would keep their places of the
     layout before, two layouts under one id. So `max_embeddings` is refused here."""
     field = req.field_name
     if _is_patch_scale_field(field) or tile_scale(field):
@@ -802,14 +1040,14 @@ async def _reduce_3d(id: int, req: ReduceRequest):
         "ON c.dataset_id = e.dataset_id AND c.sample_id = e.sample_id AND c.field_name = e.field_name "
         "WHERE e.dataset_id = $1 AND e.field_name = $2"
     )
-    vectors_total = await db.fetchval(
-        "SELECT COUNT(*) FROM embeddings e JOIN samples s ON s.dataset_id = e.dataset_id AND s.id = e.sample_id "
-        "WHERE e.field_name = $2 AND s.dataset_id = $1",
-        id,
-        field,
+    every_vector = (
+        "FROM embeddings e JOIN samples s ON s.dataset_id = e.dataset_id AND s.id = e.sample_id "
+        "WHERE e.field_name = $2 AND s.dataset_id = $1"
     )
-    points = await db.fetchval(f"SELECT COUNT(*) {on_map}", id, field)
-    if not points:
+    fitted_from = every_vector if setting == '3d' else on_map
+    vectors_total = await db.fetchval(f"SELECT COUNT(*) {every_vector}", id, field)
+    points = await db.fetchval(f"SELECT COUNT(*) {fitted_from}", id, field)
+    if not points and setting != '3d':
         raise HTTPException(
             status_code=400,
             detail=f"'{field}' has no map yet. A 3D layout is a second layout of a map's points: lay the map out first",
@@ -829,15 +1067,22 @@ async def _reduce_3d(id: int, req: ReduceRequest):
     await map_placement.hold(db, id, field)
     renewing = map_placement.renew_while_running(db, id, field)
     try:
-        rows = await db.fetch(f"SELECT e.sample_id, e.vector {on_map}", id, field)
+        rows = await db.fetch(f"SELECT e.sample_id, e.vector {fitted_from}", id, field)
         if len(rows) < 5:
             raise HTTPException(status_code=400, detail="Not enough embeddings (need at least 5)")
 
         vectors = np.array([_parse_vector(r['vector']) for r in rows])
         places = await asyncio.to_thread(_fit_umap, vectors, min(req.n_neighbors, len(rows) - 1), req.min_dist, 3)
 
-        async with coordinate_write(id, [field]) as conn:
-            await require_free_space(conn, len(rows) * COORDINATE_ROW_BYTES, f"saving {len(rows)} 3D coordinates")
+        from fridge.flat_view import flat_projection  # here: importing fridge loads the whole SDK
+
+        # The view a flat map gets: of this fit's places, all of them.
+        projection = flat_projection(places)
+        async with coordinate_write(id, [field], wait_for_rank=setting == '3d') as conn:
+            needed = len(rows) * COORDINATE_ROW_BYTES
+            if setting == '3d':
+                needed += await estimate_viz_rank_bytes(conn, id, field)
+            await require_free_space(conn, needed, f"saving {len(rows)} 3D coordinates")
             fitted = [r['sample_id'] for r in rows]
             saved = await _save_places_3d(
                 conn,
@@ -845,15 +1090,27 @@ async def _reduce_3d(id: int, req: ReduceRequest):
                 field,
                 fitted,
                 *([float(place[axis]) for place in places] for axis in range(3)),
+                map_dims=setting,
+                projection=projection,
             )
+            flat = (await _layouts_after(conn, id, field))['flat']
             # The layout is of the points it was fitted on and of no other: a point that came onto the map
-            # meanwhile, with a place from the layout this one replaces, has none in it.
-            await conn.execute(CLEAR_OTHER_PLACES_3D, id, field, fitted, timeout=120.0)
+            # meanwhile, with a place from the layout this one replaces, has none in it (on a flat map: no row).
+            await conn.execute(DELETE_OTHER_ROWS if flat else CLEAR_OTHER_PLACES_3D, id, field, fitted, timeout=120.0)
+            if flat:
+                await conn.execute(
+                    'UPDATE embedding_viz_meta SET rank_stale=TRUE, occupied_cells=0 '
+                    'WHERE dataset_id=$1 AND field_name=$2',
+                    id,
+                    field,
+                )
+        if flat and await _rank_map(id, field) is not None:
+            raise _rank_failed(id, field)
     finally:
         renewing.cancel()  # no renewal after the release
         await map_placement.release(db, id, field)
-    # reduced: the fitted points that were still on the map when their places were stored. not_on_map: the samples
-    # with a vector that had no place on the 2D map, so none in this layout either.
+    # reduced: the fitted points that were on the map once their places were stored. not_on_map: the samples with a
+    # vector that were not fitted, having no place on the 2D map (none under `3d`).
     return {
         "dims": 3,
         "total_embeddings": vectors_total,
@@ -1466,6 +1723,7 @@ def _embeddings_binary_response(
     layout3_id=None,
     include_3d: bool = False,
     tiles: Optional[List[str]] = None,
+    flat: bool = False,
 ) -> Response:
     """Pack the scatter's points as a columnar binary payload: a 4-byte LE header length, a JSON header (space-padded
     to a 4-byte boundary), then int32[count] sample_id, float32[count] x, float32[count] y. ~½ the bytes of JSON and
@@ -1501,6 +1759,7 @@ def _embeddings_binary_response(
         "map_state": map_state,
         "layout_id": layout_id,
         "layout3_id": layout3_id,
+        "flat": flat,
         "fields": ["sample_id", "x", "y"],
     }
     columns = ids.tobytes() + xs.tobytes() + ys.tobytes()
@@ -1534,9 +1793,11 @@ async def _map_status(dataset_id: int, field: str):
     # again after the upgrade that added it: a lasso saved without a layout id was drawn on that layout, so it is
     # stale only once this is set or changes.
     # layout3_id: the map's 3D layout, of its own (a 2D layout laid out again does not change it). Null: it has none.
+    # flat: its x, y are a view of its 3D places.
     return await db.fetchrow(
         """SELECT (SELECT rank_stale FROM embedding_viz_meta WHERE dataset_id = $1 AND field_name = $2) AS rank_stale,
-                  m.model_id, m.refitted_at, l.layout_id::text AS layout_id, l.layout3_id::text AS layout3_id
+                  m.model_id, m.refitted_at, l.layout_id::text AS layout_id, l.layout3_id::text AS layout3_id,
+                  l.flat_projection IS NOT NULL AS flat
            FROM (SELECT 1) one LEFT JOIN embedding_map_state m ON m.dataset_id = $1 AND m.field_name = $2
            LEFT JOIN embedding_layouts l ON l.dataset_id = $1 AND l.field_name = $2""",
         dataset_id,
@@ -1791,6 +2052,7 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
             status['layout3_id'],
             request.include_3d,
             tiles,
+            status['flat'],
         )
 
     tail = {
@@ -1800,6 +2062,7 @@ async def get_embeddings_post(id: int, request: EmbeddingsRequest, format: str =
         "map_state": map_state,
         "layout_id": status['layout_id'],
         "layout3_id": status['layout3_id'],
+        "flat": status['flat'],
     }
     # The rows are in memory and every statement above gave its connection back: the answer is built in a thread
     # (points_json), with the event loop and the database's connections free for other requests meanwhile.
@@ -2359,11 +2622,17 @@ async def upload_coordinates(
     coordinates: List[CoordinateUpdate],
     user: dict = Depends(require_level("edit")),
     model_id: Optional[str] = None,
+    map_dims: Optional[str] = None,
 ):
     """Store 2D layout coordinates. Managed maps require their current `model_id` for incremental
-    writes and refuse manual replacements. Incremental writes pause only once a re-fit is active."""
+    writes and refuse manual replacements. Incremental writes pause only once a re-fit is active.
+
+    `map_dims` is a fit's request: the dataset's layouts setting it started with, a 409 where that has changed. A
+    whole layout uploaded onto a flat map (one whose 2D places are a view of its 3D layout) makes it an ordinary
+    map. Refused on a flat map (409): projected points, and an upload without `map_dims` that only adds points."""
     if not coordinates:
-        return {"message": "No coordinates provided"}
+        await _map_dims_outside_a_write(id, map_dims)
+        return {"message": "No coordinates provided", **await _layouts_after(db, id, field_name)}
 
     # One set-based upsert, scoped to this dataset and existing embeddings.
     sample_ids = [c.sample_id for c in coordinates]
@@ -2376,6 +2645,13 @@ async def upload_coordinates(
             len(coordinates) * COORDINATE_ROW_BYTES,
             f"updating {len(coordinates)} coordinates",
         )
+        await _obey_map_dims(conn, id, map_dims)
+        flat = False
+        if not tile_scale(field_name):  # a patch scale is never flat
+            await lock_map_places(conn, id, field_name, shared=True)
+            flat = (await _layouts_after(conn, id, field_name))['flat']
+        if flat and any(versions):
+            raise LayoutsRefusal('map_flat', f"Nothing was stored: {FLAT_MAP_REFUSAL}")
         if any(versions):
             # Projected by the caller's own model, in 2D: no 3D places come with them.
             await conn.execute(
@@ -2391,18 +2667,73 @@ async def upload_coordinates(
                 None,
                 timeout=120.0,
             )
-        # A point already on the map moved, or points were added to a whole-image map with none: a new layout
-        # (bump_map_layout). New points on a map that has some are not one. A layout uploaded in several requests may
-        # count several times.
-        elif await conn.fetchval(SAVE_COORDINATES, sample_ids, xs, ys, id, field_name, timeout=120.0):
-            await conn.execute('SELECT bump_map_layout($1, $2)', id, field_name)
+        elif flat:
+            await _save_over_flat_map(conn, id, field_name, sample_ids, xs, ys, a_fits=map_dims is not None)
+        else:
+            saved = await conn.fetchrow(SAVE_COORDINATES, sample_ids, xs, ys, id, field_name, timeout=120.0)
+            # A point already on the map moved, or points were added to a whole-image map with none: a new layout
+            # (bump_map_layout). New points on a map that has some are not one. A layout uploaded in several requests
+            # may count several times.
+            # A fit's upload onto a map with no id gives it one too: its last call names the id its uploads were
+            # answered with, and an id left out says the fit stored no 2D layout.
+            if saved['new_layout'] or (
+                map_dims is not None
+                and saved['added']
+                and not tile_scale(field_name)
+                and (await _layouts_after(conn, id, field_name))['layout_id'] is None
+            ):
+                await conn.execute('SELECT bump_map_layout($1, $2)', id, field_name)
+        after = await _layouts_after(conn, id, field_name)
 
-    return {"message": f"Updated {len(coordinates)} coordinates"}
+    return {"message": f"Updated {len(coordinates)} coordinates", **after}
 
 
-async def _save_places_3d(conn, dataset_id: int, field: str, sample_ids, x3, y3, z3):
-    """Store 3D places for the given samples that are on the map of `field` (SAVE_COORDINATES_3D), inside the
-    caller's coordinate_write, and name a new 3D layout when it is one: a point that had a 3D place moved, or no point
+async def _save_over_flat_map(conn, dataset_id: int, field: str, sample_ids, xs, ys, *, a_fits: bool):
+    """A 2D layout arriving on a flat map: stored, and the map is flat no longer, with a new 2D layout id. Somebody's
+    own upload (not a fit's) that only adds points to a map that has some is refused."""
+    had_points = await conn.fetchval(
+        'SELECT EXISTS (SELECT 1 FROM embedding_coordinates WHERE dataset_id = $1 AND field_name = $2)',
+        dataset_id,
+        field,
+    )
+    saved = await conn.fetchrow(SAVE_COORDINATES, sample_ids, xs, ys, dataset_id, field, timeout=120.0)
+    if not a_fits and had_points and saved['added'] and not saved['moved']:
+        raise LayoutsRefusal('map_flat', f"Nothing was stored: {FLAT_MAP_REFUSAL}")
+    # None of the samples given is a point of this map: no layout arrived.
+    if not await conn.fetchval(
+        'SELECT EXISTS (SELECT 1 FROM embedding_coordinates WHERE dataset_id = $1 AND field_name = $2 '
+        'AND sample_id = ANY($3::int[]))',
+        dataset_id,
+        field,
+        sample_ids,
+    ):
+        return
+    await conn.execute(
+        'UPDATE embedding_layouts SET flat_projection = NULL WHERE dataset_id = $1 AND field_name = $2',
+        dataset_id,
+        field,
+    )
+    await conn.execute('SELECT bump_map_layout($1, $2)', dataset_id, field)
+
+
+async def _save_places_3d(
+    conn,
+    dataset_id: int,
+    field: str,
+    sample_ids,
+    x3,
+    y3,
+    z3,
+    *,
+    map_dims: Optional[str] = None,
+    projection: Optional[list] = None,
+):
+    """Store 3D places inside the caller's coordinate_write. `map_dims` is the setting the fit started with (409 where
+    the dataset has another now), `projection` the nine numbers the request brings, checked already. On a flat map, and
+    on a whole-image map of a '3d' dataset, the map is written as a flat one (_save_flat_places).
+
+    Otherwise for the given samples that are on the map of `field` (SAVE_COORDINATES_3D), with a new 3D layout named
+    when it is one: a point that had a 3D place moved, or no point
     of the map had one before this write (whatever id the map still carries from a layout whose places are all
     gone). Places for points that had none, on a map where others have theirs, are not a new layout. A tile's map is
     its patch scale's. Returns the statement's counts (given, on_map, written)."""
@@ -2410,6 +2741,17 @@ async def _save_places_3d(conn, dataset_id: int, field: str, sample_ids, x3, y3,
     map_fields = scale_tiles(scale) if scale else [field]
     if map_fields is None or field not in map_fields:
         raise HTTPException(status_code=400, detail=f"{field} is no tile of a patch scale's grid")
+    setting = await _obey_map_dims(conn, dataset_id, map_dims)
+    if not scale:
+        await lock_map_places(conn, dataset_id, field)
+        stored = await conn.fetchval(
+            'SELECT flat_projection FROM embedding_layouts WHERE dataset_id = $1 AND field_name = $2',
+            dataset_id,
+            field,
+        )
+        if stored is not None or setting == '3d':
+            places = dict(zip(sample_ids, zip(x3, y3, z3)))  # the last occurrence of a sample wins
+            return await _save_flat_places(conn, dataset_id, field, places, stored, projection, insert=setting == '3d')
     saved = await conn.fetchrow(
         SAVE_COORDINATES_3D,
         sample_ids,
@@ -2426,12 +2768,54 @@ async def _save_places_3d(conn, dataset_id: int, field: str, sample_ids, x3, y3,
     return saved
 
 
+async def _save_flat_places(conn, dataset_id: int, field: str, places: dict, stored, projection, *, insert: bool):
+    """Store 3D places with their flat view on a flat map, or on a map this makes flat (`stored` None). With `insert`
+    a sample that is not on the map is put on it. The view is `projection`; without one the map's own, computed from
+    these places where the map is empty or not flat. Both layout ids are new when a point changed, the map was empty or
+    not flat, or the view is another."""
+    empty = not await conn.fetchval(
+        'SELECT EXISTS (SELECT 1 FROM embedding_coordinates WHERE dataset_id = $1 AND field_name = $2)',
+        dataset_id,
+        field,
+    )
+    if projection is None and (stored is None or empty):
+        from fridge.flat_view import flat_projection  # here: importing fridge loads the whole SDK
+
+        try:
+            projection = flat_projection(list(places.values()))
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error))
+    saved = await conn.fetchrow(
+        SAVE_FLAT_PLACES,
+        list(places),
+        *([place[axis] for place in places.values()] for axis in range(3)),
+        dataset_id,
+        field,
+        projection,
+        insert,
+        timeout=120.0,
+    )
+    another_view = projection is not None and projection != stored
+    if saved['on_map'] and (saved['moved'] or empty or another_view):
+        await conn.execute('SELECT bump_map_layout($1, $2)', dataset_id, field)
+        await conn.execute('SELECT bump_map_layout3($1, $2)', dataset_id, field)
+        if another_view:
+            await conn.execute(
+                'UPDATE embedding_layouts SET flat_projection = $3 WHERE dataset_id = $1 AND field_name = $2',
+                dataset_id,
+                field,
+                projection,
+            )
+    return saved
+
+
 @router.post("/coordinates3")
 async def upload_coordinates3(
     id: int,
     field_name: str,
-    coordinates: List[Coordinate3Update],
+    coordinates: Union[List[Coordinate3Update], FlatPlaces],
     user: dict = Depends(require_level("edit")),
+    map_dims: Optional[str] = None,
 ):
     """Store the 3D layout's places of points that are on the map of `field_name`: a second layout of the same points,
     of its own (docs/architecture/DESIGN_DECISIONS.md, "A Map's 3D Layout"). A point is on a map by its 2D place, so a
@@ -2440,16 +2824,33 @@ async def upload_coordinates3(
     laid out by them and refuses this, as it refuses a manual 2D layout; so does any map while a re-fit of it is queued
     or running.
 
+    That is so on a map that is not flat, of a dataset whose `map_dims` is `2d` or `both`. On a `3d` dataset the map is
+    written as a flat one: each point's 2D place is a view of its 3D place, a sample that is not on the map is put on
+    it, and both layout ids are new. The view is `flat_projection` (the body `{"places": [...], "flat_projection":
+    [nine numbers]}`), or without one the map's own, or computed from the places sent. A map that is flat already stays
+    so whatever the setting, without new points unless it is `3d`. `map_dims` is as for /coordinates.
+
     It is a new 3D layout (a new `layout3_id`) when a point that had a 3D place moved, or when no point of the map
     had one: places for points that had none, on a map where others have theirs, are not. A layout uploaded in
     several requests may count several times, as a 2D one."""
+    projection = None
+    if isinstance(coordinates, FlatPlaces):
+        from fridge.flat_view import check_flat_projection  # here: importing fridge loads the whole SDK
+
+        try:
+            projection = check_flat_projection(coordinates.flat_projection)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error))
+        coordinates = coordinates.places
     if _is_patch_scale_field(field_name):
         raise HTTPException(
             status_code=400,
             detail=f"A patch scale's 3D places are stored tile by tile: name a tile of it, as {field_name}_r0c0",
         )
     if not coordinates:
-        return {"message": "No coordinates provided", "updated": 0, "not_on_map": 0}
+        await _map_dims_outside_a_write(id, map_dims)
+        after = await _layouts_after(db, id, field_name)
+        return {"message": "No coordinates provided", "updated": 0, "not_on_map": 0, **after}
 
     async with coordinate_write(id, [field_name]) as conn:
         await require_free_space(
@@ -2465,7 +2866,10 @@ async def upload_coordinates3(
             [c.x3 for c in coordinates],
             [c.y3 for c in coordinates],
             [c.z3 for c in coordinates],
+            map_dims=map_dims,
+            projection=projection,
         )
+        after = await _layouts_after(conn, id, field_name)
 
     not_on_map = saved['given'] - saved['on_map']
     return {
@@ -2473,6 +2877,7 @@ async def upload_coordinates3(
         + (f"; {not_on_map} samples are not on the map" if not_on_map else ""),
         "updated": saved['written'],
         "not_on_map": not_on_map,
+        **after,
     }
 
 
@@ -2593,6 +2998,43 @@ async def recompute_viz_rank(
             timeout=1800,
         )
     return {"ranked": ranked or 0, "field_name": field_name, "full": full}
+
+
+@router.post("/layout-complete")
+async def layout_complete(id: int, req: LayoutCompleteRequest, user: dict = Depends(require_level("edit"))):
+    """A fit's last call, after all its uploads: `map_dims` is the setting it started with (409 where the dataset has
+    another now) and the ids are those its uploads were answered with, one for each layout it stored. First, in a
+    transaction of its own, what the fit leaves behind is removed (_drop_unfitted_places): under `2d` the 3D layout,
+    under `3d` the rows of the flat map that are not this fit's. Then, where the fit stored 2D places (`layout_id`),
+    the map is ranked. `reason` says why nothing was removed (another layout was stored since, or the removal was
+    refused, as for want of free space: the map is ranked all the same) or why the rank failed (`ranked` false: what
+    was removed stays removed); else it is null."""
+    try:
+        dropped, removed, reason = await _drop_unfitted_places(
+            id,
+            req.field_name,
+            req.map_dims,
+            req.layout_id,
+            req.layout3_id,
+        )
+    except LayoutsRefusal:
+        raise  # the setting changed: nothing of this call is done
+    except HTTPException as refusal:
+        # The fit's places are stored: the map is ranked all the same, and the answer says what stayed, as the
+        # server's own fit does.
+        logger.warning('Nothing removed after the fit of dataset %s, %s: %s', id, req.field_name, refusal.detail)
+        dropped, removed, reason = False, 0, f'Nothing was removed: {refusal.detail}'
+    ranked = None
+    if req.layout_id is not None and not _is_patch_scale_field(req.field_name):
+        error = await _rank_map(id, req.field_name)
+        ranked = error is None
+        if error is not None:
+            failed = (
+                f"Ranking failed ({error}); rank it again without fitting: POST "
+                f"/api/datasets/{id}/embeddings/recompute-viz-rank?field_name={req.field_name}&full=true"
+            )
+            reason = f'{reason}. {failed}' if reason else failed
+    return {'dropped': dropped, 'reason': reason, 'removed': removed, 'ranked': ranked}
 
 
 @router.put("/placement-hold")

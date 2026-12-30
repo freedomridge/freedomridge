@@ -9,9 +9,11 @@ import gzip
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -215,6 +217,97 @@ def test_sidecar_declares_clean_flags():
     line = next((ln for ln in text.splitlines() if ln.startswith("PGDUMP_FLAGS=")), None)
     assert line is not None, "backup_loop.sh no longer declares PGDUMP_FLAGS (test_backup_restore.sh reads it)"
     assert "--clean" in line and "--if-exists" in line, f"sidecar dumps will not restore: {line}"
+
+
+class Sidecar:
+    """scripts/backup_loop.sh as the container runs it, with a pg_dump that writes SQL and an S3 that is a folder."""
+
+    def __init__(self, tmp_path):
+        self.folder, self.s3, self.log = tmp_path / "backups", tmp_path / "s3", tmp_path / "log"
+        bindir = tmp_path / "bin"
+        for made in (self.folder, self.s3, bindir):
+            made.mkdir()
+        aws = f"""if [ "$2" = cp ]; then exec cp "$3" "{self.s3}/$(basename "$4")"; fi
+copy="{self.s3}/$(basename "$3")"
+[ -e "$copy" ] && echo "2026-01-01 00:00:00 $(wc -c < "$copy") $(basename "$copy")"
+"""
+        for name, body in (("pg_dump", "echo 'SELECT 1;'\n"), ("aws", aws)):
+            (bindir / name).write_text("#!/bin/sh\n" + body)
+            (bindir / name).chmod(0o755)
+        self.env = {
+            "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+            "DATABASE_URL": "postgresql://unused",
+            "BACKUP_DIR": str(self.folder),
+            "BACKUP_S3_URI": "s3://bucket/database",
+        }
+
+    def dump(self, age_hours, on_s3=True):
+        """A finished dump of that age."""
+        path = self.folder / "freedomridge_20260101T000000Z.sql.gz"
+        path.write_bytes(gzip.compress(SQL.encode()))
+        os.utime(path, (time.time() - age_hours * 3600,) * 2)
+        if on_s3:
+            shutil.copy(path, self.s3)
+        return path
+
+    def __enter__(self):
+        script = Path(__file__).resolve().parents[2] / "scripts" / "backup_loop.sh"
+        with open(self.log, "w") as log:
+            # bash, since a dash older than the image's BusyBox has no pipefail. A session of its own, so that the sleep
+            # it waits in ends with it.
+            self.process = subprocess.Popen(
+                ["bash", str(script)],
+                env=self.env,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+            )
+        return self
+
+    def __exit__(self, *_):
+        os.killpg(self.process.pid, signal.SIGKILL)
+        self.process.wait()
+
+    def says(self, text):
+        """Wait until the log says it, and return the log."""
+        deadline = time.monotonic() + 60
+        while text not in self.log.read_text():
+            assert time.monotonic() < deadline, f"the log never said {text!r}:\n{self.log.read_text()}"
+            time.sleep(0.02)
+        return self.log.read_text()
+
+
+def test_sidecar_waits_at_a_restart_while_the_newest_dump_is_recent(tmp_path):
+    """A restart (every upgrade has one) must not dump a database that was dumped a moment ago; one can be asked for."""
+    sidecar = Sidecar(tmp_path)
+    recent = sidecar.dump(age_hours=1)
+    with sidecar:
+        assert "dumping" not in sidecar.says("next one is due")
+        assert list(sidecar.folder.iterdir()) == [recent]
+        sidecar.process.send_signal(signal.SIGUSR1)  # what `backup_loop.sh now` sends
+        sidecar.says("synced ->")
+        assert len(list(sidecar.s3.iterdir())) == 2
+
+
+@pytest.mark.parametrize("age_hours", [None, 25, -1], ids=["no dump", "older than the interval", "dated in the future"])
+def test_sidecar_dumps_at_once_without_a_recent_dump(tmp_path, age_hours):
+    sidecar = Sidecar(tmp_path)
+    if age_hours is not None:
+        sidecar.dump(age_hours)
+    cut_short = sidecar.folder / "freedomridge_20260102T000000Z.sql.gz.partial"
+    cut_short.write_text("the container was stopped in the middle of this one")
+    with sidecar:
+        assert "next one is due" not in sidecar.says("synced ->")
+        assert not cut_short.exists()
+
+
+def test_sidecar_uploads_a_recent_dump_that_is_not_on_s3(tmp_path):
+    sidecar = Sidecar(tmp_path)
+    recent = sidecar.dump(age_hours=1, on_s3=False)
+    (sidecar.s3 / recent.name).write_text("half of it")
+    with sidecar:
+        assert "dumping" not in sidecar.says("next one is due")
+        assert (sidecar.s3 / recent.name).read_bytes() == recent.read_bytes()
 
 
 @pytest.mark.skipif(not shutil.which("docker"), reason="Requires Docker Compose for configuration validation")

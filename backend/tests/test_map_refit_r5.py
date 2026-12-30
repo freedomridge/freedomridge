@@ -3,7 +3,6 @@
 import asyncio
 import math
 import os
-import time
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -240,7 +239,7 @@ def test_the_rank_step_waits_for_a_backup_and_a_backup_waits_for_the_rank(
 # --- a writer held up between its look and its queueing does not sit out the swap --------------------
 
 
-async def hold_swap(database, seconds, taken):
+async def hold_swap(database, answered, taken):
     connection = await connect(database, statement_timeout='0')
     try:
         async with connection.transaction():
@@ -249,7 +248,7 @@ async def hold_swap(database, seconds, taken):
             await connection.execute(f"SET LOCAL application_name = '{name}'")
             await map_refit._take_gate(connection, 1)
             taken.set()
-            await asyncio.sleep(seconds)
+            await answered.wait()
     finally:
         await connection.close()
 
@@ -257,7 +256,7 @@ async def hold_swap(database, seconds, taken):
 def test_a_writer_stalled_between_its_look_and_its_queueing_does_not_sit_out_the_swap(registry_database, monkeypatch):
     """An ingest batch holds the gate; an exclusive writer looks (no re-fit), then its event loop is busy
     for 0.5 s (past the swap's 0.2 s grace) while a swap takes the gate: it learns of the swap in about a
-    second (the bounded first wait), not after the swap's 8 s."""
+    second (the bounded first wait), not after the swap, which goes on until the writer has its answer."""
     original = field_registry.map_swap_holder
     looks: list = []
 
@@ -273,7 +272,7 @@ def test_a_writer_stalled_between_its_look_and_its_queueing_does_not_sit_out_the
     async def scenario(database):
         ingest = await connect(database)
         writer = await connect(database)
-        taken = asyncio.Event()
+        taken, answered = asyncio.Event(), asyncio.Event()
         try:
 
             async def batch():
@@ -283,22 +282,24 @@ def test_a_writer_stalled_between_its_look_and_its_queueing_does_not_sit_out_the
 
             async def exclusive_writer():
                 await asyncio.sleep(0.05)
-                started = time.monotonic()
                 try:
                     async with writer.transaction():
                         await field_registry.lock_field_lifecycle(writer, 1, exclusive=True)
-                        return 'gate', time.monotonic() - started
+                        return 'gate'
                 except HTTPException as error:
-                    return error.status_code, time.monotonic() - started
+                    return error.status_code
+                finally:
+                    answered.set()
 
             async def swap():
                 await asyncio.sleep(0.1)
-                await hold_swap(database, 8.0, taken)
+                await hold_swap(database, answered, taken)
 
-            _, (outcome, seconds), _ = await asyncio.gather(batch(), exclusive_writer(), swap())
+            # A writer that sat out the swap would not be answered within the ceiling.
+            _, outcome, _ = await asyncio.wait_for(asyncio.gather(batch(), exclusive_writer(), swap()), 30)
             assert taken.is_set()
             # A 409 with the swap's end, or the gate if the swap saw it queue and let it go first.
-            assert outcome in (409, 'gate') and seconds < 4.5, (outcome, seconds)
+            assert outcome in (409, 'gate'), outcome
         finally:
             await ingest.close()
             await writer.close()

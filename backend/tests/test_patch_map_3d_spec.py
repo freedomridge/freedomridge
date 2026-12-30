@@ -746,7 +746,17 @@ def test_the_compact_answer_has_a_tile_column_and_the_json_answers_points(regist
             assert header['fields'] == ['sample_id', 'x', 'y', *places, 'tile']
             assert header['tiles'] == in_order
             assert sent == expected and len(sent) == 24
-            whole = {'count', 'total', 'sampled', 'rank_stale', 'map_state', 'layout_id', 'layout3_id', 'fields'}
+            whole = {
+                'count',
+                'total',
+                'sampled',
+                'rank_stale',
+                'map_state',
+                'layout_id',
+                'layout3_id',
+                'flat',
+                'fields',
+            }
             assert set(header) == whole | {'tiles'}
             for key in whole - {'count', 'fields'}:
                 assert header[key] == told[key], key

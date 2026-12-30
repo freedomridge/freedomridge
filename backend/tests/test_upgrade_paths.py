@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 
+from backend.tests import schema_template
 from scripts.db_test_safety import UnsafeTestDatabase, require_container
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,29 +60,25 @@ def release_tags():
 
 @pytest.fixture
 def database():
-    """make(name) creates a database in the disposable container; all of them are dropped afterwards."""
+    """make(schema_sql) creates a database in the disposable container; all of them are dropped afterwards. One of this
+    checkout's schema.sql, and nothing more, is a copy of a template (schema_template.py); any other text is run."""
     try:
         container = require_container(os.environ['FRIDGE_TEST_POSTGRES_CONTAINER'])
     except UnsafeTestDatabase as error:
         pytest.fail(str(error))
     user = urlparse(os.environ['FRIDGE_TEST_POSTGRES_DSN']).username or 'freedomridge'
+    server = schema_template.Server(container, user)
+    psql = server.psql
     made = []
-
-    def psql(name, sql):
-        result = subprocess.run(
-            ['docker', 'exec', '-i', container, 'psql', '-X', '-U', user, '-d', name, '-v', 'ON_ERROR_STOP=1', '-Atq'],
-            input=sql,
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 0, f'psql on {name} failed: {result.stderr.strip()}'
-        return result.stdout.strip()
 
     def make(schema_sql):
         name = f'_upgrade_{uuid4().hex[:12]}'
-        psql('postgres', f'CREATE DATABASE {name}')
         made.append(name)
-        psql(name, schema_sql)
+        if schema_sql == schema_template.SCHEMA.read_text():
+            server.copy(name, schema_sql)
+        else:
+            psql('postgres', f'CREATE DATABASE {name}')
+            psql(name, schema_sql)
         return name
 
     def schema(name):

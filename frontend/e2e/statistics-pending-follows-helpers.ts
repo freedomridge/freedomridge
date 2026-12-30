@@ -1,7 +1,7 @@
 // Shared by statistics-pending-follows.spec.ts and statistics-pending-follows-large.spec.ts (piece g32: "Statistics
 // pending" does not stick on an open page). Written from the contract (DRAFT 3), not from the code.
-import { expect, test, type Locator, type Page, type Request, type Route } from '@playwright/test';
-import { apiFetch, datasetJobs, deleteDatasetAndWait } from './api';
+import { expect, test, type APIResponse, type Locator, type Page, type Request, type Route } from '@playwright/test';
+import { apiFetch, datasetJobs, deleteDatasetAndWait, readState } from './api';
 import { asLargeDataset, expectTotal, fieldToggle } from './helpers';
 
 // --- Internals these tests lean on that the contract does not name. A build that moves one fails naming it. ---
@@ -87,6 +87,12 @@ export interface Seen {
     reads: Array<{ at: number; what: string }>;
 }
 
+/** What a fields request of the page is for. */
+function kindOf(request: Request): Asked['kind'] {
+    const body = (request.postDataJSON() ?? {}) as { fields?: unknown; filters?: unknown };
+    return Array.isArray(body.fields) ? 'facet' : body.filters != null ? 'sidebar' : 'settings';
+}
+
 /** What the page asks of dataset `id`, read from its own requests and the answers it received. */
 export function watch(page: Page, id: number): Seen {
     const seen: Seen = { id, asked: [], polls: [], histories: [], loads: [], reads: [] };
@@ -101,9 +107,7 @@ export function watch(page: Page, id: number): Seen {
         const rest = tail(request);
         if (rest === null) return;
         if (request.method() === 'POST' && rest === 'field-stats') {
-            const body = (request.postDataJSON() ?? {}) as { fields?: unknown; filters?: unknown };
-            const kind = Array.isArray(body.fields) ? 'facet' : body.filters != null ? 'sidebar' : 'settings';
-            seen.asked.push({ at: Date.now(), request, kind, givenUp: false, settled: false });
+            seen.asked.push({ at: Date.now(), request, kind: kindOf(request), givenUp: false, settled: false });
         } else if (/^(samples\/query|map_|embeddings)/.test(rest)) {
             seen.reads.push({ at: Date.now(), what: `${request.method()} ${rest}` });
         }
@@ -215,6 +219,38 @@ export async function firstSidebarAnswer(seen: Seen, since: number, timeout = 60
     }
     return sidebarAsked(seen, since).find(one => one.entries);
 }
+
+/**
+ * A change from the API (`make`), and the page's next sidebar fields request answered with what the server says right
+ * after it: the test asks the page's own `question` itself, at once. So the page is told that `field` is pending however
+ * late it asks; asking the server itself, a slow page came after the run that counts the field, due within 5 s, each
+ * time. `dropped`: headers left out of that answer. Returns the field's state in it, and when it was given; when that is
+ * not "pending", nothing is placed and the page asks the server itself.
+ */
+export async function changeAndTell(page: Page, id: number, field: string, question: unknown, make: () => Promise<unknown>,
+    dropped: string[] = []): Promise<{ state: string; at: number }> {
+    let give!: (answer: APIResponse) => void;
+    const given = new Promise<APIResponse>(resolve => { give = resolve; });
+    let over = false;
+    await page.route(new RegExp(`/api/datasets/${id}/field-stats$`), async (route: Route) => {
+        if (over || route.request().method() !== 'POST' || kindOf(route.request()) !== 'sidebar') return route.fallback();
+        over = true;
+        const response = await given;
+        const headers = Object.fromEntries(Object.entries(response.headers()).filter(([name]) => !dropped.includes(name)));
+        await route.fulfill({ response, headers }).catch(() => undefined);  // the page may have given it up meanwhile
+    });
+    await make();
+    const response = await page.request.post(`/api/datasets/${id}/field-stats`, { data: question });
+    expect(response.ok(), 'the fields asked for right after the change').toBe(true);
+    const at = Date.now();
+    const state = stateOf(entryOf(await response.json() as Entry[], field));
+    if (state !== 'pending') over = true;
+    give(response);
+    return { state, at };
+}
+
+/** The question the page last asked for its sidebar's fields. */
+export const lastQuestion = (seen: Seen): unknown => sidebarAsked(seen, 0).at(-1)?.request.postDataJSON();
 
 export async function activeKinds(cookie: string, id: number): Promise<string[]> {
     const active = await apiFetch(cookie, `/datasets/${id}/jobs/active`);
@@ -512,6 +548,9 @@ export const describeAskings = (accounting: Accounting) => JSON.stringify(accoun
  * open), then the change made while the page shows the field pending. Returns what a trial goes on from, or the
  * precondition it missed. Playwright's clock (installed by the test) brings the poll forward after an API write. */
 export async function start(page: Page, cookie: string, trial: Trial): Promise<Started | string> {
+    // The page of an attempt before, on the same dataset in the large spec, goes first: a request it sends as this one
+    // is opened is cut without a word, and would be waited for as this page's (allSettled).
+    await page.goto('about:blank');
     const seen = watch(page, trial.id);
     if (trial.collapsed) {
         const collapsed = { key: COLLAPSED_KEY(trial.id), names: trial.collapsed };
@@ -568,7 +607,8 @@ export async function start(page: Page, cookie: string, trial: Trial): Promise<S
     if (!trial.bare) kept.sampleHeading = await openSecond(page);
     await allSettled(seen);
     const from = Date.now();
-    await trial.write!();
+    const told = await changeAndTell(page, trial.id, trial.field, lastQuestion(seen), trial.write!);
+    if (told.state !== 'pending') return `the server's answer right after the write showed ${trial.field} ${told.state}`;
     await page.clock.runFor(POLL);  // the page's next poll, now: it asks for the new field at once
     const answer = await firstSidebarAnswer(seen, from);
     if (!answer) return 'the page made no sidebar fields request after the write';
@@ -734,7 +774,8 @@ export async function setSection(page: Page, name: string, expanded: 'true' | 'f
 // --- (D3) A field pending before the dataset's first-ever statistics run ---
 
 // The first write brings WIDE number fields beside score, note and FIRST_FIELD, so that the first run, which publishes
-// every field one by one, outlasts the page's opening; FIRST_FIELD sorts after them, so it is published last.
+// every field one by one, is not over before the test has asked the page's question, right after the write
+// (openBeforeFirstRun); FIRST_FIELD sorts after them, so it is published last.
 export const WIDE = 1_200;
 export const FIRST_FIELD = 'zz_fresh';
 
@@ -744,12 +785,19 @@ export interface FirstEver { seen: Seen; answer: Asked }
  * A new dataset whose first write (update mode) leaves FIRST_FIELD pending, and the page opened on it, told the dataset
  * is large (asLargeDataset: its thousand sections start collapsed). `made` is told the dataset's id at once, so the
  * caller removes it whatever happens. Returns what a trial goes on from, or the precondition it missed: the page's
- * first fields answer shows FIRST_FIELD pending, and no statistics run of the dataset had finished when that answer
- * arrived (from the job history; a run that finished while the answer was on its way counts as before it, so a miss is
- * never taken for a hit). Nothing places this: the statistics schedule starts a new dataset's first run on its own
- * (the spec's note says why a browser test cannot hold it), so a trial whose first run finished first is a miss.
+ * first fields answer shows FIRST_FIELD pending, and no statistics run of the dataset had finished when the server gave
+ * that answer (from the job history; a run that finished while the answer was on its way counts as before it, so a miss
+ * is never taken for a hit). The answer is the server's to the page's question asked right after the write
+ * (changeAndTell), so it does not hang on how long the page takes to open. The run itself is not held (the spec's note
+ * says why a browser test cannot), so a trial whose first run finished before that answer is a miss.
  */
 export async function openBeforeFirstRun(page: Page, cookie: string, label: string, made: (id: number) => void): Promise<FirstEver | string> {
+    // The page's question, read where it asks the same one: on the shared fixture dataset, under the same filter.
+    const shared = watch(page, readState().datasetId);
+    await page.goto(`/datasets/${shared.id}?q=${encodeURIComponent(FILTER)}`);
+    if (!await firstSidebarAnswer(shared, 0)) return 'the page made no sidebar fields request on the shared dataset';
+    const question = lastQuestion(shared);
+
     const stamp = `${label}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const created = Date.now();
     const id = await newDataset(cookie, `g32-spec-${stamp}`);
@@ -759,8 +807,7 @@ export async function openBeforeFirstRun(page: Page, cookie: string, label: stri
         filepath: `g32-spec-${stamp}-${index}.jpg`,
         metadata: { score: index + 1, note: 'alpha', [FIRST_FIELD]: 3 + index, ...wide },
     }));
-    await write(cookie, id, { samples, on_duplicate: 'update' });
-    const written = Date.now();
+    const told = await changeAndTell(page, id, FIRST_FIELD, question, () => write(cookie, id, { samples, on_duplicate: 'update' }));
     await asLargeDataset(page, id);
     const seen = watch(page, id);
     await page.goto(`/datasets/${id}?q=${encodeURIComponent(FILTER)}`);
@@ -768,25 +815,25 @@ export async function openBeforeFirstRun(page: Page, cookie: string, label: stri
     const answer = await firstSidebarAnswer(seen, 0);
     const runs = await statisticsRuns(cookie, id);
     const since = (at?: string | null) => (at ? `+${Date.parse(at) - created}` : '-');
-    console.log(`G32SPEC first-ever ${stamp}: written +${written - created} ms, page's first answer `
+    console.log(`G32SPEC first-ever ${stamp}: written and asked +${told.at - created} ms, the page answered `
         + `${answer?.answeredAt ? `+${answer.answeredAt - created}` : 'none'} ms, statistics runs (started, finished, `
         + `state) ${JSON.stringify(runs.map(run => [since(run.started_at), since(run.finished_at), run.state]))}`);
     if (!answer) return 'the page made no sidebar fields request';
     const shown = stateOf(entryOf(answer.entries, FIRST_FIELD));
     if (shown !== 'pending') return `the page's first answer showed ${FIRST_FIELD} ${shown}`;
     const before = runs.filter(run => run.state === 'succeeded' && run.finished_at
-        && Date.parse(run.finished_at) < answer.answeredAt!).length;
-    if (before > 0) return `${before} run(s) had finished before the page's first answer`;
+        && Date.parse(run.finished_at) < told.at).length;
+    if (before > 0) return `${before} run(s) had finished before the answer the page was given first`;
     return { seen, answer };
 }
 
 // --- The large spec's one dataset ---
 
-/** Every dataset whose name starts with `prefix` but `keep`, removed: what a run that was stopped, or whose last test
- * never began, left (the dataset of an earlier Playwright run against the same server). */
+/** Every dataset whose name starts with `prefix` but not with `keep`, removed: what a run that was stopped, or whose last
+ * test never began, left (the dataset of an earlier Playwright run against the same server). */
 export async function removeLeftovers(cookie: string, prefix: string, keep: string) {
     const listed = await apiFetch(cookie, '/datasets') as Array<{ id: number; name: string }>;
-    for (const dataset of listed.filter(each => each.name.startsWith(prefix) && each.name !== keep)) {
+    for (const dataset of listed.filter(each => each.name.startsWith(prefix) && !each.name.startsWith(keep))) {
         console.log(`G32SPEC removing a leftover large dataset: ${dataset.name} (${dataset.id})`);
         await removeDataset(cookie, dataset.id, 600_000).catch(error => {
             // One listed while its deletion was ending is gone by the time it is deleted again.

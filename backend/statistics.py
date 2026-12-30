@@ -9,6 +9,7 @@ import asyncpg
 from . import field_kinds, job_queue, statistics_measure
 from .field_registry import REQUEST_FULL_REFRESH, leftover_row_sql
 from .job_runner import StepResult
+from .label_fields import LABEL_CACHES, names_uncounted
 
 KIND = 'statistics'
 POLICY = job_queue.JobPolicy(max_unit_seconds=30, max_failures=3, retry_seconds=2, max_retry_seconds=120)
@@ -17,18 +18,30 @@ FULL_REFRESH_ACTIVE = f"""SELECT {job_queue.JOB_COLUMNS} FROM {job_queue.JOB_TAB
     WHERE kind='{KIND}' AND dataset_id=$1 AND state IN ('queued','running')
       AND (barrier->>'full')::boolean AND NOT cancel_requested
     ORDER BY created_at,id LIMIT 1"""
+# A field that a run leaves because the dataset's lifecycle gate was not free (_publish_field) waits for the next run,
+# which comes by itself (publish_pending). The gate can be held for many minutes, by a map's re-rank for one, and each
+# run goes over every field. So where nothing else asks for a run, the next one waits, from the end of the last, the
+# seconds the last one's result holds under this name: the waits of a job put back for a row lock (POLICY: 2, 4, 8 ...
+# to 120 s), one step further with each run that leaves a field, from the start again once a run has left none.
+GATE_WAIT = 'gate_wait_seconds'
 
 
 async def stale_fields(source, dataset_id):
     """Whether each field's statistics are behind the dataset's samples now, as a test of a field's name: a change the
     statistics haven't counted yet names the field, or a label list's field (dataset_stats_pending), or names no field,
-    or the dataset's statistics were never counted whole or wait to be published (dataset_stats_state). One query; the
-    pending changes are read as their distinct sets of names, which repeat."""
+    or the dataset's statistics were never counted whole or wait to be published (dataset_stats_state), or the field
+    waits for a count with the lifecycle gate free (its row is marked), which says nothing of the others: the last run
+    left a GATE_WAIT. One query; the pending changes are read as their distinct sets of names, which repeat."""
     rows = await source.fetch(
-        """SELECT DISTINCT field_names FROM dataset_stats_pending WHERE dataset_id = $1
+        f"""SELECT DISTINCT field_names FROM dataset_stats_pending WHERE dataset_id = $1
+           UNION ALL
+           SELECT ARRAY[field_name] FROM dataset_field_stats WHERE dataset_id = $1 AND sample_count IS NULL
            UNION ALL
            SELECT NULL::text[] FROM dataset_stats_state
-           WHERE dataset_id = $1 AND (NOT initialized OR publish_pending)""",
+           WHERE dataset_id = $1 AND (NOT initialized OR (publish_pending AND (
+               SELECT last.result->>'{GATE_WAIT}' FROM jobs last
+               WHERE last.dataset_id = $1 AND last.kind = '{KIND}' AND last.started_at IS NOT NULL
+               ORDER BY last.created_at DESC, last.id DESC LIMIT 1) IS NULL))""",
         dataset_id,
     )
     everything = any(row['field_names'] is None for row in rows)
@@ -107,11 +120,17 @@ async def request_refresh(pool, dataset_id, *, created_by=None, force=False, unl
 
 
 async def schedule_statistics(pool, *, limit=10, created_by=None):
+    # Work to be counted gets its run at once; a publication that waits for a free gate waits out GATE_WAIT first. The
+    # dataset's last run holds that wait: one that failed or was cancelled holds none, since what it had counted is new.
     rows = await statistics_measure.read_rows(
         pool,
-        """SELECT dataset.id FROM datasets dataset LEFT JOIN dataset_stats_state state ON state.dataset_id=dataset.id
-           WHERE NOT dataset.deleting AND (NOT COALESCE(state.initialized,FALSE) OR state.publish_pending OR EXISTS(
-               SELECT 1 FROM dataset_stats_pending pending WHERE pending.dataset_id=dataset.id))
+        f"""SELECT dataset.id FROM datasets dataset LEFT JOIN dataset_stats_state state ON state.dataset_id=dataset.id
+           WHERE NOT dataset.deleting AND (NOT COALESCE(state.initialized,FALSE) OR EXISTS(
+               SELECT 1 FROM dataset_stats_pending pending WHERE pending.dataset_id=dataset.id)
+             OR (state.publish_pending AND COALESCE((
+               SELECT last.finished_at+(last.result->>'{GATE_WAIT}')::float8*interval '1 second'<=clock_timestamp()
+               FROM jobs last WHERE last.dataset_id=dataset.id AND last.kind=$1
+               ORDER BY last.created_at DESC,last.id DESC LIMIT 1),TRUE)))
              AND NOT EXISTS(SELECT 1 FROM jobs WHERE dataset_id=dataset.id AND kind=$1
                  AND state IN ('queued','running'))
              AND NOT EXISTS(SELECT 1 FROM jobs WHERE dataset_id=dataset.id AND kind='statistics'
@@ -257,7 +276,11 @@ async def _publish_part(connection, job, block_id, part_id, split_level, measure
 async def _publish_field(connection, dataset_id, field, uncounted=None):
     """uncounted: the fields the run's barrier found never counted, with their definitions (UNCOUNTED_AT_BARRIER); None
     for a barrier without that record (one restore recovery rebuilt, or one taken before the record was kept), which
-    publishes every field as before."""
+    publishes every field as before.
+
+    Answers False where the field waits for a moment with the dataset's lifecycle gate free, so that one more run has to
+    follow: its first count is for good only with the gate held alone (field_registry, the rules above
+    empty_value_rows)."""
     await _lifecycle(connection, dataset_id)
     definition = await connection.fetchrow(
         f'SELECT {statistics_measure.DEFINITION_TOKEN} AS token, field_name, origin FROM dataset_fields '
@@ -270,19 +293,34 @@ async def _publish_field(connection, dataset_id, field, uncounted=None):
     )
     token = definition['token'] if definition else None
     if token != field['definition_token']:
-        return
-    cached = await connection.fetchrow(
-        'SELECT *,xmin::text AS token FROM dataset_field_stats WHERE dataset_id=$1 AND field_name=$2 FOR UPDATE NOWAIT',
-        dataset_id,
-        field['field_name'],
-    )
+        return True
+    # A writer holds the row to its commit: waited for as long as the queue's transaction waits for any lock (100 ms),
+    # then this publication is put back. Tried once, it was put back beside a few uploads time after time, each time for
+    # longer. No writer waits for anything held here meanwhile: the job's own row, and the gate shared.
+    kept_row = 'SELECT *,xmin::text AS token FROM dataset_field_stats WHERE dataset_id=$1 AND field_name=$2 FOR UPDATE'
+    cached = await connection.fetchrow(kept_row, dataset_id, field['field_name'])
+    # An overlay record is believed whenever it holds a list, complete or not (label_fields): without one it is unmade.
+    record = field['field_name'] in statistics_measure.INDEX_TYPES
+    unmade = record and (cached is None or cached['unique_values'] is None)
+    settled = True
+    if field['defined'] and (cached is None or cached['sample_count'] is None or unmade):
+        # A list without a row, or one whose row nobody has counted for good: a writer open since before the row has not
+        # met it, and what it brings is seen nowhere yet. With the gate held alone every such writer has ended, and what
+        # it wrote is read from here on. Tried, never waited for: writers would queue behind the wait. Busy, the field
+        # is counted all the same, not complete, in a marked row; a record is left, since it would be believed.
+        settled = await connection.fetchval('SELECT pg_try_advisory_xact_lock(20261016,$1)', dataset_id)
+        if not settled and record:
+            return False
+        if cached is None and settled:
+            cached = await connection.fetchrow(kept_row, dataset_id, field['field_name'])
+            unmade = record and (cached is None or cached['unique_values'] is None)
     changed = (cached['token'] if cached else None) != field['cache_token']
     if changed and cached is None:
-        return
+        return True
     if not field['defined']:
-        if cached is not None and not changed:
+        if cached is not None and not changed and not await _waits_for_record(connection, dataset_id, field):
             await connection.execute('DELETE FROM dataset_field_stats WHERE id=$1', cached['id'])
-        return
+        return True
     pending = await connection.fetchval(
         """SELECT EXISTS(SELECT 1 FROM dataset_stats_pending WHERE dataset_id=$1
            AND (field_names IS NULL OR field_names && $2::text[] OR $3))""",
@@ -305,7 +343,7 @@ async def _publish_field(connection, dataset_id, field, uncounted=None):
         and (cached is None or cached['last_updated'] is None)
         and uncounted.get(field['field_name']) != token
     ):
-        return
+        return True
     values = field['unique_values']
     minimum, maximum = field['min_value'], field['max_value']
     if cached is not None and pending:
@@ -320,7 +358,14 @@ async def _publish_field(connection, dataset_id, field, uncounted=None):
             if maximum is not None or cached['max_value'] is not None
             else None
         )
-    if field['field_name'] in statistics_measure.INDEX_TYPES:
+    if unmade and pending:
+        # No writer could append its overlays to a record that wasn't there: what came since this run measured is read
+        # now, or the record stays unmade until the next run, which that work queues.
+        came = await names_uncounted(connection, dataset_id, field['field_name'])
+        if came is None:
+            return True
+        values = sorted({*values, *came})
+    if record:
         registered = {
             definition['field_name'] for definition in await statistics_measure.definitions(connection, dataset_id)
         }
@@ -342,22 +387,42 @@ async def _publish_field(connection, dataset_id, field, uncounted=None):
     ):
         published_values = None
         complete = False
-    await connection.execute(
-        """INSERT INTO dataset_field_stats(dataset_id,field_name,field_type,sample_count,min_value,max_value,
-                  unique_values,values_complete,last_updated)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp())
-           ON CONFLICT (dataset_id,field_name) DO UPDATE SET field_type=EXCLUDED.field_type,
+    # The row this run read, and holds, is written over; one it found missing is only added. If one came since all the
+    # same, it is its writer's, and the next run counts it.
+    over = """DO UPDATE SET field_type=EXCLUDED.field_type,
                sample_count=EXCLUDED.sample_count,min_value=EXCLUDED.min_value,max_value=EXCLUDED.max_value,
                unique_values=EXCLUDED.unique_values,values_complete=EXCLUDED.values_complete,
-               last_updated=EXCLUDED.last_updated""",
+               last_updated=EXCLUDED.last_updated"""
+    status = await connection.execute(
+        f"""INSERT INTO dataset_field_stats(dataset_id,field_name,field_type,sample_count,min_value,max_value,
+                  unique_values,values_complete,last_updated)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp())
+           ON CONFLICT (dataset_id,field_name) {over if cached is not None else 'DO NOTHING'}""",
         dataset_id,
         field['field_name'],
         field['field_type'],
-        field['sample_count'],
+        # Counted without the gate, the row is marked (NULL): its range is shown, and the next run tries again.
+        field['sample_count'] if settled else None,
         minimum,
         maximum,
         published_values,
-        complete,
+        complete and settled,
+    )
+    return settled and status == 'INSERT 0 1'
+
+
+async def _waits_for_record(connection, dataset_id, field):
+    """Whether a `.label` list that belongs to no overlay this run knows of may still be one's: its field is a list
+    field, and an overlay record is not made yet (_publish_field left it)."""
+    parent = field['field_name'].removesuffix('.label')
+    return parent != field['field_name'] and await connection.fetchval(
+        """SELECT EXISTS(SELECT 1 FROM dataset_fields WHERE dataset_id=$1 AND field_name=$2 AND origin='metadata'
+                         AND field_type='list')
+              AND (SELECT count(*) FROM dataset_field_stats WHERE dataset_id=$1 AND field_name=ANY($3::text[])
+                   AND unique_values IS NOT NULL)<cardinality($3::text[])""",
+        dataset_id,
+        parent,
+        list(LABEL_CACHES),
     )
 
 
@@ -495,13 +560,16 @@ def handler(pool):
                     message='Combining statistics blocks',
                 )
 
-            async def publish_field(connection):
-                await _publish_field(connection, dataset_id, field, barrier.get('uncounted'))
-
             checkpoint.pop('aggregate', None)
             checkpoint.pop('aggregate_page_size', None)
+            following = {**checkpoint, 'field_index': index + 1}
+
+            async def publish_field(connection):
+                if await _publish_field(connection, dataset_id, field, barrier.get('uncounted')) is False:
+                    following['waits_for_gate'] = True  # in the checkpoint this publication commits with
+
             return StepResult(
-                checkpoint={**checkpoint, 'field_index': index + 1},
+                checkpoint=following,
                 message='Publishing filter statistics',
                 publish=publish_field,
             )
@@ -510,6 +578,7 @@ def handler(pool):
         # queued to clear a mark no sample of its kind needs any more, when a write that may have taken the last one was
         # noted. Queued, not run here: the count never fails or waits over the record.
         await field_kinds.queue_check(pool, dataset_id)
+        waits_for_gate = checkpoint.get('waits_for_gate', False)
 
         async def finish(connection):
             await _lifecycle(connection, dataset_id)
@@ -525,8 +594,9 @@ def handler(pool):
                 barrier['stats_full_requests'],
             )
             await connection.execute(
-                'UPDATE dataset_stats_state SET publish_pending=FALSE WHERE dataset_id=$1',
+                'UPDATE dataset_stats_state SET publish_pending=$2 WHERE dataset_id=$1',
                 dataset_id,
+                waits_for_gate,
             )
 
         count = await statistics_measure.read_value(
@@ -539,6 +609,15 @@ def handler(pool):
             'refreshed_count': 1,
             'datasets': [{'dataset_id': dataset_id, 'fields_updated': count, 'error': None}],
         }
+        if waits_for_gate:
+            waited = await statistics_measure.read_value(
+                pool,
+                f"""SELECT (result->>'{GATE_WAIT}')::float8 FROM jobs WHERE dataset_id=$1 AND kind=$2
+                      AND state IN ('succeeded','failed','cancelled') ORDER BY created_at DESC,id DESC LIMIT 1""",
+                dataset_id,
+                KIND,
+            )
+            result[GATE_WAIT] = min(waited * 2, POLICY.max_retry_seconds) if waited else POLICY.retry_seconds
         return StepResult(finished=True, result=result, message='Statistics updated', publish=finish)
 
     return measure

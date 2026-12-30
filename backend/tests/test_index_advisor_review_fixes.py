@@ -3,6 +3,7 @@ Each fails on the code before these fixes (or kills a mutation that survived its
 
 import asyncio
 import os
+import time
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -17,6 +18,7 @@ from backend.tests import job_helpers, test_field_registry_postgres
 from backend.tests.test_dataset_schedules import add_schedule, local
 from backend.tests.test_field_registry_postgres import ingest
 from backend.tests.test_index_advisor import ADMIN, NOW, _dataset_snapshot, _usage, ix, snap
+from backend.tests.test_job_launch import wait_until
 from backend.tests.test_map_refit import seed as seed_map
 
 registry_database = test_field_registry_postgres.registry_database
@@ -172,20 +174,55 @@ def test_a_partial_index_does_not_serve_a_foreign_key():
 # --- the measured build time excludes waiting --------------------------------------------------
 
 
+class Clock:
+    """The builds' clock: it stands still, but for what the test moves it on. `readings` counts who asked it."""
+
+    def __init__(self):
+        self.now, self.readings = 1000.0, 0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self):
+        self.readings += 1
+        return self.now
+
+    async def read_again(self):
+        """Waits for two more readings: one sample of the waits has then begun and ended since."""
+        wanted = self.readings + 2
+
+        async def read():
+            return self.readings >= wanted
+
+        await wait_until(read, timeout=30)
+
+
 @requires_database
-def test_a_build_that_waited_for_an_old_snapshot_records_only_its_own_time(registry_database):
+def test_a_build_that_waited_for_an_old_snapshot_records_only_its_own_time(registry_database, monkeypatch):
     async def scenario(database):
         await ingest([{'score': 1}, {'score': 2}])
+        clock = Clock()
+        monkeypatch.setattr(index_jobs, 'time', clock)
         reader = await database.pool.acquire()
         transaction = reader.transaction(isolation='repeatable_read')
         await transaction.start()
         await reader.fetchval('SELECT count(*) FROM datasets')  # an old snapshot, as pg_dump holds
-        wait = 3.0
+        wait = 100.0  # on the builds' clock
         try:
             async with job_helpers.runner(database, kinds=[index_jobs.FIELD_KIND]):
                 promotion = asyncio.create_task(datasets.promote_field(1, 'score', ADMIN, wait=False))
                 await promotion
-                await asyncio.sleep(wait)  # CREATE INDEX CONCURRENTLY waits for the old snapshot meanwhile
+
+                async def waiting():  # CREATE INDEX CONCURRENTLY, for the old snapshot
+                    return await database.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE query LIKE 'CREATE INDEX CONCURRENTLY%' "
+                        "AND datname = current_database() AND wait_event_type = 'Lock')",
+                    )
+
+                await wait_until(waiting, timeout=30)
+                await clock.read_again()  # the build's own measuring has seen it wait
+                clock.now += wait
+                await clock.read_again()
                 await transaction.rollback()
                 transaction = None
 

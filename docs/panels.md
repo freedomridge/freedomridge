@@ -258,6 +258,19 @@ export async function fetchMyData(datasetId: number, filters?: ComplexFilter) {
 | **Duplicates** | `globalFilters` | Group selection, per-image toggle | Hash-based duplicate groups |
 | **Sparse Sample** | `globalFilters` | Bulk selection on result | FPS diversity sampling |
 
+### Embeddings panel: what it says about fitting
+
+Which fit the panel offers, with which words, request and SDK line, depends on the dataset's layouts setting
+(`map_dims`: 2D only, 3D only, 2D and 3D) and on whether the map is flat (the map answer's `flat`: its 2D places are its
+3D layout seen from one side). None of that is decided in the component. `lib/map-layouts.ts` holds every word and the
+table: `fitCell` (a field with no map, the 3D view of a map with no 3D layout, the 3D view of a map whose layout has a
+place for none of the points shown), `flatViewLabel` (the 2D view's label on a flat map) and `missing3Title` (the count
+of points not in the 3D layout); `openingView` says which view a map is shown in until somebody chooses one (a flat map
+in 3D, unless `has2dLassoOn` finds a 2D lasso on it in the filter). A patch map and a mirror's maps are outside the
+setting (`State.outside`) and get what they got before it. The setting itself is changed in one place,
+`hooks/useChangeMapDims.ts`, which Dataset Settings and the panel's "Allow 3D layouts" button both use; it puts the
+change's answer into the cached dataset, so the panel follows without a reload.
+
 ### Histogram panel
 
 `frontend/components/histogram-panel.tsx`, backed by `GET /api/datasets/{id}/histogram` (exact) and

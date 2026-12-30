@@ -1,9 +1,9 @@
 """Job visibility, cancellation authorization, and bounded history pagination."""
 
+import asyncio
 import base64
 import json
 import os
-import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -364,9 +364,8 @@ def test_real_cancellation_does_not_wait_behind_a_locked_job(registry_database, 
         job = await job_queue.enqueue_job(database.pool, 'statistics', dataset_id=1, created_by=10)
         async with database.pool.acquire() as blocker, blocker.transaction():
             await blocker.execute('SELECT id FROM jobs WHERE id=$1 FOR UPDATE', job['id'])
-            started = time.monotonic()
-            accepted = await jobs.request_job_cancellation(job['id'], USER)
-            assert time.monotonic() - started < 1
+            # The row stays locked until the block ends: a cancellation that waited for it would not be accepted.
+            accepted = await asyncio.wait_for(jobs.request_job_cancellation(job['id'], USER), 30)
             assert accepted.cancel_requested
             assert (await jobs.get_job(job['id'], USER)).cancel_requested
             assert (await jobs.list_dataset_jobs(1, limit=10, cursor=None, user=USER)).items[0].cancel_requested

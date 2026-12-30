@@ -9,8 +9,8 @@ built=False. The request answers within five seconds; the build itself is a job.
 import asyncio
 import json
 import os
-import time
 
+import asyncpg
 import pytest
 from fastapi import HTTPException
 
@@ -169,10 +169,18 @@ def test_a_cancelled_hnsw_build_blocked_by_a_reader_is_swept_later(registry_data
 
                 await asyncio.wait_for(ended(), 60)
             assert await index_state(database, 'hnsw_emb_d1_clip') is False
-            started = time.monotonic()
-            assert await index_jobs.sweep_invalid_indexes(database.pool) == []
-            # A busy table must not stall the job service's scheduling loop (previously 5 s each).
-            assert time.monotonic() - started < 2
+            execute, limits = asyncpg.Connection.execute, []
+
+            async def dropping(connection, query, *args, **options):
+                if query.startswith('DROP INDEX'):
+                    limits.append(await connection.fetchval("SELECT current_setting('lock_timeout')"))
+                return await execute(connection, query, *args, **options)
+
+            monkeypatch.setattr(asyncpg.Connection, 'execute', dropping)
+            assert await asyncio.wait_for(index_jobs.sweep_invalid_indexes(database.pool), 30) == []
+            # A busy table must not stall the job service's scheduling loop (previously 5 s each): the server gives the
+            # drop half a second for the table's lock.
+            assert limits == ['500ms']
         finally:
             await transaction.rollback()
             await database.pool.release(reader)

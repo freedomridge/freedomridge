@@ -23,16 +23,18 @@ const BATCH = 5_000;
 const ATTEMPTS = 5;
 const CODES = ROUNDS * ATTEMPTS;  // text fields of numbers on ten samples, one for each type change trial
 // Number fields on the same ten samples, so that each statistics run of the dataset, which publishes every field one
-// by one, lasts several seconds (as the first round's large dataset did), and is not over before a trial's page has
-// asked and its sample is open; every trial's own field (zcode_, zfresh_, zbulk_, zraced_) sorts after them, so a run
-// counts it last.
+// by one, lasts several seconds (as the first round's large dataset did), and is not over before the page's question
+// after a trial's change has its answer and its sample is open; every trial's own field (zcode_, zfresh_, zbulk_,
+// zraced_) sorts after them, so a run counts it last.
 const WIDE = 1_200;
 // One dataset for the whole file in one Playwright run, found again by its name: a test that fails ends its worker,
 // and the next worker runs beforeAll again. Its description, written once it is complete, holds ten of its samples.
 // The name is the run's own: the id of the shared fixture dataset its global setup made (e2e/api.ts, readState), new
 // for every Playwright run against a server. A run that was stopped, or whose last test never began, leaves its
 // dataset under another name, and the next run's first beforeAll removes it (removeLeftovers), as global setup removes
-// a crashed run's fixture; it is never taken for this run's. (scripts/ci_local.sh gives each run a new database.)
+// a crashed run's fixture; it is never taken for this run's. (scripts/ci_local.sh gives each run a new database.) Its
+// last part is the repeat's number: with --repeat-each several workers run this file at once, each repeat on a dataset
+// of its own, which no other repeat removes.
 const PREFIX = 'g32-spec-large-';
 const COMPLETE = 'g32 large, complete: ';
 
@@ -43,8 +45,9 @@ let lastStarted = false;  // the file's last test began: its worker removes the 
 test.beforeAll(async () => {
     test.setTimeout(1_800_000);
     cookie = await adminLogin();
-    const name = `${PREFIX}${readState().datasetId}`;
-    await removeLeftovers(cookie, PREFIX, name);
+    const run = `${PREFIX}${readState().datasetId}-`;
+    const name = `${run}${test.info().repeatEachIndex}`;
+    await removeLeftovers(cookie, PREFIX, run);
     const listed = await apiFetch(cookie, '/datasets') as Array<{ id: number; name: string; description?: string | null }>;
     const found = listed.find(dataset => dataset.name === name);
     const description = found?.description ?? '';
@@ -138,7 +141,7 @@ for (const change of LARGE) {
             test(title, async ({ page }) => {
                 test.setTimeout(ATTEMPTS * 300_000);
                 await page.clock.install();
-                await withAttempts(`the page asked while the field was pending (${change.title}, large)`, ATTEMPTS, async attempt => {
+                await withAttempts(`the page was told the field is pending (${change.title}, large)`, ATTEMPTS, async attempt => {
                     await quiet(cookie, the().id);
                     const field = change.field(round * ATTEMPTS + attempt);
                     // A type change here is a job: its end's asking is placed before the run (Trial.jobEnd), so the
@@ -163,7 +166,7 @@ RACED.forEach((title, round) => {
         test.setTimeout(ATTEMPTS * 300_000);
         lastStarted ||= round === RACED.length - 1;
         await page.clock.install();
-        await withAttempts('a first write landed while a run was under way, and the page asked while it was pending', ATTEMPTS, async attempt => {
+        await withAttempts('a first write landed while a run was under way, and the page was told its field is pending', ATTEMPTS, async attempt => {
             const field = `zraced_${round * ATTEMPTS + attempt}`;
             await quiet(cookie, the().id);
             const timing: { job?: string; before?: string; after?: string } = {};

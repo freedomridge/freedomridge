@@ -38,6 +38,9 @@ let lostId = 0;   // a map whose 3D layout lost every place: its field's vectors
 
 async function makeMap(name: string): Promise<{ id: number; samples: number[] }> {
     const id = (await apiFetch(cookie, '/datasets', { method: 'POST', body: JSON.stringify({ name: `${name}-${Date.now()}` }) })).id;
+    // These maps have a 3D layout beside their 2D one, or are offered one: the dataset's layouts setting is "2D and
+    // 3D". A new dataset starts "2D only", where the 3D view offers no fit (embeddings-layouts-setting.spec.ts).
+    await apiFetch(cookie, `/datasets/${id}`, { method: 'PATCH', body: JSON.stringify({ map_dims: 'both' }) });
     // The last two samples, the ones the 3D layouts here leave out, are a batch of their own for a filter to find.
     const samples = FLAT.map((_, i) => ({
         filepath: `s3://${name}/s${i}.jpg`,
@@ -462,6 +465,52 @@ test('lassos on the 3D view: each narrows the selection to what is inside all of
     expect(inside([fresh])).toHaveLength(4);
 });
 
+// A lasso that takes none of the points is not a cut that stays. Kept, it would cut every later lasso down to nothing
+// as well, and with nothing selected no chip says that a lasso is in force.
+test('a lasso on the 3D view that takes no point ends the selection and its lassos: the next one begins anew', async ({ page }) => {
+    await page.goto(`/datasets/${spaceId}`);
+    const canvas = page.getByTestId('embeddings-canvas');
+    await expect(page.getByTestId('embeddings-point-count')).toHaveText(/^8 points/, { timeout: 30_000 });
+    await page.getByTestId('embeddings-view-3d').click();
+    await expect(canvas).toHaveAttribute('data-view', '3d', { timeout: 15_000 });
+    let { width, height } = await stillBox(page, canvas);
+    let camera = wholeCamera(width, height, REACH);
+    const selected = page.getByTestId('embeddings-selected-text');
+    const chip = page.getByTestId('embeddings-selected-count');
+    const settled = async () => {
+        const now = await stillBox(page, canvas);
+        camera = cameraForSize(camera, width, height, now.width, now.height);
+        ({ width, height } = now);
+    };
+    // A lasso, top to bottom, around the points drawn farthest left: as many as the first of `wanted` that has a
+    // clear gap after it. Answers how many.
+    const lassoLeftmost = async (wanted: number[]) => {
+        await settled();
+        const xs = drawnAt(camera, width, height).map(point => point[0]).sort((a, b) => a - b);
+        const keep = wanted.find(count => xs[count] - xs[count - 1] > 16);
+        expect(keep, 'no gap between the points wide enough for the lasso').toBeDefined();
+        await drawLasso(page, canvas, [2, 2, (xs[keep! - 1] + xs[keep!]) / 2, height - 2]);
+        return keep!;
+    };
+    // A lasso in a corner of the canvas, where no point is drawn.
+    const lassoBesideTheCloud = async () => {
+        await settled();
+        expect(drawnAt(camera, width, height).every(([x, y]) => x > 48 || y > 48), 'a point is drawn in the corner').toBe(true);
+        await drawLasso(page, canvas, [4, 4, 36, 36]);
+    };
+
+    // As the first lasso: nothing is selected, and the next lasso is not cut by it.
+    await lassoBesideTheCloud();
+    await expect(chip).toHaveCount(0);
+    const first = await lassoLeftmost([3, 2, 4]);
+    await expect(selected).toHaveText(`${first} selected`);
+    // After one that selected: no point is inside both, so the selection ends, and both lassos with it.
+    await lassoBesideTheCloud();
+    await expect(chip).toHaveCount(0);
+    const next = await lassoLeftmost([4, 5, 2, 6, 3].filter(count => count !== first));
+    await expect(selected).toHaveText(`${next} selected`);
+});
+
 // On a sampled map the page draws some of the points and the lassos are applied by the server to all of them. The
 // server samples a map of more than 100,000 points, so here the page is given a sampled answer of a small one: of the
 // map's 300 points it gets the eight corners of the layout's cube (which set the frame) and a third of the rest, with
@@ -569,6 +618,30 @@ test('on a sampled map two lassos are applied to every point of the map, and a c
         await page.mouse.up();
         await page.keyboard.up('Shift');
         await expect(page.getByTestId('embeddings-selected-count')).toHaveCount(0);
+        await expect(draft).toHaveCount(0);
+        await settled();
+
+        // A lasso that takes none of the points the page drew is still the region on a sampled map: it may hold
+        // points the page was not given, as this one does, and only the server can say. Its chip says it is there.
+        const lone = (() => {
+            const at = screen();
+            for (let i = 8; i < CLOUD.length; i++) {
+                const [x, y] = at[i];
+                if (drawn(i) || x < 12 || y < 12 || x > width - 12 || y > height - 12) continue;
+                if (at.every((other, j) => !drawn(j) || Math.abs(other[0] - x) > 9 || Math.abs(other[1] - y) > 9)) return [x - 6, y - 6, x + 6, y + 6];
+            }
+            throw new Error('no point of the map stands clear of the drawn ones');
+        })();
+        const alone = regionCut(camera, width, height, sceneFrame(width, height), STORED, await lassoBox(lone[0], lone[1], lone[2], lone[3]))!;
+        expect(inside([alone], drawn)).toBe(0);
+        expect(inside([alone], () => true)).toBeGreaterThan(0);
+        await expect(page.getByTestId('embeddings-selected-count')).toHaveCount(0);
+        await expect(draft.getByText('Embeddings 3D region')).toBeVisible();
+        await settled();
+        const cleared = (await canvas.boundingBox())!;
+        await page.keyboard.down('Shift');
+        await page.mouse.click(Math.round(cleared.x + width / 2), Math.round(cleared.y + 10));
+        await page.keyboard.up('Shift');
         await expect(draft).toHaveCount(0);
         await settled();
 

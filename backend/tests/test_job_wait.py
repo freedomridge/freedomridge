@@ -126,13 +126,13 @@ def test_five_second_answer_is_bounded_when_pool_is_exhausted(registry_database,
             return queued
 
         monkeypatch.setattr(index_jobs, 'submit_field_index', submit_then_exhaust)
-        started = time.monotonic()
+        assert job_wait.ANSWER_SECONDS == 5
         try:
+            # The connections are given back only below: an answer that waited for one would not come at all.
             try:
-                response = await asyncio.wait_for(datasets.promote_field(1, 'score', user), timeout=6)
+                response = await asyncio.wait_for(datasets.promote_field(1, 'score', user), timeout=30)
             except TimeoutError:
-                pytest.fail('The five-second response still waited for a pooled connection after six seconds')
-            assert time.monotonic() - started < job_wait.ANSWER_SECONDS + 0.75
+                pytest.fail('The five-second response still waited for a pooled connection after thirty seconds')
             assert response.status_code == 202
             assert queued is not None
             assert json.loads(response.body) == {'job_id': str(queued['id']), 'state': 'queued'}
@@ -151,23 +151,24 @@ def test_five_second_answer_is_bounded_when_pool_is_exhausted(registry_database,
     registry_database(scenario)
 
 
-def test_slow_query_uses_only_remaining_response_budget(registry_database):
+def test_slow_query_uses_only_remaining_response_budget(registry_database, monkeypatch):
     async def scenario(database):
+        # A budget of ten minutes, all but 0.2 s of it spent, and the jobs locked until the answer is in: one that
+        # waited for the query, or for a whole budget, would not come within the ceiling.
+        monkeypatch.setattr(job_wait, 'ANSWER_SECONDS', 600)
         queued = await job_queue.enqueue_job(database.pool, 'example', dataset_id=1)
         async with database.pool.acquire() as connection:
             async with connection.transaction():
                 await connection.execute('LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE')
-                started = time.monotonic()
                 response = await asyncio.wait_for(
                     job_wait.answer(
                         database.pool,
                         queued,
-                        started - job_wait.ANSWER_SECONDS + 0.2,
+                        time.monotonic() - job_wait.ANSWER_SECONDS + 0.2,
                         user={'id': 1, 'role': 'admin'},
                     ),
-                    timeout=1,
+                    timeout=30,
                 )
-                assert time.monotonic() - started < 0.75
                 assert response.status_code == 202
                 assert json.loads(response.body) == {'job_id': str(queued['id']), 'state': 'queued'}
                 assert (

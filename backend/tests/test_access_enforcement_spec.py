@@ -1032,6 +1032,13 @@ ROUTES: list[Route] = [
         seed_embeddings,
     ),
     route(
+        'POST',
+        E + '/layout-complete',
+        'edit',
+        lambda c: Call(f'/api/datasets/{c.d}/embeddings/layout-complete', {'field_name': 'clip', 'map_dims': '2d'}),
+        seed_embeddings,
+    ),
+    route(
         'PUT',
         E + '/placement-hold',
         'edit',

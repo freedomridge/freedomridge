@@ -6,7 +6,7 @@ re-rank runs after the swap with the gate shared."""
 import asyncio
 import math
 import os
-import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -18,6 +18,7 @@ from backend import field_registry, map_refit
 from backend.map_artifacts import LocalArtifactStore
 from backend.routers import embeddings
 from backend.tests import test_field_registry_postgres
+from backend.tests.test_job_launch import wait_until
 from backend.tests.test_map_refit import FIELD, USER, fake_reducer, map_points, map_state, run_job, seed, submit
 from backend.tests.test_map_refit_review import assert_grid_ranks
 
@@ -58,24 +59,40 @@ async def release(database, held):
     await database.pool.release(connection)
 
 
+def pauses_at_the_gate(monkeypatch) -> list:
+    """The seconds of each pause a bounded writer asks for between two looks at the gate, in a list that grows. Their
+    sum is how long it goes on trying by its own choice: a slow machine makes a pause longer, not what was asked for."""
+    pauses: list = []
+
+    async def pause(seconds):
+        pauses.append(seconds)
+        await asyncio.sleep(seconds)
+
+    monkeypatch.setattr(field_registry, 'asyncio', SimpleNamespace(sleep=pause))
+    return pauses
+
+
 # --- 1. Writers behind a swap refuse fast, with its end; elsewhere they still wait --------------------
 
 
 @pytest.mark.parametrize('exclusive', [False, True])
-def test_an_unbounded_gate_wait_refuses_fast_behind_a_swap(registry_database, exclusive):
+def test_an_unbounded_gate_wait_refuses_fast_behind_a_swap(registry_database, monkeypatch, exclusive):
     async def scenario(database):
         held = await hold(database, swap=True)
         try:
             async with database.pool.acquire() as connection, connection.transaction():
-                started = time.monotonic()
+                pauses, before = pauses_at_the_gate(monkeypatch), await field_registry.map_swap_seconds(connection, 1)
                 with pytest.raises(HTTPException) as refused:
+                    # The swap goes on until the block ends: a wait for its end would not end within the ceiling.
                     await asyncio.wait_for(
                         field_registry.lock_field_lifecycle(connection, 1, exclusive=exclusive),
-                        timeout=10,
+                        timeout=30,
                     )
-                assert time.monotonic() - started < field_registry.BOUNDED_LIFECYCLE_WAIT_SECONDS + 2
+                assert sum(pauses) < field_registry.BOUNDED_LIFECYCLE_WAIT_SECONDS + 2
+                after = await field_registry.map_swap_seconds(connection, 1)
             headers = refused.value.headers or {}
-            assert refused.value.status_code == 409 and 230 <= int(headers[field_registry.MAP_SWAP_HEADER]) <= 241
+            assert before is not None and before <= 241 and after is not None
+            assert refused.value.status_code == 409 and after <= int(headers[field_registry.MAP_SWAP_HEADER]) <= before
         finally:
             await release(database, held)
 
@@ -132,31 +149,49 @@ def test_an_ordinary_holder_is_waited_for_and_a_queued_writer_is_not_overtaken_b
     registry_database(scenario)
 
 
-def test_a_writer_queued_the_instant_a_swap_took_the_gate_goes_first(registry_database, monkeypatch):
+class LooksOnceQueued:
+    """A re-fit's connection whose first look for queued writers comes once one has queued, however long the writer
+    takes for that on this machine: within the re-fit's grace, as the re-fit has it."""
+
+    def __init__(self, connection):
+        self.connection, self.looked = connection, False
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+    async def fetchval(self, query, *args):
+        answer = await self.connection.fetchval(query, *args)
+        while query == map_refit._GATE_WAITERS and not self.looked and not answer:
+            await asyncio.sleep(0.01)
+            answer = await self.connection.fetchval(query, *args)
+        self.looked = self.looked or query == map_refit._GATE_WAITERS
+        return answer
+
+
+def test_a_writer_queued_the_instant_a_swap_took_the_gate_goes_first(registry_database):
     """A writer that looked for a re-fit just before one took the gate (and saw none) queues behind it:
     the re-fit notices within its grace and lets the writer go first."""
-    monkeypatch.setattr(map_refit, 'GATE_GRACE_SECONDS', 1.0)
 
     async def scenario(database):
         swap = await database.pool.acquire()
         swap_transaction = swap.transaction()
         await swap_transaction.start()
         try:
-            taking = asyncio.create_task(map_refit._take_gate(swap, 1))
+            taking = asyncio.create_task(map_refit._take_gate(LooksOnceQueued(swap), 1))
             async with database.pool.acquire() as other:
-                for _ in range(100):  # until the swap holds the gate (within its grace)
-                    if await other.fetchval(
+
+                async def held():  # by the swap, within its grace
+                    return await other.fetchval(
                         """SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=20261016
                            AND objid=1 AND objsubid=2 AND mode='ExclusiveLock' AND granted)""",
-                    ):
-                        break
-                    await asyncio.sleep(0.02)
-                started = time.monotonic()
+                    )
+
+                await wait_until(held, timeout=30)
                 async with other.transaction():
-                    await other.execute('SELECT pg_advisory_xact_lock_shared(20261016, 1)')  # queues
-                    waited = time.monotonic() - started
-            assert waited < 2.0  # not the whole swap
-            await asyncio.wait_for(taking, 5)
+                    # Queues. The swap goes on until the test ends: a wait for its end would not end within the ceiling.
+                    await asyncio.wait_for(other.execute('SELECT pg_advisory_xact_lock_shared(20261016, 1)'), 30)
+                    assert not taking.done()
+            await asyncio.wait_for(taking, 30)
         finally:
             await swap_transaction.rollback()
             await database.pool.release(swap)
@@ -174,10 +209,11 @@ def test_an_embedding_upload_during_a_swap_refuses_fast(registry_database, monke
         held = await hold(database, swap=True)
         try:
             upload = [embeddings.EmbeddingUpload(sample_id=1, field_name=FIELD, vector=[0.5, 0.25, 0.125])]
-            started = time.monotonic()
+            pauses = pauses_at_the_gate(monkeypatch)
             with pytest.raises(HTTPException) as refused:
-                await asyncio.wait_for(embeddings.upload_embeddings(1, upload, USER), timeout=10)
-            assert time.monotonic() - started < 5 and refused.value.status_code == 409
+                # The swap goes on until the block ends: a wait for its end would not end within the ceiling.
+                await asyncio.wait_for(embeddings.upload_embeddings(1, upload, USER), timeout=30)
+            assert sum(pauses) < 5 and refused.value.status_code == 409
             assert field_registry.MAP_SWAP_HEADER in (refused.value.headers or {})
         finally:
             await release(database, held)

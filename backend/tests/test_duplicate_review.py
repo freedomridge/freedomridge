@@ -1,7 +1,7 @@
 """Regression coverage for incremental duplicates."""
 
+import asyncio
 import json
-import time
 import uuid
 
 import pytest
@@ -164,9 +164,8 @@ def test_refresh_answers_within_five_seconds_and_keeps_the_job(registry_database
         await sample(database, 1)
         assert job_wait.ANSWER_SECONDS <= 5
         monkeypatch.setattr(job_wait, 'ANSWER_SECONDS', 0.3)
-        started = time.monotonic()
-        response = await hashes.refresh_duplicates(1, 'a', user={'id': 1, 'role': 'admin'})
-        assert time.monotonic() - started < 3
+        # No runner takes the job: only the time to answer (0.3 s here) brings this answer.
+        response = await asyncio.wait_for(hashes.refresh_duplicates(1, 'a', user={'id': 1, 'role': 'admin'}), 30)
         assert response.status_code == 202
         handle = json.loads(response.body)
         job = await finish(database, {'id': uuid.UUID(handle['job_id'])})

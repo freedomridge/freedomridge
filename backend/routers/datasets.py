@@ -66,6 +66,7 @@ from backend.field_registry import (
     SYSTEM_FIELDS,
     cached_distinct_values,
     declared_types,
+    empty_value_rows,
     field_stats,
     fits,
     forget_definitions,
@@ -73,6 +74,7 @@ from backend.field_registry import (
     judge,
     leftover_row_sql,
     lock_field_lifecycle,
+    make_first_rows,
     presentation_type,
     prune_fields,
     refuse,
@@ -108,6 +110,7 @@ from .. import (
     job_wait,
     list_fields,
     local_writes,
+    map_refit,
     negation,
     regions,
     stale_lassos,
@@ -290,6 +293,7 @@ class DatasetUpdate(BaseModel):
     default_view_id: Optional[int] = None
     everyone_level: Optional[EveryoneLevel] = None  # what a global dataset gives every signed-in user
     assistant_closed: Optional[bool] = None  # the assistant may not read it (docs/ASSISTANT.md); manage
+    map_dims: Optional[Literal['2d', '3d', 'both']] = None  # which layouts its maps have; manage
 
 
 # Columns selected when returning a Dataset model. Centralised so list/get/create/update
@@ -297,7 +301,7 @@ class DatasetUpdate(BaseModel):
 _DATASET_SELECT = (
     "id, name, description, media_fields, grid_media_field, modal_media_field, "
     "segmentation_config, storage_config_id, owner_id, is_global, created_at, deleting, deletion_job_id, "
-    "default_view_id, everyone_level, assistant_closed, "
+    "default_view_id, everyone_level, assistant_closed, map_dims, "
     # A mirror of a dataset on another instance (docs/FOLLOWERS.md): read-only here.
     "(SELECT jsonb_build_object('state', m.state, 'primary_url', l.url, 'origin_dataset_id', m.origin_dataset_id, "
     "'tags', m.tags, 'views', m.views, 'concept_views', m.concept_views, "
@@ -370,6 +374,7 @@ async def create_dataset(dataset: DatasetCreate, user: dict = Depends(require_ro
                     row['id'],
                     user['id'],
                 )
+                await make_first_rows(connection, row['id'])
             return _parse_dataset_row(row)
         except asyncpg.UniqueViolationError:
             raise HTTPException(status_code=400, detail="Dataset with this name already exists")
@@ -476,6 +481,10 @@ async def get_dataset(id: int, request: Request, brief: bool = False):
         'default_view': await _default_view(row['default_view_id']),
         'map_layouts': await _map_layouts(id),
         'map_layouts3': await _map_layouts(id, 'layout3_id'),
+        'flat_maps': await _flat_maps(id),
+        # What the next fit of each map removes under the setting as it is: it stays so until that fit, which may be
+        # somebody's script weeks after the setting was changed, so it is answered here and not only to the change.
+        'will_remove': await _layouts_the_next_fit_removes(db, id, row['map_dims']),
     }
 
 
@@ -493,6 +502,16 @@ async def _map_layouts(dataset_id: int, column: str = 'layout_id') -> Dict[str, 
         dataset_id,
     )
     return {row['field_name']: row['id'] for row in rows}
+
+
+async def _flat_maps(dataset_id: int) -> List[str]:
+    """The maps whose 2D places are a view of their 3D layout (embedding_layouts.flat_projection)."""
+    rows = await db.fetch(
+        'SELECT field_name FROM embedding_layouts WHERE dataset_id = $1 AND flat_projection IS NOT NULL '
+        'ORDER BY field_name',
+        dataset_id,
+    )
+    return [row['field_name'] for row in rows]
 
 
 async def _default_view(view_id: Optional[int]) -> Optional[Dict[str, Any]]:
@@ -532,6 +551,53 @@ async def _require_default_view_candidate(connection: Any, dataset_id: int, view
         )
 
 
+async def _require_map_dims_change(connection: Any, dataset_id: int, map_dims: str) -> None:
+    """Refuse a change of the layouts setting on a mirror, whose settings are its primary's, and to '3d' where a map
+    is re-fitted (re-fits make 2D layouts only)."""
+    # A few seconds, not as long as the longest write of a map's places under way (a fit's last call at millions of
+    # points holds the setting for a minute): every write that came after this request would wait behind it.
+    await connection.execute(f"SET LOCAL lock_timeout = '{map_refit.MAP_DIMS_WAIT}'")
+    try:
+        await map_refit.lock_map_dims(connection, dataset_id)
+    except asyncpg.LockNotAvailableError:
+        raise CodedHTTPException(
+            status_code=409,
+            code='dataset_busy',
+            detail="The dataset's maps are being written, which holds the layouts setting as it is (the end of a fit "
+            'can take a minute for millions of points); change it again shortly',
+            headers={'Retry-After': '5'},
+        )
+    await connection.execute('SET LOCAL lock_timeout TO DEFAULT')
+    present = await connection.fetchval('SELECT map_dims FROM datasets WHERE id = $1', dataset_id)
+    if present in (None, map_dims):
+        return
+    await connection.execute('SELECT require_mirror_sync($1)', dataset_id)
+    if map_dims == '3d':
+        kept = await map_refit.kept_from_3d(connection, dataset_id)
+        if kept:
+            raise HTTPException(status_code=409, detail=f"map_dims cannot be '3d': {kept}")
+
+
+async def _layouts_the_next_fit_removes(runner: Any, dataset_id: int, map_dims: str) -> Dict[str, List[str]]:
+    """The maps that have a layout `map_dims` lacks, by that layout: each one's next fit removes it. A flat map has no
+    2D layout of its own. A map is a field with ranked points (embedding_viz_meta, a row a field of each dataset, so
+    this is cheap enough for the dataset's own answer): a patch scale is not named, as the setting does not apply to
+    it and its tiles are not ranked; nor are a mirror's maps, which do not obey the setting."""
+    rows = await runner.fetch(
+        """SELECT m.field_name, l.layout3_id IS NOT NULL AS in_3d, l.flat_projection IS NOT NULL AS flat
+           FROM embedding_viz_meta m
+           LEFT JOIN embedding_layouts l ON l.dataset_id = m.dataset_id AND l.field_name = m.field_name
+           WHERE m.dataset_id = $1 AND m.total_points > 0
+             AND NOT EXISTS (SELECT 1 FROM mirrors WHERE dataset_id = $1)
+           ORDER BY m.field_name""",
+        dataset_id,
+    )
+    return {
+        '2d': [row['field_name'] for row in rows if map_dims == '3d' and not row['flat']],
+        '3d': [row['field_name'] for row in rows if map_dims == '2d' and row['in_3d']],
+    }
+
+
 async def _sidebar_expands_all(id: int) -> bool:
     """Whether the filter sidebar opens with every field expanded and computed: the dataset's rows
     number at most _LIGHTNING_FACET_MAX_ROWS, the size a filter is
@@ -548,7 +614,8 @@ async def _sidebar_expands_all(id: int) -> bool:
 
 
 @checks_level(
-    'edit; manage for name, is_global, everyone_level and assistant_closed; an administrator for storage_config_id',
+    'edit; manage for name, is_global, everyone_level, assistant_closed and map_dims; an administrator for '
+    'storage_config_id',
     while_deleting='the database refuses its update while the dataset is deleted (409, the same answer)',
 )
 async def _dataset_update_level(
@@ -561,7 +628,8 @@ async def _dataset_update_level(
     sees the dataset and whether the assistant may read it, manage; its storage config, a server credential, stays an
     administrator's."""
     manage = any(
-        getattr(dataset, name) is not None for name in ('name', 'is_global', 'everyone_level', 'assistant_closed')
+        getattr(dataset, name) is not None
+        for name in ('name', 'is_global', 'everyone_level', 'assistant_closed', 'map_dims')
     )
     await check_dataset_access(id, user, 'manage' if manage else 'edit', http_request.state)
     if 'storage_config_id' in dataset.model_fields_set and user['role'] != 'admin':
@@ -653,6 +721,11 @@ async def update_dataset(id: int, dataset: DatasetUpdate, user: dict = Depends(_
         values.append(dataset.assistant_closed)
         idx += 1
 
+    if dataset.map_dims is not None:
+        fields.append(f"map_dims = ${idx}")
+        values.append(dataset.map_dims)
+        idx += 1
+
     # Nullable like storage_config_id: null removes the default view.
     if "default_view_id" in dataset.model_fields_set:
         if dataset.default_view_id is None:
@@ -682,10 +755,15 @@ async def update_dataset(id: int, dataset: DatasetUpdate, user: dict = Depends(_
         async with db.pool.acquire() as connection, connection.transaction():
             if dataset.default_view_id is not None:
                 await _require_default_view_candidate(connection, id, dataset.default_view_id)
+            if dataset.map_dims is not None:
+                await _require_map_dims_change(connection, id, dataset.map_dims)
             row = await connection.fetchrow(query, *values)
+            removes = None
+            if row and dataset.map_dims is not None:
+                removes = await _layouts_the_next_fit_removes(connection, id, dataset.map_dims)
         if not row:
             raise HTTPException(status_code=404, detail="Dataset not found")
-        return _parse_dataset_row(row)
+        return {**_parse_dataset_row(row), 'will_remove': removes}
     except asyncpg.UniqueViolationError:
         raise HTTPException(status_code=400, detail="Dataset with this name already exists")
     except asyncpg.ForeignKeyViolationError:
@@ -1027,10 +1105,10 @@ async def _read_fields_headers(id: int, headers: Dict[str, str]) -> None:
 async def _publish_first_records(id: int) -> Dict[str, List[str]]:
     """The sidebar's first scan (label_fields.discover_fields) of each overlay record the dataset has not published,
     made before the answer's digest is read; what each scan found, by record. A record it published is read back by
-    the answer after the digest. One it found but could not publish (a dataset being deleted, readable to the end, or
-    sealed while it scanned) is answered with what it found, as on main, and not scanned a second time: names of a
-    record that stays unpublished are no digest fact (the digest has none for it). One it did not scan (out of time, a
-    full refresh running) found nothing."""
+    the answer after the digest. One it found but could not publish (a write open on the dataset, or a dataset being
+    deleted, readable to the end, or sealed while it scanned) is answered with what it found, and not scanned a second
+    time: names of a record that stays unpublished are no digest fact (the digest has none for it). One it did not scan
+    (out of time, a full refresh running) found nothing."""
     published = await db.fetch(
         'SELECT field_name FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = ANY($2::text[]) '
         'AND unique_values IS NOT NULL',
@@ -9131,12 +9209,8 @@ def _merge_batch_field_stats(stats: Dict[str, Any], current: Optional[Any]) -> t
         new_uniques = uniques_list
         if len(uniques_list) > 100:
             new_uniques = None  # Stop tracking uniques if too many
-        if (
-            field_type == 'string'
-            and current
-            and current['unique_values'] is None
-            and current.get('values_complete') is False
-        ):
+        # An emptied list, or one of too many values, stays so: this batch's values are not all of it.
+        if current and current['unique_values'] is None and current.get('values_complete') is False:
             new_uniques = None
 
     return field_type, new_min, new_max, new_uniques
@@ -9336,13 +9410,14 @@ async def add_samples(id: int, payload: Any = Body(...), user: dict = Depends(re
                     # its values are in the batch, so its range is exact. A field that existed without a counted row
                     # (after a type change, a rename or clone onto one with values, a restore) gets a row never
                     # counted, so it stays "Statistics pending" until a statistics run counts it, never showing one
-                    # batch's range as its own. A row that exists keeps its last_updated.
+                    # batch's range as its own. A row that exists keeps its last_updated. That row is marked too, its
+                    # sample_count NULL: nobody has counted it (field_registry.empty_value_rows).
                     await conn.execute(
                         """
                         INSERT INTO dataset_field_stats (dataset_id, field_name, field_type, sample_count,
                                                          min_value, max_value, unique_values, values_complete,
                                                          last_updated)
-                        VALUES ($1, $2, $3::varchar, $4, $5, $6,
+                        VALUES ($1, $2, $3::varchar, CASE WHEN $10::boolean THEN $4::int END, $5, $6,
                                 CASE WHEN $3::varchar = 'number' AND $7::text[] IS NOT NULL THEN
                                     ARRAY(SELECT DISTINCT CASE WHEN value = ANY($9::text[])
                                                                THEN value::jsonb #>> '{}' ELSE value END
@@ -9676,10 +9751,7 @@ async def update_sample(
                 | ({'tags'} if request.tags is not None else set()),
             )
             if request.tags is not None:
-                await conn.execute(
-                    "DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = 'tags'",
-                    id,
-                )
+                await empty_value_rows(conn, id, ['tags'])
             if request.remove_metadata_keys:
                 await prune_fields(conn, id, request.remove_metadata_keys)
 
@@ -10122,7 +10194,8 @@ async def tag_samples(id: int, request: BulkTagRequest, user: dict, made_by: str
                 await conn.execute(
                     """
                     UPDATE dataset_field_stats
-                    SET unique_values = ARRAY(SELECT DISTINCT unnest(unique_values || $2::text[]) ORDER BY 1 LIMIT 200),
+                    SET unique_values = CASE WHEN unique_values IS NOT NULL THEN
+                            ARRAY(SELECT DISTINCT unnest(unique_values || $2::text[]) ORDER BY 1 LIMIT 200) END,
                         values_complete = values_complete AND
                             (SELECT count(*) FROM (SELECT DISTINCT unnest(unique_values || $2::text[])
                              LIMIT 201) distinct_values) <= 200
@@ -10134,7 +10207,7 @@ async def tag_samples(id: int, request: BulkTagRequest, user: dict, made_by: str
                 )
 
             if request.remove_tags:
-                await conn.execute("DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2", id, col)
+                await empty_value_rows(conn, id, [col])
 
     return {"updated_count": updated, "message": f"Updated {col} for {updated} samples"}
 
@@ -10411,20 +10484,27 @@ class FieldRenameRequest(BaseModel):
 _DISCOVERY_CACHES = list(DISCOVERY_TYPES)
 
 
-async def _invalidate_field_derivations(connection, dataset_id: int, field_names):
-    """Drop only derived vocabularies as metadata keys change; keep discovery warm."""
-    names = set(field_names)
+async def _invalidate_field_derivations(connection, dataset_id: int, staying=(), going=()):
+    """Forget only derived vocabularies as metadata keys change; keep discovery warm. A field that stays keeps its label
+    list's row, emptied (empty_value_rows); one that goes, cleared or renamed away, takes it along."""
     context = await label_context(connection, dataset_id)
-    derived = {
-        f'{name}.label' for name in names if name in context.label_fields and f'{name}.label' not in context.registered
-    }
-    if 'segmentation' in names:
-        derived.add('segmentation.labels')
-    await connection.execute(
-        'DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = ANY($2::text[])',
-        dataset_id,
-        sorted(derived),
-    )
+
+    def derived(names):
+        lists = {
+            f'{name}.label'
+            for name in names
+            if name in context.may_have_labels and f'{name}.label' not in context.registered
+        }
+        return lists | ({'segmentation.labels'} if 'segmentation' in names else set())
+
+    if going:
+        await connection.execute(
+            'DELETE FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = ANY($2::text[])',
+            dataset_id,
+            sorted(derived(going)),
+        )
+    if staying:
+        await empty_value_rows(connection, dataset_id, derived(staying))
 
 
 async def _carry_segmentation_entries(
@@ -10775,7 +10855,7 @@ async def rename_field(
                 )
             await copy_discovery(conn, id, field_name, request.new_name)
             await _carry_segmentation_entries(conn, id, field_name, request.new_name, keep_source=False)
-            await _invalidate_field_derivations(conn, id, [field_name, request.new_name])
+            await _invalidate_field_derivations(conn, id, staying=[request.new_name], going=[field_name])
             # Being rebuilt: the new name is rebuilt instead, and the old name's index goes below.
             moved = rebuilding and await index_jobs.move_field_rebuild(conn, id, field_name, request.new_name)
             await conn.execute(
@@ -10859,9 +10939,9 @@ async def clone_field(
                     """
                     INSERT INTO dataset_field_stats
                         (dataset_id, field_name, field_type, sample_count,
-                         min_value, max_value, unique_values, values_complete)
+                         min_value, max_value, unique_values, values_complete, last_updated)
                     SELECT dataset_id, $3, field_type, sample_count,
-                           min_value, max_value, unique_values, values_complete
+                           min_value, max_value, unique_values, values_complete, last_updated
                     FROM dataset_field_stats WHERE dataset_id = $1 AND field_name = $2
                     """,
                     id,
@@ -10870,7 +10950,7 @@ async def clone_field(
                 )
             await copy_discovery(conn, id, field_name, request.new_name)
             await _carry_segmentation_entries(conn, id, field_name, request.new_name, keep_source=True)
-            await _invalidate_field_derivations(conn, id, [request.new_name])
+            await _invalidate_field_derivations(conn, id, staying=[request.new_name])
             await conn.execute(
                 REQUEST_FULL_REFRESH,
                 id,
@@ -10922,7 +11002,7 @@ async def clear_field(
                 id,
                 field_name,
             )
-            await _invalidate_field_derivations(conn, id, [field_name])
+            await _invalidate_field_derivations(conn, id, going=[field_name])
             moved = rebuilding and await index_jobs.move_field_rebuild(conn, id, field_name, None)
         if was_promoted or moved:
             await _drop_promoted_index(conn, id, field_name)

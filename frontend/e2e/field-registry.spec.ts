@@ -25,6 +25,16 @@ test('new PATCH fields appear without refresh and tags beyond the preview remain
         expect(schema.find((field: { name: string }) => field.name === 'new_measurement')).toMatchObject({
             type: 'number', declared_type: 'number',
         });
+        // The page draws the tags once and doesn't ask again: open it when the server answers with the preview
+        // this test is about, 200 of the 250 tags and "not all of them", which draws the search box.
+        await expect.poll(async () => {
+            const fields = await apiFetch(cookie, `/datasets/${dataset.id}/field-stats`, {
+                method: 'POST', body: JSON.stringify({}),
+            });
+            const tags = fields.find((field: { name: string }) => field.name === 'tags');
+            return { listed: tags?.values?.length, complete: tags?.values_complete };
+        }, { timeout: 30_000, message: '/field-stats never gave the preview of the tags' })
+            .toEqual({ listed: 200, complete: false });
         await page.goto(`/datasets/${dataset.id}`);
         await expectTotal(page, 250);
         // The runner may finish measurement before the page loads; either state shows the field.

@@ -294,6 +294,25 @@ def run_backup(tmp_path, container, user, database, *extra):
     )
 
 
+@pytest.fixture
+def dump_asleep(tmp_path_factory, scratch_databases, monkeypatch):
+    """A dump that never ends by itself, whatever the machine's speed: its compressor reads nothing, and the call puts
+    pg_dump to sleep until the test is over. Its session in the database then ends only when it is ended. (Awake, and
+    rid of the compressor as the script is stopped, it would write the rest to nobody and end within seconds.)"""
+    container = scratch_databases[0]
+    fake = tmp_path_factory.mktemp('bin')
+    (fake / 'pigz').write_text('#!/bin/sh\nexec sleep 120\n')  # the script ends it; the time only ends a hung test
+    (fake / 'pigz').chmod(0o755)
+    monkeypatch.setenv('PATH', f'{fake}:{os.environ["PATH"]}')
+
+    def signal_pg_dump(name):
+        kill = f'kill -{name} $(grep -lx pg_dump /proc/[0-9]*/comm | cut -d/ -f3)'
+        return subprocess.run(['docker', 'exec', container, 'sh', '-c', kill], capture_output=True, text=True)
+
+    yield lambda: signal_pg_dump('STOP').check_returncode()
+    signal_pg_dump('CONT')
+
+
 def failure(tmp_path):
     [record] = tmp_path.glob('freedomridge_*.failed.json')
     assert not list(tmp_path.glob('freedomridge_*.sql.gz')) and not list(tmp_path.glob('*.partial'))
@@ -390,7 +409,7 @@ def test_only_stale_partial_dumps_are_removed(tmp_path, scratch_databases):
 
 
 @requires_container
-def test_a_stopped_run_ends_its_pg_dump_and_keeps_nothing(tmp_path, scratch_databases):
+def test_a_stopped_run_ends_its_pg_dump_and_keeps_nothing(tmp_path, scratch_databases, dump_asleep):
     container, user, psql, create = scratch_databases
     source = create()
     psql(source, 'CREATE TABLE big AS SELECT g AS id, md5(g::text) AS h FROM generate_series(1, 6000000) g;')
@@ -410,6 +429,7 @@ def test_a_stopped_run_ends_its_pg_dump_and_keeps_nothing(tmp_path, scratch_data
         while psql('postgres', sessions).strip() == '0':
             assert process.poll() is None and time.monotonic() < deadline, 'the dump never started'
             time.sleep(0.05)
+        dump_asleep()
         process.send_signal(signal.SIGTERM)
         output, _ = process.communicate(timeout=60)
     finally:
@@ -417,15 +437,15 @@ def test_a_stopped_run_ends_its_pg_dump_and_keeps_nothing(tmp_path, scratch_data
             process.kill()
     assert process.returncode == 1, output
     assert 'stopped by SIGTERM' in failure(tmp_path)
-    # Left alone, pg_dump would keep dumping the 6M-row table for seconds after its client was killed.
-    deadline = time.monotonic() + 1.5
+    # Left alone, the sleeping pg_dump's session would still be there at the limit.
+    deadline = time.monotonic() + 30
     while psql('postgres', sessions).strip() != '0':
         assert time.monotonic() < deadline, 'pg_dump kept running in the container'
         time.sleep(0.1)
 
 
 @requires_container
-def test_a_stop_during_a_long_count_ends_pg_dump_at_once(tmp_path, scratch_databases, monkeypatch):
+def test_a_stop_during_a_long_count_ends_pg_dump_at_once(tmp_path, scratch_databases, dump_asleep, monkeypatch):
     # The job runner kills the script 8 s after SIGTERM. A count of a big table still running in the snapshot
     # session must not hold up stopping pg_dump, or pg_dump outlives the script and finishes an orphan dump.
     container, user, psql, create = scratch_databases
@@ -441,6 +461,20 @@ def test_a_stop_during_a_long_count_ends_pg_dump_at_once(tmp_path, scratch_datab
         return query(session, sql.replace('SELECT count(*) FROM ONLY', 'SELECT count(*) FROM pg_sleep(60), ONLY'))
 
     monkeypatch.setattr(backup_local.SnapshotSession, 'query', slow_counts)
+    ending = []
+    stop_backends, close = backup_local.stop_backends, backup_local.SnapshotSession.close
+
+    def stopping(*args):
+        stop_backends(*args)
+        ending.append('the database sessions were ended')
+
+    def closing(session):
+        close(session)
+        killed = session.process.poll() in (None, -signal.SIGKILL)
+        ending.append('the snapshot session was waited for in vain' if killed else 'the snapshot session closed')
+
+    monkeypatch.setattr(backup_local, 'stop_backends', stopping)
+    monkeypatch.setattr(backup_local.SnapshotSession, 'close', closing)
     stopped = []
 
     def stop_once_dumping():
@@ -449,7 +483,8 @@ def test_a_stop_during_a_long_count_ends_pg_dump_at_once(tmp_path, scratch_datab
             if time.monotonic() > deadline:
                 return
             time.sleep(0.05)
-        stopped.append(time.monotonic())
+        dump_asleep()
+        stopped.append(True)
         os.kill(os.getpid(), signal.SIGTERM)  # main() handles it while this test runs main() in-process
 
     watcher = threading.Thread(target=stop_once_dumping, daemon=True)
@@ -457,9 +492,10 @@ def test_a_stop_during_a_long_count_ends_pg_dump_at_once(tmp_path, scratch_datab
     assert run_backup(tmp_path, container, user, source, '--threads', '1') == 1
     watcher.join()
     assert stopped, 'the dump never started'
-    assert time.monotonic() - stopped[0] < 8
+    # Nothing waited for the count, which goes on for a minute: in the other order, closing the session would have.
+    assert ending == ['the database sessions were ended', 'the snapshot session closed']
     assert 'stopped by SIGTERM' in failure(tmp_path)
-    deadline = time.monotonic() + 1.5
+    deadline = time.monotonic() + 30  # as above
     while psql('postgres', copying).strip() != '0':
         assert time.monotonic() < deadline, 'pg_dump kept running in the container'
         time.sleep(0.1)

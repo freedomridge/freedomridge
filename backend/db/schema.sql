@@ -50,7 +50,10 @@ CREATE TABLE IF NOT EXISTS datasets (
         CONSTRAINT datasets_everyone_level_check CHECK (everyone_level BETWEEN 1 AND 3),
     -- (0036) The assistant may not read it (docs/ASSISTANT.md): this installation's own, never synced. A new dataset
     -- starts closed while assistant_settings.new_datasets_closed is on (the code that creates datasets reads it).
-    assistant_closed BOOLEAN NOT NULL DEFAULT FALSE
+    assistant_closed BOOLEAN NOT NULL DEFAULT FALSE,
+    -- (0051) The layouts setting: which layouts the maps of its embedding fields have. The default here is the one a
+    -- new dataset gets.
+    map_dims TEXT NOT NULL DEFAULT '2d' CONSTRAINT datasets_map_dims_check CHECK (map_dims IN ('2d', '3d', 'both'))
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_datasets_active_name ON datasets(name) WHERE NOT deleting;
@@ -273,8 +276,11 @@ $$;
 CREATE OR REPLACE FUNCTION dataset_snapshots_equal(left_snapshot JSONB, right_snapshot JSONB) RETURNS BOOLEAN
 LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
     WITH normalized AS (
-        SELECT normalize_dataset_snapshot(left_snapshot) AS lhs,
-               normalize_dataset_snapshot(right_snapshot) AS rhs
+        -- The layouts setting (0051), where one snapshot never recorded it, is no difference.
+        SELECT normalize_dataset_snapshot(left_snapshot)
+                   - CASE WHEN right_snapshot ? 'map_dims' THEN '{}'::text[] ELSE '{map_dims}' END AS lhs,
+               normalize_dataset_snapshot(right_snapshot)
+                   - CASE WHEN left_snapshot ? 'map_dims' THEN '{}'::text[] ELSE '{map_dims}' END AS rhs
     ), definitions AS (
         SELECT lhs_field, rhs_field FROM normalized,
             LATERAL jsonb_array_elements(lhs->'fields') lhs_field
@@ -1258,6 +1264,7 @@ CREATE TRIGGER trigger_mark_stats_stale
 --   20261066 = ANN (HNSW) index builds, keyed by hashtext(embedding field name); session lock held by the build
 --   20261067 = every concurrent index build or drop on one table (try-only, never waited for), keyed by hashtext(table name)
 --   20261125 = the record of which kind of sample has which field (shared: a write marking a kind, field_kinds_mark; exclusive, try-only, for one statement on one mark: the job writing a check's token on a mark and clearing it, backend/field_kinds.py), keyed by dataset id
+--   20261228 = a dataset's layouts setting against its re-fits (exclusive: a change of it, and a revert that may restore '3d'; shared: a re-fit's schedule or start, backend/map_refit.py), keyed by dataset id
 --   (single 64-bit keys are a separate space: job_queue.enqueue_job hashes its dedupe identity into one)
 CREATE OR REPLACE FUNCTION refresh_stale_datasets_stats()
 RETURNS TABLE(dataset_id INTEGER, fields_updated INTEGER, error TEXT) AS $$
@@ -2960,6 +2967,11 @@ CREATE TABLE IF NOT EXISTS embedding_layouts (
     -- primary's newer one in pending_layout3_id beside pending_layout_id, under the one pending_txid.
     layout3_id UUID,
     pending_layout3_id UUID,
+    -- (0051) Set on a flat map, whose x and y are a view of its 3D places: the middle of those places and the view's
+    -- two directions, nine numbers. NULL: the map's 2D places are a layout of their own. cardinality, as array_length
+    -- of an empty array is NULL, which a CHECK lets through.
+    flat_projection DOUBLE PRECISION[]
+        CONSTRAINT embedding_layouts_flat_projection_check CHECK (cardinality(flat_projection) = 9),
     PRIMARY KEY (dataset_id, field_name),
     CONSTRAINT embedding_layouts_check
         CHECK ((pending_txid IS NULL) = (pending_layout_id IS NULL AND pending_layout3_id IS NULL))
@@ -3002,6 +3014,20 @@ BEGIN
     RETURN made;
 END;
 $$ LANGUAGE plpgsql;
+
+-- (0051) The flat place of a 3D place: what a flat map's x and y are, by its nine numbers (the middle of the 3D places
+-- and the view's two directions, embedding_layouts.flat_projection). ARRAY[x, y]. Every statement that writes a point
+-- of a flat map calls it, so a row's x, y are equal to what it gives for that row's 3D place.
+CREATE OR REPLACE FUNCTION flat_place(x3 DOUBLE PRECISION, y3 DOUBLE PRECISION, z3 DOUBLE PRECISION,
+                                      projection DOUBLE PRECISION[]) RETURNS DOUBLE PRECISION[]
+LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
+    SELECT ARRAY[
+        (x3 - projection[1]) * projection[4] + (y3 - projection[2]) * projection[5]
+            + (z3 - projection[3]) * projection[6],
+        (x3 - projection[1]) * projection[7] + (y3 - projection[2]) * projection[8]
+            + (z3 - projection[3]) * projection[9]
+    ]
+$$;
 
 -- Index advisor.
 
@@ -3199,9 +3225,9 @@ BEGIN
         RETURN NULL;
     END IF;
     IF (OLD.name, OLD.description, OLD.media_fields, OLD.grid_media_field, OLD.modal_media_field,
-        OLD.segmentation_config, OLD.default_view_id)
+        OLD.segmentation_config, OLD.default_view_id, OLD.map_dims)
         IS DISTINCT FROM (NEW.name, NEW.description, NEW.media_fields, NEW.grid_media_field, NEW.modal_media_field,
-                          NEW.segmentation_config, NEW.default_view_id) THEN
+                          NEW.segmentation_config, NEW.default_view_id, NEW.map_dims) THEN
         PERFORM require_mirror_sync(NEW.id);
         IF NEW.followed THEN
             INSERT INTO dataset_changes (dataset_id, kind) VALUES (NEW.id, 'settings');
@@ -4526,5 +4552,6 @@ INSERT INTO schema_migrations (filename) VALUES
     ('0047_background_lane.sql'),
     ('0048_lane_order_index.sql'),
     ('0049_map_layout_3d.sql'),
-    ('0050_object_image_by_id.sql')
+    ('0050_object_image_by_id.sql'),
+    ('0051_map_dims.sql')
 ON CONFLICT (filename) DO NOTHING;

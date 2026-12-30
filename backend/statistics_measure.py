@@ -26,6 +26,9 @@ INDEX_TYPES = {
     '__classification_fields__': 'classification_index',
 }
 DEFINITION_TOKEN = "id::text || ':' || field_type || ':' || origin"
+# What samples of a dataset ($1) hold of these fields ($2). Two callers fill in which samples (__SAMPLES__, their
+# parameters from $3 on) and which list columns (__NATIVE__): measure_part, and a mirror's sync for the samples it
+# brings (follower_sync.values_brought).
 MEASURE_SQL = (Path(__file__).parent / 'db/statistics_measure.sql').read_text()
 
 
@@ -113,11 +116,11 @@ async def measure_part(pool, dataset_id, block_id, part_id, split_level):
             columns = ', '.join(quote_identifier(name) for name in native_names)
             native = f'(SELECT to_jsonb(native_fields) FROM (SELECT {columns}) native_fields)'
         rows = await connection.fetch(
-            MEASURE_SQL.replace('__NATIVE__', native),
+            MEASURE_SQL.replace('__SAMPLES__', 'dataset_id=$1 AND id >= $3 AND id < $4').replace('__NATIVE__', native),
             dataset_id,
+            fields,
             lower,
             lower + width,
-            fields,
             timeout=MEASURE_SECONDS,
         )
         count = await connection.fetchval(

@@ -41,7 +41,9 @@ function answersFor(page: Page, id: number, name: string): string[][] {
     const answers: string[][] = [];
     page.on('response', async (response: Response) => {
         if (!sidebarFields(id)(response.request()) || !response.ok()) return;
-        answers.push(((await response.json()) as Field[]).filter(field => field.name === name).map(field => field.type).sort());
+        // An answer whose page goes (the test ends) before its body is read is left alone.
+        const fields: Field[] | null = await response.json().catch(() => null);
+        if (fields) answers.push(fields.filter(field => field.name === name).map(field => field.type).sort());
     });
     return answers;
 }
@@ -101,7 +103,8 @@ test('a kind the statistics take away reaches an open page within a poll of the 
         const weeds = answersFor(page, id, 'weeds');
         await page.goto(`/datasets/${id}`);
         await expect(page.getByTestId('overlay-toggle-weeds')).toBeVisible();
-        expect(weeds.at(-1)).toEqual(['class_probabilities']);
+        // The page can draw an answer before this test's own listener has read it.
+        await expect.poll(() => weeds.at(-1)).toEqual(['class_probabilities']);
 
         const since = Date.now() - 1000;
         const classified = written.map(sample => ({ ...sample, metadata: { ...sample.metadata, weeds: { label: 'weed' } } }));
